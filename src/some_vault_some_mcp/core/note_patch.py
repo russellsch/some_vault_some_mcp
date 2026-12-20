@@ -47,7 +47,8 @@ def _hunks(patch: str, newline: bytes) -> Iterator[tuple[bytearray, bytearray]]:
     yield original, replacement
 
 
-def patch_spans(body: bytes, patch: str, newline: bytes) -> list[tuple[int, int, bytes]]:
+def patch_spans(body: bytes, patch: str, newline: bytes, *,
+                max_source_bytes: int = MAX_SOURCE) -> list[tuple[int, int, bytes]]:
     """Return disjoint body-relative byte spans in source order."""
     # Prefix both the body and each pattern with a separator to match only at line starts.
     framed_body = newline + body
@@ -87,7 +88,7 @@ def patch_spans(body: bytes, patch: str, newline: bytes) -> list[tuple[int, int,
         if len(replacement) == end - start and body.startswith(replacement, start):
             raise EditError("INVALID_PATCH", "Hunk makes no change.", hunk=hunk)
         replacement_bytes += len(replacement)
-        if replacement_bytes > MAX_SOURCE:
+        if replacement_bytes > max_source_bytes:
             raise EditError("LIMIT_EXCEEDED", "Patch replacements exceed the note size limit.", hunk=hunk)
         spans.append((start, end, bytes(replacement)))
 

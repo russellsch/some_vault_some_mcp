@@ -141,3 +141,47 @@ def test_long_parent_prefix_and_nested_siblings(tmp_path):
     snap = read_snapshot(str(tmp_path), "one")
     a, b = section_range(snap, parent + " > match", None, None)
     assert raw[a:b] == b"## match\nbody\n"
+
+
+def test_cursor_reserves_space_for_wider_offsets(tmp_path):
+    (tmp_path / "a.md").write_bytes(b"a" * 12)
+    with pytest.raises(EditError) as exc:
+        find_in_note(str(tmp_path), "a", "a", max_bytes=581)
+    assert exc.value.code == "INVALID_PAGE_BUDGET"
+
+    cursor = None
+    for offset in range(12):
+        result = find_in_note(str(tmp_path), "a", "a", max_bytes=600, cursor=cursor)
+        assert fits(result, 600)
+        assert result["matches"][0]["match_range"]["start_byte"] == offset
+        cursor = result["next_cursor"]
+    assert cursor is None
+
+
+@pytest.mark.parametrize("budget", [4000, 12288])
+def test_long_literal_with_unrelated_unicode(tmp_path, budget):
+    query = "a" * 1500
+    (tmp_path / "a.md").write_text(query + "\né\n" + query)
+    page = find_in_note(str(tmp_path), "a", query, max_bytes=budget)
+    if budget == 12288:
+        assert len(page["matches"]) == 2 and page["next_cursor"] is None
+    else:
+        assert page["next_cursor"]
+        last = find_in_note(str(tmp_path), "a", query, max_bytes=budget, cursor=page["next_cursor"])
+        assert last["matches"][0]["line"] == 3 and last["next_cursor"] is None
+
+
+def test_continuation_must_fit_request_limit(tmp_path, monkeypatch):
+    from some_vault_some_mcp.core import note_navigation
+
+    monkeypatch.setattr(note_navigation, "MAX_ARGUMENT_BYTES", 100)
+    (tmp_path / "a.md").write_bytes(b"a" * 12)
+    with pytest.raises(EditError) as exc:
+        find_in_note(str(tmp_path), "a", "a", max_bytes=600)
+    assert exc.value.code == "LIMIT_EXCEEDED"
+
+
+def test_folded_lookup_beyond_lookahead(tmp_path):
+    (tmp_path / "a.md").write_text("é" + "a" * 1623)
+    page = find_in_note(str(tmp_path), "a", "a" * 1500)
+    assert page["next_cursor"] and fits(page)

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ..core.atomic_write import atomic_replace_bytes, file_locks
 from ..core.note_source import (
-    MAX_SOURCE, EditError, Snapshot, body_offset, fits, read_snapshot, resolve_note, revision,
+    MAX_ARGUMENT_BYTES, EditError, NoteLimits, Snapshot, body_offset, fits, read_snapshot, resolve_note, revision,
 )
 
 
@@ -60,7 +60,7 @@ def _literal_edit(note: Snapshot, old: bytes, new: bytes, line, replace_all, sec
         if pos < previous_end:
             raise EditError("OVERLAP", "Bulk matches overlap. Use a longer literal.")
         count += 1
-        if count > 100_000 or len(raw) + count * (len(new) - len(old)) > MAX_SOURCE:
+        if count > 100_000 or len(raw) + count * (len(new) - len(old)) > note.limits.source:
             raise EditError("LIMIT_EXCEEDED", "Reduce the replacement count or output size.")
         if len(positions) < 8:
             positions.append(pos)
@@ -84,18 +84,18 @@ def _patch_edit(note: Snapshot, patch: str, newline: bytes):
     from ..core.note_patch import patch_spans
     if "\0" in patch:
         raise EditError("INVALID_PATCH", "NUL is not allowed.")
-    if len(patch) > MAX_SOURCE or len(patch.encode()) > MAX_SOURCE:
-        raise EditError("LIMIT_EXCEEDED", "Patch exceeds the note size limit.")
+    if len(patch) > MAX_ARGUMENT_BYTES or len(patch.encode()) > MAX_ARGUMENT_BYTES:
+        raise EditError("LIMIT_EXCEEDED", "Patch exceeds the text argument limit.")
     start = note.body_start
     try:
-        changes = patch_spans(note.raw[start:], patch, newline)
+        changes = patch_spans(note.raw[start:], patch, newline, max_source_bytes=note.limits.source)
     except EditError as exc:
         if offsets := exc.extras.pop("offsets", None):
             exc.extras["candidates"] = _candidates(note.raw, [start + offset for offset in offsets])
         raise
     spans = [(start + a, start + b, data) for a, b, data in changes]
-    if len(note.raw) + sum(len(data) - (b - a) for a, b, data in spans) > MAX_SOURCE:
-        raise EditError("LIMIT_EXCEEDED", "The edited note would exceed 8 MiB.")
+    if len(note.raw) + sum(len(data) - (b - a) for a, b, data in spans) > note.limits.source:
+        raise EditError("LIMIT_EXCEEDED", f"The edited note would exceed {note.limits.source} bytes.")
     pieces = []
     cursor = 0
     for a, b, data in spans:
@@ -114,7 +114,7 @@ def _result(note, output, count, spans, dry_run):
     result = dict(kind=kind, resolved_path=note.path, source_revision=note.revision,
                   result_revision=revision(output), count=count, changes=changes,
                   truncated=count > len(spans))
-    if not fits(result):
+    if not fits(result, note.limits.response):
         raise EditError("LIMIT_EXCEEDED", "The result cannot fit the response budget.")
     if kind == "unchanged":
         return result
@@ -124,20 +124,20 @@ def _result(note, output, count, spans, dry_run):
         changes.append(dict(start_line=raw.count(b"\n", 0, a) + 1,
                             end_line=raw.count(b"\n", 0, b - 1) + 1,
                             before=_excerpt(raw[a:min(b, a + 256)]), after=_excerpt(replacement)))
-        if not fits(result):
+        if not fits(result, note.limits.response):
             changes.pop()
             result["truncated"] = True
             break
     return result
 
 
-async def _apply(vault_path, path, expected_revision, dry_run, plan):
+async def _apply(vault_path, path, expected_revision, dry_run, limits, plan):
     target, linked = resolve_note(vault_path, path)
     if linked:
         raise EditError("INVALID_PATH", "Supply the actual note path.")
 
     async with file_locks(str(target)):
-        note = read_snapshot(vault_path, path, writing=True)
+        note = read_snapshot(vault_path, path, writing=True, limits=limits)
         if Path(vault_path).resolve() / note.path != target:
             raise EditError("STALE_REVISION", "The note path changed.")
         if expected_revision is not None:
@@ -152,7 +152,7 @@ async def _apply(vault_path, path, expected_revision, dry_run, plan):
             return result
 
         def verify():
-            current = read_snapshot(vault_path, path, writing=True)
+            current = read_snapshot(vault_path, path, writing=True, limits=limits)
             if current.path != note.path or current.identity != note.identity or current.raw != note.raw:
                 raise EditError("STALE_REVISION", "The note changed before saving.", current_revision=current.revision)
 
@@ -166,13 +166,14 @@ async def _apply(vault_path, path, expected_revision, dry_run, plan):
 
 async def edit_note(vault_path: str, path: str, old_string: str, new_string: str, *,
                     line=None, replace_all=False, dry_run=False, expected_revision=None,
-                    section=None, section_id=None):
+                    section=None, section_id=None, limits: NoteLimits = NoteLimits()):
     def plan(note, newline):
         return _literal_edit(note, _literal(old_string, newline), _literal(new_string, newline),
                              line, replace_all, section, section_id, expected_revision)
-    return await _apply(vault_path, path, expected_revision, dry_run, plan)
+    return await _apply(vault_path, path, expected_revision, dry_run, limits, plan)
 
 
-async def patch_note(vault_path: str, path: str, patch: str, *, dry_run=False, expected_revision=None):
-    return await _apply(vault_path, path, expected_revision, dry_run,
+async def patch_note(vault_path: str, path: str, patch: str, *, dry_run=False,
+                     expected_revision=None, limits: NoteLimits = NoteLimits()):
+    return await _apply(vault_path, path, expected_revision, dry_run, limits,
                         lambda note, newline: _patch_edit(note, patch, newline))

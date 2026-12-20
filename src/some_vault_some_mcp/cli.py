@@ -51,7 +51,11 @@ def serve(args) -> None:
     from some_vault_some_mcp.core.watcher import start_watcher
     from some_vault_some_mcp.server import build_server
 
-    config = load_config()
+    try:
+        config = load_config()
+    except ValueError as exc:
+        logger.error("Invalid configuration: %s", exc)
+        sys.exit(1)
 
     # Folders hidden from the index and from listings (see paths.is_index_excluded).
     from some_vault_some_mcp.core.paths import configure_excluded_dirs

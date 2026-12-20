@@ -86,3 +86,68 @@ async def test_wire_lookup_preview_apply_patch_and_stale_retry(tmp_path):
         applied = await call("patch_note", patch=patch, expected_revision=edited["result_revision"])
         assert applied["count"] == 2
         assert note.read_bytes() == b"# Work\r\n- [x] Review\r\n# Home\r\nTomorrow\r\n- [x] Review"
+
+
+async def test_per_server_note_limits(tmp_path, monkeypatch):
+    from mcp.types import CallToolResult
+
+    monkeypatch.setenv("VAULT_PATH", str(tmp_path))
+    monkeypatch.setenv("VAULT_ENABLE_NOTE_EDITING", "true")
+
+    def server(response, source):
+        monkeypatch.setenv("VAULT_MAX_READ_RESPONSE_BYTES", str(response))
+        monkeypatch.setenv("VAULT_MAX_SOURCE_BYTES", str(source))
+        return build_server(load_config(), None)
+
+    small = server(512, 6)
+    large = server(32768, 8388614)
+    note = tmp_path / "a.md"
+
+    async def call(mcp, name, **args):
+        result = await mcp.call_tool(name, dict(path="a", **args))
+        converted = result.to_mcp_result()
+        if isinstance(converted, list):
+            converted = CallToolResult(content=converted)
+        size = len(converted.model_dump_json(by_alias=True, exclude_none=True).encode())
+        limit = 512 if mcp is small else 32768
+        assert size <= min(limit, args.get("max_bytes", limit))
+        payload = json.loads(converted.content[0].text)
+        assert converted.isError == (payload["kind"] == "error")
+        return payload
+
+    note.write_bytes(b"x" * 8388608 + b"needle")
+    for name, args in [("find_in_note", dict(query="needle")),
+                       ("edit_note", dict(old_string="needle", new_string="change")),
+                       ("patch_note", dict(patch="@@\n-x\n+y"))]:
+        assert (await call(small, name, **args))["code"] == "LIMIT_EXCEEDED"
+    page = await call(large, "find_in_note", query="needle")
+    assert len(page["matches"][0]["snippet"]) > 12288
+    await call(large, "find_in_note", query="needle", max_bytes=1024)
+    assert (await call(large, "find_in_note", query="needle", max_bytes=32769))["code"] == "INVALID_PAGE_BUDGET"
+    assert (await call(large, "edit_note", old_string="needle", new_string="change"))["kind"] == "edited"
+    assert note.read_bytes().endswith(b"change")
+
+    original = "é\r\nab".encode()
+    note.write_bytes(original)
+    assert (await call(small, "find_in_note", query="é"))["matches"]
+    assert (await call(small, "edit_note", old_string="ab", new_string="a\nb"))["code"] == "LIMIT_EXCEEDED"
+    assert (await call(small, "patch_note", patch="@@\n-ab\n+abc"))["code"] == "LIMIT_EXCEEDED"
+    assert note.read_bytes() == original
+    assert (await call(small, "patch_note", patch="@@\n-ab\n+cd"))["kind"] == "edited"
+    assert note.read_bytes() == "é\r\ncd".encode()
+
+
+async def test_small_response_limits_before_writes(tmp_path):
+    server = build_server(VaultMcpConfig(vault_path=str(tmp_path), enable_note_editing=True,
+                                         max_read_response_bytes=512), None)
+    note = tmp_path / "a.md"
+    note.write_text("a" * 250)
+    for preview in (True, False):
+        result = await server.call_tool("edit_note", dict(path="a", old_string="a" * 250,
+                                                           new_string="b" * 250, dry_run=preview))
+        data = json.loads(result.content[0].text)
+        assert data["truncated"] and data["count"] == 1 and data["changes"] == []
+        assert note.read_text() == ("a" if preview else "b") * 250
+    error = await server.call_tool("edit_note", dict(path="a", old_string="b", new_string="c"))
+    assert json.loads(error.content[0].text)["code"] == "AMBIGUOUS_MATCH"
+    assert len(error.to_mcp_result().model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512

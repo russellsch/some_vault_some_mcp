@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,7 +14,23 @@ from .frontmatter import MAX_FRONTMATTER_BYTES, frontmatter_boundary
 from .paths import VaultPathError, ensure_md_extension, resolve_vault_path
 
 MAX_SOURCE = 8 * 1024 * 1024
+MAX_ARGUMENT_BYTES = 8 * 1024 * 1024
 MAX_RESPONSE = 12 * 1024
+MIN_RESPONSE = 512
+
+
+@dataclass(frozen=True)
+class NoteLimits:
+    response: int = MAX_RESPONSE
+    source: int = MAX_SOURCE
+
+    def __post_init__(self):
+        for name, value, minimum in (
+            ("VAULT_MAX_READ_RESPONSE_BYTES", self.response, MIN_RESPONSE),
+            ("VAULT_MAX_SOURCE_BYTES", self.source, 1),
+        ):
+            if type(value) is not int or not minimum <= value < sys.maxsize:
+                raise ValueError(f"{name} must be an integer from {minimum} to {sys.maxsize - 1}.")
 
 
 class EditError(Exception):
@@ -60,6 +77,7 @@ class Snapshot:
     body_start: int
     editable: bool
     identity: tuple[int, int, int]
+    limits: NoteLimits = NoteLimits()
 
 
 def resolve_note(vault_path: str, path: str) -> tuple[Path, bool]:
@@ -90,16 +108,19 @@ def resolve_note(vault_path: str, path: str) -> tuple[Path, bool]:
         raise EditError("INVALID_PATH", "Cannot access this note path.") from None
 
 
-def read_snapshot(vault_path: str, path: str, *, writing: bool = False) -> Snapshot:
+def read_snapshot(vault_path: str, path: str, *, writing: bool = False,
+                  limits: NoteLimits = NoteLimits()) -> Snapshot:
     target, linked = resolve_note(vault_path, path)
     try:
         if writing and (linked or target.stat().st_nlink != 1):
             raise EditError("INVALID_PATH", "Editing requires an unlinked regular file.")
         with target.open("rb") as stream:
             info = os.fstat(stream.fileno())
-            raw = stream.read(MAX_SOURCE + 1)
-        if len(raw) > MAX_SOURCE:
-            raise EditError("LIMIT_EXCEEDED", "The note exceeds 8 MiB.")
+            if info.st_size > limits.source:
+                raise EditError("LIMIT_EXCEEDED", f"The note exceeds {limits.source} bytes.")
+            raw = stream.read(info.st_size + 1)
+            if len(raw) != info.st_size:
+                raise EditError("STALE_REVISION", "The note changed during the read.")
         raw.decode()
     except UnicodeDecodeError:
         raise EditError("INVALID_UTF8", "The note is not valid UTF-8.") from None
@@ -119,5 +140,5 @@ def read_snapshot(vault_path: str, path: str, *, writing: bool = False) -> Snaps
         start, editable = len(raw), False
     return Snapshot(
         target.relative_to(Path(vault_path).resolve()).as_posix(), raw, revision(raw), start,
-        editable, (info.st_dev, info.st_ino, info.st_ctime_ns),
+        editable, (info.st_dev, info.st_ino, info.st_ctime_ns), limits,
     )

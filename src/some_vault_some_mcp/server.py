@@ -124,7 +124,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
 
     if config.enable_note_editing:
         from .editing_tools import register_editing
-        register_editing(mcp, _reg, vault_path)
+        register_editing(mcp, _reg, config)
 
     # ── search ──────────────────────────────────────────────────────────
     def search(

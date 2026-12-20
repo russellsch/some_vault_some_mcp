@@ -117,6 +117,8 @@ CLI flags override env vars.
 | `VAULT_API_KEY` | | Enables Bearer token auth on SSE transport (constant-time compare; covers `/sse` and websocket connections) |
 | `VAULT_ALLOW_UNAUTH_SSE` | `false` | `true` exempts the `/sse` GET from auth — only for clients that cannot send an `Authorization` header on the SSE stream (Cursor/Claude Code/Claude Desktop all can, so leave `false`) |
 | `VAULT_ENABLE_NOTE_EDITING` | `false` | Enable live note lookup, exact edits and context patches. |
+| `VAULT_MAX_READ_RESPONSE_BYTES` | `12288` | Converted MCP result limit for lookup, edit and patch, in bytes. Minimum 512. |
+| `VAULT_MAX_SOURCE_BYTES` | `8388608` | Maximum raw note size for these tools, including the edited file. Minimum 1 byte. |
 | `VAULT_SOFT_DELETE_IS_PERMANENT` | `false` | `true` makes delete_note do hard deletes |
 | `some_vault_some_mcp_OVERRIDES` | | Path to YAML override file |
 
@@ -180,7 +182,19 @@ Enumerate vault notes with optional metadata filters. Index-backed fields (tags,
 
 ### Targeted editing (opt-in)
 
-Set `VAULT_ENABLE_NOTE_EDITING=true` and restart to register the three tools below. Use the same YAML tool overrides to rename or disable each one. For lookup only, disable `edit_note` and `patch_note`. The tools read live Markdown without waiting for the search index. Other tools retain their existing behavior.
+Set `VAULT_ENABLE_NOTE_EDITING=true` and restart to register the three tools below. Use the same YAML tool overrides to rename or disable each one. For lookup only, disable `edit_note` and `patch_note`. The tools read live Markdown without waiting for the search index. These limits apply only to `find_in_note`, `edit_note` and `patch_note`. `get_note` and `get_daily_note` still return whole notes. Lookup pages through matches.
+
+For example, add these entries to the MCP server's `env` object and restart to allow 32 KiB replies and 16 MiB notes.
+
+```json
+{
+  "VAULT_ENABLE_NOTE_EDITING": "true",
+  "VAULT_MAX_READ_RESPONSE_BYTES": "32768",
+  "VAULT_MAX_SOURCE_BYTES": "16777216"
+}
+```
+
+Use decimal byte counts. Invalid settings stop startup. Responses include JSON escaping and MCP metadata in the byte count. Higher limits can increase memory use and model context consumption.
 
 Leave `FASTMCP_STRICT_INPUT_VALIDATION` unset or false. With editing enabled, the server refuses to start when this setting is true. The SDK can otherwise reject requests before the tool's bounded error handler runs. The new tools validate their own arguments strictly. Use native JSON integers and booleans. Omit unused arguments. Explicit null values fail validation.
 
@@ -192,7 +206,7 @@ Find a literal passage without loading the whole file into the model's context.
 {"path":"Projects/Website.md","query":"- [ ] Review","context_lines":2}
 ```
 
-The default search ignores case and shows three lines of context on either side. Set `case_sensitive=true` for exact spelling. Use `max_bytes` between 512 and 12288 to reduce the response budget. The requested size must fit at least one match with its continuation. Repeat the same arguments with `cursor` set to `next_cursor` until it is null. If the revision changes, restart lookup.
+The default search ignores case and shows three lines of context on either side. Set `case_sensitive=true` for exact spelling. Use `max_bytes` between 512 and the configured response limit to request a smaller page. A 512-byte budget can be too small for a match with a cursor. The requested size must fit at least one match with its continuation. Repeat the same arguments with `cursor` set to `next_cursor` until it is null. If the revision changes, restart lookup.
 
 The result includes `resolved_path`, `revision` and `matches`. Each match includes a one-based physical line, a verbatim snippet, a clipping flag and edit eligibility. `match_range` is a half-open UTF-8 byte range. Subtract `snippet_start_byte` from both offsets to slice the encoded snippet. `page_start_byte` is the line start. Section IDs and breadcrumbs appear when available. Copy the actual spelling and whitespace into an edit.
 
@@ -232,7 +246,7 @@ Both write tools default to applying the change. Use `dry_run=true` to preview. 
 
 Results contain one JSON text item. Errors include a code and message. On `AMBIGUOUS_MATCH` add context or constrain the target. On `NO_MATCH` read fresh text. On a lost response, repeat the preview with the original precondition. A `STALE_REVISION` error includes `current_revision` for readable, supported notes. If it matches the predicted revision, the desired bytes are present. Otherwise inspect the note before retrying. Blind retries can duplicate insertions.
 
-- The input file, combined text arguments and resulting file each have an 8 MiB limit. Replies fit 12 KiB. Bulk edits support up to 100,000 occurrences. Patches support up to 128 hunks and 128 MiB of estimated scan work, charged per hunk for the framed body and search pattern.
+- Input and resulting files default to 8 MiB each. Replies default to 12 KiB. Combined text arguments have an independent 8 MiB limit. Bulk edits support up to 100,000 occurrences. Patches support up to 128 hunks and 128 MiB of estimated scan work, charged per hunk for the framed body and search pattern.
 - Use UTF-8 with LF or CRLF. Writes preserve untouched bytes, the BOM, metadata and permission bits. They refuse malformed or ambiguous metadata boundaries, mixed endings, NUL, symlink paths and hard-linked targets. Lookup can follow allowed in-vault links.
 - Use a trusted local vault. An edit checks live bytes and identity before atomic replacement. In-process locks coordinate participating tools. Another editor or sync process can still write after the check. Pause competing writers for unattended bulk work and keep a backup. Restoring an older server does not undo edits.
 

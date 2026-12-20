@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from itertools import islice
 from typing import NamedTuple
 
-from .note_source import MAX_RESPONSE, EditError, Snapshot, fits, read_snapshot
+from .note_source import MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, NoteLimits, Snapshot, fits, read_snapshot
 
 
 class _Heading(NamedTuple):
@@ -199,10 +199,10 @@ def _hints(snapshot: Snapshot, starts: list[int]) -> dict[int, _Heading]:
 
 def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int = 3,
                  case_sensitive: bool = False, cursor: str | None = None,
-                 max_bytes: int | None = None) -> dict:
-    budget = MAX_RESPONSE if max_bytes is None else max_bytes
-    if type(budget) is not int or not 512 <= budget <= MAX_RESPONSE:
-        raise EditError("INVALID_PAGE_BUDGET", "Use a page budget of 512 to 12288 bytes.")
+                 max_bytes: int | None = None, limits: NoteLimits = NoteLimits()) -> dict:
+    budget = limits.response if max_bytes is None else max_bytes
+    if type(budget) is not int or not MIN_RESPONSE <= budget <= limits.response:
+        raise EditError("INVALID_PAGE_BUDGET", f"Use a page budget of {MIN_RESPONSE} to {limits.response} bytes.")
     if (type(context_lines) is not int or context_lines < 0 or type(case_sensitive) is not bool
             or not isinstance(query, str) or not query or "\0" in query):
         raise EditError("INVALID_ARGUMENT", "Provide a literal query and nonnegative line context.")
@@ -212,7 +212,7 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
         digest = hashlib.sha256(query.encode()).hexdigest()
     except UnicodeError:
         raise EditError("INVALID_ARGUMENT", "Use a UTF-8 query.") from None
-    snapshot = read_snapshot(vault_path, path)
+    snapshot = read_snapshot(vault_path, path, limits=limits)
     raw = snapshot.raw
     key = base64.urlsafe_b64encode(snapshot.path.encode()).decode().rstrip("=")
     prefix = f"v1.{key}.{digest}.{int(case_sensitive)}.{context_lines:x}.{budget}."
@@ -221,7 +221,7 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
     if cursor is not None:
         if not isinstance(cursor, str) or len(cursor) > budget or not cursor.startswith(prefix):
             raise invalid
-        parsed = re.fullmatch(r"([a-f0-9]{64})\.([1-9][0-9]{0,7})", cursor[len(prefix):])
+        parsed = re.fullmatch(r"([a-f0-9]{64})\.([1-9][0-9]{0,18})", cursor[len(prefix):])
         if not parsed:
             raise invalid
         if parsed[1] != snapshot.revision[7:]:
@@ -234,13 +234,14 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
     if not fits(result, budget):
         raise EditError("LIMIT_EXCEEDED", "Use a shorter query or a larger page budget.")
     # Even an empty snippet's field names take over 100 bytes. Keep one lookahead.
-    spans = list(islice(_matches(raw, query, case_sensitive, start), budget // 100 + 2))
+    lookahead = budget // 100 + 2
+    spans = list(islice(_matches(raw, query, case_sensitive, start), lookahead))
     if cursor is not None and (not spans or spans[0][0] != start):
         raise invalid
     if not spans:
         return result
     hints = _hints(snapshot, [a for a, _ in spans])
-    lines = array("I", [0])
+    lines = array("I" if len(raw) < 2**32 else "Q", [0])
     lines.extend(m.end() for m in _BREAK.finditer(raw))
     lines.append(len(raw))
     for i, (a, b) in enumerate(spans):
@@ -279,7 +280,45 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
             elif i:
                 result["matches"].pop()
                 result["next_cursor"] = previous
+                _check_continuation(result, path, raw, spans[i:], len(spans) == lookahead,
+                                    case_sensitive, budget)
                 return result
             else:
                 raise EditError("INVALID_PAGE_BUDGET", "Use a shorter query or a larger page budget.")
     return result
+
+
+def _check_continuation(result, path, raw, remaining, more_possible, case_sensitive, budget):
+    # Reserve the widest offsets for both sending and replaying the cursor.
+    width = len(raw)
+    cursor = result["next_cursor"].rsplit(".", 1)[0] + f".{width}"
+    query = result["query"]
+    if len(path.encode()) + len(query.encode()) + len(cursor) > MAX_ARGUMENT_BYTES:
+        raise EditError("LIMIT_EXCEEDED", "Use a shorter query to leave room for the cursor.")
+    match = dict(line=width, page_start_byte=width, snippet_start_byte=width,
+                 match_range=dict(start_byte=width, end_byte=width),
+                 editable=False, clipped=False, snippet="")
+    worst = dict(result, matches=[match], next_cursor=cursor)
+    error = EditError("INVALID_PAGE_BUDGET", "Use a shorter query or a larger page budget.")
+    if case_sensitive or raw.isascii():
+        remaining = remaining[:1]  # Every spelling has the same encoded size.
+    else:
+        # A folded character costs at most seven bytes after double escaping.
+        folded = query.casefold()
+        if fits(worst, budget - 7 * len(folded)):
+            return
+        if more_possible:
+            # Bound unseen spellings without rescanning every overlapping hit.
+            extra = {}
+            for char in set(raw.decode()):
+                if not char.isascii():
+                    for key in char.casefold():
+                        extra[key] = max(extra.get(key, 0), len(char.encode()) - len(key.encode()))
+            match["snippet"] = folded
+            if not fits(worst, budget - sum(extra.get(c, 0) for c in folded)):
+                raise error
+            return
+    for start, end in remaining:
+        match["snippet"] = raw[start:end].decode()
+        if not fits(worst, budget):
+            raise error

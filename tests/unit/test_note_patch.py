@@ -98,9 +98,8 @@ def test_scan_work_limit(monkeypatch):
     assert exc.value.extras["hunk"] == 2
 
 
-def test_replacement_size_limit(monkeypatch):
-    monkeypatch.setattr(note_patch, "MAX_SOURCE", 4)
+def test_replacement_size_limit():
     with pytest.raises(EditError) as exc:
-        patch_spans(b"A\nB", "@@\n-A\n+ZZ\n@@\n-B\n+CC", b"\n")
+        patch_spans(b"A\nB", "@@\n-A\n+ZZ\n@@\n-B\n+CC", b"\n", max_source_bytes=4)
     assert exc.value.code == "LIMIT_EXCEEDED"
     assert exc.value.extras["hunk"] == 2

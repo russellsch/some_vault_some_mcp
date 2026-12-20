@@ -20,6 +20,8 @@ from pathlib import Path
 
 import yaml
 
+from .core.note_source import MAX_RESPONSE, MAX_SOURCE, NoteLimits
+
 logger = logging.getLogger(__name__)
 
 
@@ -46,6 +48,8 @@ class VaultMcpConfig:
     # Folder names (any depth) hidden from the index and from listings.
     excluded_dirs: list[str] = field(default_factory=list)
     enable_note_editing: bool = False
+    max_read_response_bytes: int = MAX_RESPONSE
+    max_source_bytes: int = MAX_SOURCE
 
 
 def load_overrides(
@@ -111,6 +115,19 @@ def _normalize_dir_names(raw) -> list[str]:
     return [str(s).strip().lower() for s in items if s and str(s).strip()]
 
 
+def _byte_setting(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    value = value.strip()
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError(f"{name} must be a decimal byte count.")
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError(f"{name} is too large.") from None
+
+
 def load_config() -> VaultMcpConfig:
     """Build VaultMcpConfig from environment variables."""
     overrides, disabled, path_validation = load_overrides()
@@ -136,7 +153,13 @@ def load_config() -> VaultMcpConfig:
         os.getenv("VAULT_EXCLUDED_DIRS", "")
     )
 
+    limits = NoteLimits(
+        _byte_setting("VAULT_MAX_READ_RESPONSE_BYTES", MAX_RESPONSE),
+        _byte_setting("VAULT_MAX_SOURCE_BYTES", MAX_SOURCE),
+    )
     return VaultMcpConfig(
+        max_read_response_bytes=limits.response,
+        max_source_bytes=limits.source,
         vault_path=os.getenv("VAULT_PATH", ""),
         db_path=os.getenv("LANCE_DB_PATH", "./data/vault.lance"),
         transport=os.getenv("MCP_TRANSPORT", "sse"),
