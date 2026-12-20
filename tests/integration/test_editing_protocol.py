@@ -152,3 +152,24 @@ async def test_small_response_limits_before_writes(tmp_path):
     error = await server.call_tool("edit_note", dict(path="a", old_string="b", new_string="c"))
     assert json.loads(error.content[0].text)["code"] == "AMBIGUOUS_MATCH"
     assert len(error.to_mcp_result().model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+
+
+async def test_small_errors_keep_recovery_coordinates(tmp_path):
+    server = build_server(VaultMcpConfig(vault_path=str(tmp_path), enable_note_editing=True,
+                                         max_read_response_bytes=512), None)
+    title = "H" * 150
+    body = "x" * 300
+    (tmp_path / "a.md").write_text(f"# {title}\n{body}\n" * 2)
+    async with fastmcp.Client(server) as client:
+        for name, args in [("patch_note", dict(patch=f"@@\n-{body}\n+y")),
+                           ("edit_note", dict(section=title, old_string=body, new_string="y"))]:
+            result = await client.call_tool_mcp(name, dict(path="a", **args))
+            assert result.isError and len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+            data = json.loads(result.content[0].text)
+            assert data["code"] == "AMBIGUOUS_MATCH"
+            if name == "patch_note":
+                assert data["hunk"] == 1 and data["candidates"] == [{"line": 2}, {"line": 4}]
+            else:
+                assert data["current_revision"].startswith("sha256:")
+                assert data["candidates"] == [{"line": 1, "section_id": "s-0001"},
+                                               {"line": 3, "section_id": "s-0002"}]

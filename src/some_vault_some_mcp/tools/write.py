@@ -10,6 +10,7 @@ from pathlib import Path
 
 from some_vault_some_mcp.core.atomic_write import (
     atomic_create,
+    atomic_replace_bytes,
     atomic_write,
     file_generation,
     file_locks,
@@ -30,7 +31,7 @@ from some_vault_some_mcp.core.paths import (
     VaultPathError,
     walk_vault,
 )
-from some_vault_some_mcp.core.wikilinks import extract_wikilinks, resolve_wikilink, build_alias_map
+from some_vault_some_mcp.core.wikilinks import iter_wikilinks, resolve_wikilink, build_alias_map
 
 logger = logging.getLogger(__name__)
 
@@ -233,19 +234,18 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
 
             all_notes = walk_vault(vault_path) if fallback is None else fallback
 
+            note_contents = {}
+
             def _read_all():
                 for rel in all_notes:
                     try:
                         scanned[rel] = _scan_note(vault_path, rel)
-                    except (OSError, VaultPathError) as error:
+                        # Keep offsets stable while recognizing lone CR as a line break.
+                        note_contents[rel] = re.sub(r"\r(?!\n)", "\n", scanned[rel].raw.decode())
+                    except (OSError, VaultPathError, UnicodeDecodeError) as error:
                         failed_referrers.append({"path": rel, "error": str(error)})
 
             await anyio.to_thread.run_sync(_read_all)
-            # Match the legacy text writer's universal newline handling.
-            note_contents = {
-                rel: note.raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-                for rel, note in scanned.items()
-            }
             alias_map = build_alias_map(all_notes, note_contents)
 
         Path(full_new).parent.mkdir(parents=True, exist_ok=True)
@@ -279,46 +279,42 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
         for rel in all_notes:
             if rel == resolved_old:
                 continue
-            content = note_contents.get(rel, "")
-            new_content = content
-            needs_rewrite = False
+            pieces = []
+            cursor = 0
             alias_only = False
-            for link in extract_wikilinks(content):
-                target_raw = link["target"]
-                # Separate the file part from a #heading / ^block anchor.
-                m = re.match(r"^([^#^]*)([#^].*)?$", target_raw)
-                link_base = (m.group(1) if m else target_raw).strip()
-                anchor = m.group(2) if (m and m.group(2)) else ""
+            for start, link in iter_wikilinks(note_contents.get(rel, "")):
+                link_base = re.split(r"[#^]", link["target"], maxsplit=1)[0].rstrip()
                 if resolve_wikilink(link_base, rel, all_notes, alias_map) != resolved_old:
                     continue
-                needs_rewrite = True
                 # Path/basename links resolve WITHOUT the alias map — rewrite those.
                 # Alias links resolve only via the alias map; leave them (the alias
                 # moves with the file) but record them so the change is visible.
                 if resolve_wikilink(link_base, rel, all_notes, None) != resolved_old:
                     alias_only = True
                     continue
-                display = link["display_text"]
-                embed = "!" if link["is_embed"] else ""
-                disp = f"|{display}" if display is not None else ""
-                old_span = f"{embed}[[{target_raw}{disp}]]"
-                new_span = f"{embed}[[{new_no_ext}{anchor}{disp}]]"
-                if old_span in new_content:
-                    new_content = new_content.replace(old_span, new_span)
+                if link_base == new_no_ext:
+                    continue
+                if not pieces:
+                    content = scanned[rel].raw.decode()
+                pieces.extend((content[cursor:start], new_no_ext))
+                cursor = start + len(link_base)
 
-            if not needs_rewrite:
-                continue
-
-            if new_content != content:
+            if pieces:
+                pieces.append(content[cursor:])
                 try:
                     note = scanned[rel]
-                    async with file_locks(full_new, note.path) if fallback is None else nullcontext():
+
+                    def verify():
                         current = _identity(os.lstat(full_new), file_generation(full_new))
                         if destination is None or current != destination:
                             raise ValueError("Move destination changed before link rewrite")
                         if (not note.identity[1] and fallback is None) or _scan_note(vault_path, rel) != note:
                             raise ValueError("Referrer changed before link rewrite")
-                        await atomic_write(note.path, new_content)
+
+                    async with file_locks(full_new, note.path) if fallback is None else nullcontext():
+                        if resolve_vault_path(vault_path, rel) != note.path:
+                            raise ValueError("Referrer path changed before link rewrite")
+                        await atomic_replace_bytes(note.path, "".join(pieces).encode(), verify)
                     updated_referrers.append(rel)
                 except Exception as e:
                     logger.warning(f"Failed to rewrite links in {rel}: {e}")
@@ -326,10 +322,6 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
             elif alias_only:
                 # Only alias reference(s) — still resolve post-move, nothing to do.
                 skipped_alias_referrers.append(rel)
-            else:
-                # Detected a reference we could not textually rewrite — surface it
-                # instead of silently leaving a broken link.
-                failed_referrers.append({"path": rel, "error": "could not rewrite link text"})
 
     return {
         "updated_referrers": updated_referrers,

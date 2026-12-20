@@ -57,15 +57,24 @@ def get_note_split_status(config, split_id=None, cursor=None):
         if match[1] != token:
             raise EditError("STALE_CURSOR", "Split status changed.")
         index = int(match[2])
+    budget = config.max_read_response_bytes
+    if split_id and not index:
+        # Continuations can omit the backup and advice already shown on the first page.
+        minimal = {k: v for k, v in page.items() if k not in ("backup", "advice")}
+        for i, path in enumerate(items[1:], 2):
+            following = f"status1-{token}-{i}" if i < len(items) else None
+            if not fits(dict(minimal, paths=[path], next_cursor=following), budget):
+                raise EditError("INVALID_PAGE_BUDGET", "Increase the response limit for split status.")
     for i in range(index, len(items)):
         bucket.append(items[i])
         previous = page["next_cursor"]
         page["next_cursor"] = f"status1-{token}-{i+1}" if i+1 < len(items) else None
-        if not fits(page, config.max_read_response_bytes):
-            if "advice" in page:
-                page.pop("advice")
-                if fits(page, config.max_read_response_bytes):
-                    continue
+        if not fits(page, budget):
+            page.pop("advice", None)
+            if index and not fits(page, budget):
+                page.pop("backup", None)
+            if fits(page, budget):
+                continue
             bucket.pop()
             page["next_cursor"] = previous
             if not bucket:

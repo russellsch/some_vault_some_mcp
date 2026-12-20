@@ -413,3 +413,76 @@ def test_qualified_wiki_avoids_unrelated_basename(vault, tmp_path, folder):
     (other / child).write_text("# Topic\n")
     ref.write_text(f"[[other/{child}]]")
     check_restore(vault, plan.path, plan.original, plan.children, hub=plan.hub)
+
+
+@pytest.mark.parametrize("case", ["canvas", "space", "canvas_text", "protected"])
+def test_surviving_references_to_noncanonical_paths(vault, tmp_path, case):
+    from urllib.parse import quote
+
+    name = " Long.md" if case in ("space", "canvas_text") else "Long.md"
+    (tmp_path / name).write_text("# Topic\n")
+    plan = build_plan(vault, name)
+    assert not plan.blockers
+    for target in (name, next(iter(plan.children))):
+        embed = f"![preview]({quote(target)}#Topic)"
+        if case in ("canvas", "canvas_text"):
+            node = (canvas_node(type="file", file="./sub/../" + target) if case == "canvas" else
+                    canvas_node(type="text", text=embed))
+            (tmp_path / "Board.canvas").write_text(json.dumps({"nodes": [node]}))
+        else:
+            folder = tmp_path / "notes/.vault-mcp-transactions" if case == "protected" else tmp_path
+            folder.mkdir(parents=True, exist_ok=True)
+            text = f"[[{target}#Topic]]" if case == "protected" else embed
+            (folder / "private-marker.md").write_text(text)
+        if target == name:
+            blocked = build_plan(vault, name)
+            assert "UNSAFE_REFERENCE" in blocked.blockers and blocked.plan_id != plan.plan_id
+            if case == "protected":
+                assert blocked.findings == [{"code": "UNSAFE_REFERENCE"}]
+        else:
+            with pytest.raises(EditError) as exc:
+                check_restore(vault, name, plan.original, plan.children, hub=plan.hub)
+            assert exc.value.code == "UNSAFE_REFERENCE"
+
+
+@pytest.mark.parametrize("path", ["../Long.md", "/Long.md", "C:/Long.md"])
+def test_unverifiable_canvas_path(vault, tmp_path, path):
+    node = canvas_node(type="file", file=path)
+    (tmp_path / "Board.canvas").write_text(json.dumps({"nodes": [node]}))
+    assert "SCAN_INCOMPLETE" in build_plan(vault, "Long").blockers
+
+
+def test_hub_link_must_resolve_to_unique_destination(vault, tmp_path):
+    (tmp_path / "out").mkdir()
+    plan = build_plan(vault, "Long", "out")
+    assert not plan.blockers
+    other = tmp_path / "OUT"
+    if other.exists():
+        pytest.skip("Case-insensitive filesystem")
+    other.mkdir()
+    (other / next(iter(plan.children)).split("/")[-1]).write_text("unrelated")
+    assert "DESTINATION_EXISTS" in build_plan(vault, "Long", "out").blockers
+
+
+@pytest.mark.parametrize("prefix", ["first `a\nb`\n", '[ref](target.md\n "two\nlines") ', "![a\nb](target.md)\n"])
+@pytest.mark.parametrize("ref", ["[[Long#Topic]]", "[a](Long.md#Topic)", "![preview](Long.md)", "$math$"])
+def test_reference_lines_after_multiline_inline_tokens(vault, tmp_path, prefix, ref):
+    (tmp_path / "Ref.md").write_text(prefix + ref)
+    finding, = build_plan(vault, "Long").findings
+    assert finding["line"] == 3
+
+
+def test_plan_never_issues_cursor_to_oversized_finding(vault, tmp_path):
+    vault.max_read_response_bytes = 1024
+    (tmp_path / "Ref.md").write_text("[[Long#" + "x" * 1500 + "]]")
+    with pytest.raises(EditError) as error:
+        plan_note_split(vault, "Long")
+    assert error.value.code == "INVALID_PAGE_BUDGET"
+
+
+@pytest.mark.parametrize(("path", "prefix"), [("#Lead.md", b"./%23Lead"), ("?Q.md", b"./%3FQ")])
+def test_encoded_leading_delimiters_in_hub_links(vault, tmp_path, path, prefix):
+    (tmp_path / path).write_text("# Topic\n")
+    plan = build_plan(vault, path)
+    assert not plan.blockers
+    assert b"(" + prefix + b"-0001-Topic.md)" in plan.hub

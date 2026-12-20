@@ -11,10 +11,11 @@ from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import yaml
 from markdown_it import MarkdownIt
+from markdown_it.rules_inline import backtick, image, link
 
 from ..models import CanvasData
 from .frontmatter import _normalize_frontmatter, frontmatter_boundary
@@ -98,9 +99,24 @@ def _wiki(state, silent):
     return True
 
 
+def _track_end(rule):
+    # Inline code and link titles can consume newlines without emitting break tokens.
+    def parse(state, silent):
+        before = len(state.tokens)
+        if not rule(state, silent):
+            return False
+        if not silent and len(state.tokens) > before:
+            state.tokens[-1].meta["source_end"] = state.pos
+        return True
+    return parse
+
+
 _WIKI = re.compile(r"(!?)\[\[([^\[\]\r\n]+)\]\]")
 _PARSER = MarkdownIt("commonmark")
 _PARSER.inline.ruler.before("link", "wikilink", _wiki)
+_PARSER.inline.ruler.at("backticks", _track_end(backtick))
+_PARSER.inline.ruler.at("link", _track_end(link))
+_PARSER.inline.ruler.at("image", _track_end(image))
 _BLOCKS = {"paragraph", "heading", "bullet_list", "ordered_list", "list_item", "blockquote"}
 _INLINE = {"text", "softbreak", "hardbreak", "em_open", "em_close", "strong_open",
            "strong_close", "code_inline", "link_close"}
@@ -126,6 +142,7 @@ def _markdown(doc, text, offset=0, node=None, source=False):
         if token.level >= _PARSER.options["maxNesting"] - 1:
             doc.unsupported.append((line, node))
         if token.type == "inline":
+            previous, mapped_line = 0, line
             for item in token.children or ():
                 kind = item.type
                 if kind in ("wiki", "wiki_embed", "link_open", "image"):
@@ -142,6 +159,10 @@ def _markdown(doc, text, offset=0, node=None, source=False):
                     doc.unsupported.append((line, node))
                 if kind in ("softbreak", "hardbreak"):
                     line += 1
+                elif "source_end" in item.meta:
+                    end = item.meta["source_end"]
+                    mapped_line += token.content.count("\n", previous, end)
+                    previous, line = end, mapped_line
             continue
         level, title = 0, ""
         if token.type == "heading_open":
@@ -226,7 +247,10 @@ class _Candidates:
 
     def resolve(self, referrer, kind, target):
         if kind == "canvas":
-            return self.exact.get(key(target), set()), "vault_path"
+            path = posixpath.normpath(target.replace("\\", "/"))
+            if path in (".", "..") or path.startswith(("/", "../")) or "\0" in path or re.match(r"^[a-zA-Z]:", path):
+                _incomplete()
+            return self.exact.get(key(path), set()), "vault_path"
         path = target.partition("#")[0]
         if kind in ("link", "image"):
             path = path.partition("?")[0]
@@ -253,7 +277,9 @@ class _Candidates:
         return matches, reason
 
     def _lookup(self, referrer, kind, path):
-        name = key(path.replace("\\", "/").strip())
+        name = key(path.replace("\\", "/"))
+        if kind.startswith("wiki"):
+            name = name.strip()
         if not name:
             return {referrer}, "local"
         relative = posixpath.normpath(posixpath.join(posixpath.dirname(key(referrer)), name))
@@ -278,19 +304,24 @@ class _Candidates:
         return result, "relative"
 
 
+def hub_target(path, child):
+    relative = posixpath.relpath(child, posixpath.dirname(path) or ".")
+    return quote("./" + relative if relative.startswith(("#", "?")) else relative)
+
+
 def _incomplete():
     raise EditError("SCAN_INCOMPLETE", "Cannot verify every required vault view.")
 
 
-def _walk(directory):
+def _walk(directory, *, root=True):
     for entry in sorted(os.scandir(directory), key=lambda e: e.name):
-        if entry.name.casefold() in {".git", ".trash", TRANSACTIONS}:
+        if entry.name.casefold() in {".git", ".trash"} or root and entry.name == TRANSACTIONS:
             continue
         info = entry.stat(follow_symlinks=False)
         if linked(info):
             _incomplete()
         if stat.S_ISDIR(info.st_mode):
-            yield from _walk(entry.path)
+            yield from _walk(entry.path, root=False)
         elif stat.S_ISREG(info.st_mode):
             yield Path(entry.path), info.st_size
         elif entry.name.lower().endswith((".md", ".canvas")):
@@ -351,6 +382,12 @@ def scan(config, path, original, children, hub, source, ranges, *, restoring=Fal
     except (OSError, UnicodeError, TypeError, ValueError, AttributeError, KeyError,
             RecursionError, OverflowError, EditError):
         _incomplete()
+
+    if not restoring:
+        for child in children:
+            if after.resolve(path, "link", hub_target(path, child))[0] != {child}:
+                report(path, "DESTINATION_EXISTS", None, None)
+                break
 
     starts = [r["start_byte"] for r in ranges]
     lines = [0, *(m.end() for m in re.finditer(b"\n", original))]

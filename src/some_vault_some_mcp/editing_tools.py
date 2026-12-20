@@ -29,7 +29,13 @@ def _result(data, budget, mixed=False):
         return ToolResult(content=data)
     marker = data["kind"] if mixed else None
     if data["kind"] == "error" and wire_size(json_text(data), marker) > budget:
-        data = {key: data[key] for key in ("kind", "code", "message")}
+        if data.get("candidates"):
+            data = dict(data, candidates=[
+                {k: v for k, v in candidate.items() if k in ("line", "section_id")}
+                for candidate in data["candidates"]
+            ])
+        if wire_size(json_text(data), marker) > budget:
+            data = {key: data[key] for key in ("kind", "code", "message", "hunk") if key in data}
     if wire_size(json_text(data), marker) > budget:
         data = dict(kind="error", code="LIMIT_EXCEEDED", message="Result too large. Narrow the request.")
     return ToolResult(content=json_text(data), is_error=data["kind"] == "error",

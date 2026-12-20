@@ -664,3 +664,51 @@ async def test_large_edited_child_finalize(vault, detached):
         assert error.value.code == "OUTPUT_CHANGED"
         assert (await finalize_note_split(config, sid))["state"] == "FINALIZED"
         assert child.read_bytes() == b"X" * (config.max_source_bytes + 1)
+
+
+@pytest.mark.parametrize("undo", [False, True])
+async def test_failed_finalize_is_not_a_success_receipt(vault, monkeypatch, undo):
+    import errno
+
+    root, config, _ = vault
+    sid = (await apply(vault))["split_id"]
+    if undo:
+        await undo_note_split(config, sid)
+
+    def no_space(*args):
+        raise OSError(errno.ENOSPC, "Out of space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.Storage, "create", no_space)
+        with pytest.raises(EditError) as exc:
+            await finalize_note_split(config, sid)
+        assert exc.value.code == "SPLIT_FAILED"
+    detail = get_note_split_status(config, sid)
+    assert detail["state"] == ("UNDONE" if undo else "HUB_COMMITTED")
+    assert (root / detail["backup"]).read_bytes() == ORIGINAL
+    assert (await finalize_note_split(config, sid))["state"] == "FINALIZED"
+
+
+@pytest.mark.parametrize("length", [210, 240])
+async def test_status_cursors_for_long_child_paths(vault, length):
+    root, config, _ = vault
+    folder = "x" * length
+    (root / folder).mkdir()
+    plan = build_plan(config, "Long", folder, 22)
+    sid = (await apply_note_split(config, plan.path, plan.plan_id, plan.revision, folder, 22))["split_id"]
+    config.max_read_response_bytes = 512
+    if length == 240:
+        with pytest.raises(EditError) as exc:
+            get_note_split_status(config, sid)
+        assert exc.value.code == "INVALID_PAGE_BUDGET"
+        return
+    page = get_note_split_status(config, sid)
+    assert "backup" in page and page["next_cursor"]
+    paths = []
+    while True:
+        assert fits(page, 512)
+        paths.extend(page["paths"])
+        if not page["next_cursor"]:
+            break
+        page = get_note_split_status(config, sid, cursor=page["next_cursor"])
+    assert paths == [plan.path, *plan.children]

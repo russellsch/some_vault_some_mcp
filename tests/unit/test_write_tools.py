@@ -298,3 +298,41 @@ async def test_move_note_rewrites_all_referrer_forms(tmp_path):
     assert result["failed_referrers"] == []
     assert set(result["updated_referrers"]) == {
         "ref_exact.md", "ref_suffix.md", "ref_heading.md", "ref_embed.md"}
+
+
+async def test_move_rewrites_only_live_targets_and_preserves_source_bytes(tmp_path):
+    (tmp_path / "old.md").write_bytes(b"target")
+    invalid = tmp_path / "invalid.md"
+    invalid.write_bytes(b"[[old]]\r\nlegacy \xff\r\n")
+    ref = tmp_path / "ref.md"
+    raw = (b"\xef\xbb\xbf`[[old]]` and ![[ old#Topic | Label ]]\r\n"
+           b"```\r\n[[old]]\r\n```\nreal [[old]]\rfinal [[old^id]]")
+    ref.write_bytes(raw)
+    result = await move_note(str(tmp_path), "old", "new")
+    assert result["updated_referrers"] == ["ref.md"]
+    assert [x["path"] for x in result["failed_referrers"]] == ["invalid.md"]
+    assert invalid.read_bytes() == b"[[old]]\r\nlegacy \xff\r\n"
+    assert ref.read_bytes() == (b"\xef\xbb\xbf`[[old]]` and ![[ new#Topic | Label ]]\r\n"
+                                b"```\r\n[[old]]\r\n```\nreal [[new]]\rfinal [[new^id]]")
+
+
+@pytest.mark.parametrize("example", [
+    "\ufeff```md\r\n[[old]]\r\n```\r\n", "``[[old]]`` and ", "`a\n[[old]]` and ", "``x` [[old]]`` and ",
+])
+async def test_move_preserves_code_examples(tmp_path, example):
+    (tmp_path / "old.md").write_text("source")
+    ref = tmp_path / "ref.md"
+    ref.write_bytes((example + "[[old]]").encode())
+    result = await move_note(str(tmp_path), "old", "new")
+    assert result["updated_referrers"] == ["ref.md"]
+    assert ref.read_bytes() == (example + "[[new]]").encode()
+
+
+@pytest.mark.parametrize("text", ["# A `\n[[old]]\n# B `\n", "- a `\n- [[old]]\n- b `\n"])
+async def test_move_does_not_join_backticks_across_blocks(tmp_path, text):
+    (tmp_path / "old.md").write_bytes(b"source")
+    ref = tmp_path / "ref.md"
+    ref.write_bytes(text.encode())
+    result = await move_note(str(tmp_path), "old", "new")
+    assert result["updated_referrers"] == ["ref.md"]
+    assert ref.read_bytes() == text.replace("[[old]]", "[[new]]").encode()

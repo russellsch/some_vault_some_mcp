@@ -8,13 +8,12 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote
 
 import yaml
 
 from .note_source import EditError, NoteLimits, fits, read_snapshot, revision
 from .paths import check_blocked_suffixes, ensure_md_extension, is_index_excluded
-from .split_references import TRANSACTIONS, key, linked, metadata, parse_note, scan
+from .split_references import TRANSACTIONS, hub_target, key, linked, metadata, parse_note, scan
 
 
 VERSION = 1
@@ -64,7 +63,7 @@ def _slug(title):
 
 
 def _render_hub(path, prefix, children, newline):
-    links = [f"- [Part {number}]({quote(posixpath.relpath(child, posixpath.dirname(path) or '.'))})\n"
+    links = [f"- [Part {number}]({hub_target(path, child)})\n"
              for number, child in enumerate(children, 1)]
     return prefix + "".join(links).encode().replace(b"\n", newline)
 
@@ -270,6 +269,14 @@ def plan_note_split(config, path, destination_folder=None, max_bytes=None, curso
             "child_count": len(entries), "finding_count": len(plan.findings),
             "children": [], "findings": [], "next_cursor": None}
     budget = config.max_read_response_bytes
+    if not index:
+        # A later finding can be much larger than a child descriptor.
+        for i in range(1, total):
+            field = "children" if i < len(entries) else "findings"
+            item = entries[i] if i < len(entries) else plan.findings[i - len(entries)]
+            following = f"split1-{plan.plan_id}-{i+1}" if i+1 < total else None
+            if not fits({**page, field: [item], "next_cursor": following}, budget):
+                raise EditError("INVALID_PAGE_BUDGET", "Increase the server response limit to display this plan.")
     while index < total:
         bucket = page["children"] if index < len(entries) else page["findings"]
         bucket.append(entries[index] if index < len(entries) else plan.findings[index - len(entries)])

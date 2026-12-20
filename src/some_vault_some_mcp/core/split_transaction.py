@@ -505,6 +505,6 @@ def change(store, config, split_id, action):
         if isinstance(error, EditError) and error.code != ATTENTION:
             raise
         result = _recover(store, config, split_id)
-        if result["state"] in STABLE and result["state"] != "UNDONE":
+        if result["state"] in STABLE and not (action == "undo" and result["state"] == "UNDONE"):
             raise EditError("SPLIT_FAILED", "Operation could not start. Check split status.") from None
         return result
