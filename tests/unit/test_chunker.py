@@ -232,3 +232,40 @@ def test_strip_html_preserves_generics_in_fenced_code():
     joined = "\n".join(c["content"] for c in chunks)
     assert "List<int>" in joined          # generics in code preserved
     assert "<b>" not in joined            # real HTML outside code still stripped
+
+
+@pytest.mark.parametrize(("html", "content", "span"), [
+    ("<b>AT&T Labs, R&B, soul</b>", "AT&T Labs, R&B, soul", "AT&T Labs, R&B, soul"),
+    ("<b>&eacute;</b>", "é", "&eacute;"),
+    ("<b>&#x1F600;</b>", "😀", "&#x1F600;"),
+    ("<b>&NotEqualTilde;</b>", "≂̸", "&NotEqualTilde;"),
+    ("<b>text</b> &mark", "text &mark", "text</b> &mark"),
+    ("foo <incomplete", "foo <incomplete", "foo <incomplete"),
+    ("<b>é &amp; 文</b> <draft", "é & 文 <draft", "é &amp; 文</b> <draft"),
+])
+def test_html_chunk_source_extent(html, content, span):
+    text = "# 世界\r\n" + html
+    chunk, = chunk_markdown("note.md", text)
+    assert chunk["content"] == content
+    assert text.encode()[chunk["source_start_byte"]:chunk["source_end_byte"]] == span.encode()
+
+
+def test_dense_outline_is_not_retained(monkeypatch):
+    from weakref import WeakValueDictionary
+    from some_vault_some_mcp.core import note_navigation as nav
+
+    class Title(str):
+        pass
+
+    live = WeakValueDictionary()
+    headings = nav._headings
+
+    def track(snapshot):
+        for h in headings(snapshot):
+            title = Title(h.titles[-1])
+            live[id(title)] = title
+            assert len(live) < 10
+            yield h._replace(titles=(title,))
+
+    monkeypatch.setattr(nav, "_headings", track)
+    assert chunk_markdown("note.md", "# A\n" * 5000) == []

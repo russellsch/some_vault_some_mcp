@@ -11,7 +11,7 @@ Internal server code that needs to read .obsidian/ (e.g. daily-notes.json)
 calls resolve_internal() which skips the excluded-dir check.
 
 Two exclusion rules live here and they differ on purpose:
-- The MCP boundary (`_check_excluded`) denies only the three names in
+- The MCP boundary (`_check_excluded`) denies only the reserved names in
   EXCLUDED_DIRS. A tool call with an exact path into any other folder works.
 - Index exclusion (`is_index_excluded`) is wider: it also skips any directory
   segment that starts with "." and any folder name set by
@@ -25,7 +25,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 
-EXCLUDED_DIRS = frozenset([".obsidian", ".git", ".trash"])
+EXCLUDED_DIRS = frozenset([".obsidian", ".git", ".trash", ".vault-mcp-transactions"])
 
 # Extra folder names hidden from the index (see configure_excluded_dirs). Read
 # this at call time via the module attribute; never `from paths import` it,
@@ -67,6 +67,11 @@ def is_index_excluded(rel: str) -> bool:
         if low in EXCLUDED_DIRS or low in _extra_excluded:
             return True
     return False
+
+
+def discoverable_note_path(rel: str) -> bool:
+    """Whether a Markdown path matches the vault walk's glob and exclusions."""
+    return Path(rel).match("*.md") and not is_index_excluded(rel)
 
 
 class VaultPathError(Exception):

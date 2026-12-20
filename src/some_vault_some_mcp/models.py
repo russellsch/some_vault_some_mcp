@@ -30,11 +30,23 @@ class SearchResult(BaseModel):
     tags: list[str] = []
     projects: list[str] = []
     area: str | None = None
+    source_revision: str | None = None
+    page_start_byte: int | None = None
+    source_start_byte: int | None = None
+    source_end_byte: int | None = None
+    section_id: str | None = None
+    clipped: bool = False
 
 
 class TextSearchMatch(BaseModel):
     line: int
+    hit_offset: int = 0
     content: str
+    source_revision: str | None = None
+    page_start_byte: int | None = None
+    match_start_byte: int | None = None
+    match_end_byte: int | None = None
+    clipped: bool = False
 
 
 class TextSearchResult(BaseModel):

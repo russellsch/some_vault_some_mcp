@@ -348,7 +348,7 @@ async def test_link_writes_start_only_after_successful_move(tmp_path, monkeypatc
     source.write_text("target", encoding="utf-8")
     referrer.write_text("See [[source]]", encoding="utf-8")
     moved = False
-    real_atomic_write = write.atomic_write
+    real_atomic_write = write.atomic_replace_bytes
 
     def perform_move(old, new, _vault):
         nonlocal moved
@@ -356,12 +356,12 @@ async def test_link_writes_start_only_after_successful_move(tmp_path, monkeypatc
         Path(old).rename(new)
         moved = True
 
-    async def checked_write(path, content):
+    async def checked_write(path, content, verify):
         assert moved
-        await real_atomic_write(path, content)
+        await real_atomic_write(path, content, verify)
 
     monkeypatch.setattr(write, "exclusive_move", perform_move)
-    monkeypatch.setattr(write, "atomic_write", checked_write)
+    monkeypatch.setattr(write, "atomic_replace_bytes", checked_write)
 
     result = await write.move_note(str(tmp_path), "source.md", "destination.md")
 
@@ -404,7 +404,7 @@ async def test_failed_move_does_not_write_links(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         write,
-        "atomic_write",
+        "atomic_replace_bytes",
         lambda *_args: pytest.fail("link write happened before move success"),
     )
 

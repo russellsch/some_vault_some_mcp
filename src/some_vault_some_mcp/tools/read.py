@@ -245,3 +245,86 @@ def _build_metadata(vault_path: str, rel_path: str, include_content: bool) -> No
         area=str(area) if area else None,
         created=created,
     )
+
+
+def _legacy_text(snapshot, daily_date, resource):
+    """Render the original four display formats from the same live snapshot."""
+    import json
+
+    text = snapshot.raw.decode().replace("\r\n", "\n").replace("\r", "\n")
+    fm, body = parse_frontmatter(text)
+    if resource:
+        return body
+    lines = []
+    if daily_date is not None:
+        lines.extend((f"Daily Note: {daily_date}", f"Path: {snapshot.path}", ""))
+    if fm:
+        lines.append("--- Frontmatter ---")
+        for key, value in fm.items():
+            lines.append(f"{key}: {json.dumps(value, default=lambda d: d.isoformat())}")
+        lines.extend(("--- End Frontmatter ---", ""))
+    if daily_date is not None:
+        lines.append(body)
+        return "\n".join(lines)
+    if tags := extract_all_tags(text):
+        lines.extend((f"Tags: {', '.join(tags)}", ""))
+    return "\n".join(lines) + body
+
+
+def read_page(vault_path, limits, names, *, mode="note", path=None, date=None, cursor=None,
+              max_bytes=None, start_byte=None, expected_revision=None, section_id=None,
+              include_descendants=False, uri=None):
+    """Resolve a caller's first read once. Never retarget a bound request by basename."""
+    from ..core.note_pages import invalid_cursor, page, parse_cursor
+    from ..core.note_source import EditError, read_snapshot, wire_size
+    from . import daily
+
+    parsed = parse_cursor(cursor)
+    bound = parsed is not None or expected_revision is not None or start_byte is not None or mode == "section"
+    clock = formatted = None
+    if mode == "daily":
+        try:
+            if parsed:
+                if not parsed[4]:
+                    raise invalid_cursor()
+                captured = daily.datetime.strptime(parsed[4], "%Y%m%d%H%M%S")
+                if date is not None and daily.parse_date_str(date).date() != captured.date():
+                    raise invalid_cursor()
+            else:
+                captured = daily.parse_date_str(date) if date else daily.datetime.now()
+            path, formatted = daily._resolve_daily_note_path(vault_path, captured=captured)
+            clock = f"{captured.year:04d}" + captured.strftime("%m%d%H%M%S")
+        except ValueError:
+            raise EditError("INVALID_ARGUMENT", "Invalid daily note settings or date. Use YYYY-MM-DD.") from None
+    elif not bound:
+        if (not path or len(path) > 4096 or path.startswith(("/", "\\"))
+                or ".." in path.replace("\\", "/").split("/") or path[1:2] == ":"):
+            raise EditError("INVALID_PATH", "Use a vault-relative note path.")
+        try:
+            resolved = _resolve_note_relpath(vault_path, path)
+        except (OSError, ValueError):
+            raise EditError("INVALID_PATH", "Cannot resolve the note path.") from None
+        if resolved is None:
+            raise EditError("NOT_FOUND", "Note not found.")
+        path = Path(resolved).as_posix()
+
+    note = read_snapshot(vault_path, path, limits=limits)
+    if bound and note.path != path:
+        raise invalid_cursor() if parsed else EditError("INVALID_PATH", "Use the exact resolved_path.")
+    if mode in ("daily", "note") and not bound and max_bytes is None:
+        try:
+            text = _legacy_text(note, formatted, uri is not None)
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            pass  # A value without a display representation can still be read raw.
+        else:
+            if wire_size(text, uri=uri) <= limits.response:
+                return text
+    if uri and mode == "daily" and "get_daily_note" not in names:
+        mode, formatted, clock = "note", None, None
+    reader = "get_daily_note" if mode == "daily" else "get_note"
+    tools = [names[key] for key in (reader, "find_in_note") if key in names]
+    if uri and reader not in names:
+        raise EditError("NAVIGATION_DISABLED", "No enabled tool can continue this resource.")
+    return page(note, mode=mode, parsed=parsed, start_byte=start_byte, expected_revision=expected_revision,
+                max_bytes=max_bytes, section_id=section_id, descendants=include_descendants,
+                clock=clock, date=formatted, read_tools=tools, uri=uri)

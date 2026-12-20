@@ -56,14 +56,14 @@ def test_area_filter_exact_no_substring_bleed(indexed):
 
 
 def test_semantic_scores_bounded_0_1(indexed):
-    _, db_path = indexed
-    results = semantic_search("assignments and school", db_path, MockProvider(), top_k=10)
+    vault, db_path = indexed
+    results = semantic_search("assignments and school", db_path, MockProvider(), top_k=10, vault_path=vault)
     assert results
     assert all(0.0 <= r.score <= 1.0 for r in results), [r.score for r in results]
 
 
 def test_hybrid_scores_bounded_0_1(indexed):
-    _, db_path = indexed
-    results = hybrid_search("clever painting ideas", db_path, MockProvider(), top_k=10)
+    vault, db_path = indexed
+    results = hybrid_search("clever painting ideas", db_path, MockProvider(), top_k=10, vault_path=vault)
     assert results
     assert all(0.0 <= r.score <= 1.0 for r in results), [r.score for r in results]

@@ -1,0 +1,532 @@
+"""Crash-recoverable note splits. The caller holds the vault mutation gate."""
+
+import errno
+import hashlib
+import json
+import os
+import re
+import secrets
+from contextlib import suppress
+from copy import copy
+
+from . import note_split
+from .note_source import EditError, json_text, revision
+from .split_storage import ROOT, Storage, confined, identity, require, unsupported
+
+ID = re.compile("[0-9a-f]{32}")
+STABLE = {"HUB_COMMITTED", "UNDONE"}
+ATTENTION = "NEEDS_ATTENTION"
+JOURNAL = "journal.json"
+MAX_JOURNAL = 128 * 1024 * 1024
+_FAILURES = (EditError, OSError, ValueError, KeyError, TypeError, IndexError, RecursionError)
+
+
+def _encode(data):
+    raw = json_text(data).encode()
+    return revision(raw).encode() + b"\n" + raw
+
+
+def _load(store, path, split_id):
+    info, raw = store.read(path, MAX_JOURNAL, private=True)
+    checksum, _, body = raw.partition(b"\n")
+    require(info.st_nlink == 1 and revision(body).encode() == checksum)
+    data = json.loads(body)
+    require(isinstance(data, dict) and data["id"] == split_id and data["version"] == 1)
+    require(data["state"] in STABLE | {ATTENTION, "PREPARING", "CHILDREN_READY",
+                                     "SOURCE_MOVED", "ROLLING_BACK", "UNDOING", "FINALIZING"})
+    for path in data["paths"]:
+        note_split.check_split_path(path)
+        require(path.lower().endswith(".md"))
+    require(data["paths"] and len(set(data["paths"])) == len(data["paths"]))
+    manifest = data["manifest"]
+    encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    require(hashlib.sha256(encoded).hexdigest() == data["plan"])
+    require(data["paths"] == [manifest["path"], *(item["path"] for item in manifest["children"])])
+    require(data["source"]["hash"] == manifest["revision"])
+    require(isinstance(data["files"], dict) and 0 <= data["count"] < len(data["paths"]))
+    if data["state"] in STABLE:
+        expected = {"backup", *(f"o{i}" for i in range(len(data["paths"])))}
+        if data["state"] == "HUB_COMMITTED":
+            expected.add("original")
+        else:
+            expected.update(f"q{i}" for i in range(len(data["paths"])))
+        require(set(data["files"]) == expected)
+    for key in data["files"]:
+        require(re.fullmatch(r"backup|original|[oq][0-9]+", key))
+    require(isinstance(data["dirs"], dict) and isinstance(data["seq"], int))
+    return data
+
+
+class Transaction:
+    def __init__(self, store, config, split_id):
+        # Share the open vault descriptor, never another journal's directory history.
+        self.s = copy(store)
+        self.s.directories = store.directories.copy()
+        self.config = config
+        self.id = split_id
+        self.folder = f"{ROOT}/{split_id}"
+
+    def private(self, key):
+        return f"{self.folder}/{key}"
+
+    def load(self, *, resume=False):
+        self.d = _load(self.s, self.private(JOURNAL), self.id)
+        self.pending_update = self.s.stat(self.private("next")) is not None
+        if self.pending_update:
+            pending = _load(self.s, self.private("next"), self.id)
+            require(pending["seq"] == self.d["seq"] + 1 and pending["plan"] == self.d["plan"])
+            if resume:
+                self.s.move(self.private("next"), self.private(JOURNAL), replace_journal=True)
+                self.pending_update = False
+            self.d = pending
+        self.paths = self.d["paths"]
+        self.files = self.d["files"]
+        for path, key in self.d["dirs"].items():
+            require(self.s.directories.setdefault(path, key) == key)
+        return self
+
+    def save(self, **changes):
+        self.d.update(changes)
+        self.d["seq"] += 1
+        raw = _encode(self.d)
+        require(len(raw) <= MAX_JOURNAL)
+        if self.d["seq"] == 1:
+            self.s.create(self.private(JOURNAL), raw)
+        else:
+            self.s.create(self.private("next"), raw)
+            self.s.move(self.private("next"), self.private(JOURNAL), replace_journal=True)
+
+    def receipt(self):
+        return {"split_id": self.id, "state": self.d["state"]}
+
+    def read(self, key, path=None, *, allow_live_edit=False):
+        record = self.files[key]
+        path = path or self.private(key)
+        allow_live_edit = allow_live_edit and key.startswith("o") and key != "original"
+        info, raw = self.s.read(path, record["size"], allow_resize=allow_live_edit)
+        require(identity(info) == record["inode"])
+        if key == "original":
+            require([info.st_uid, info.st_gid, info.st_mode] == self.d["metadata"])
+            require(info.st_nlink == 1)
+        elif key == "backup":
+            require(info.st_nlink == 1 and not info.st_mode & 0o077)
+        elif not allow_live_edit:
+            require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
+        if raw is None or revision(raw) != record["hash"]:
+            require(allow_live_edit)
+            live = self.s.stat(self.paths[int(key[1:])])
+            require(live is not None and identity(live) == record["inode"])
+        return raw
+
+    def originals(self):
+        if "backup" in self.files:
+            self.read("backup")
+        if "original" in self.files:
+            self.read("original")
+
+    def stage(self, key, raw):
+        def remember(inode):
+            self.files[key] = dict(inode=inode, hash=revision(raw), size=len(raw))
+            self.save(creating=key)
+        self.s.create(self.private(key), raw, remember)
+        self.read(key)
+        self.save(creating=None)
+
+    def output(self, index, *, public=False):
+        key = f"o{index}"
+        raw = self.read(key)
+        if public:
+            self.read(key, self.paths[index])
+        return raw
+
+    def validate(self):
+        self.originals()
+        original = self.read("original") if "original" in self.files else self.live_original()
+        published = set()
+        for i in range(1, self.d["count"] + 1):
+            self.output(i, public=True)
+            published.add(self.paths[i])
+        plan = note_split.build_plan(self.config, self.paths[0], self.d["destination"],
+                                     self.d["target"], original=original, published=published)
+        if plan.plan_id != self.d["plan"] or plan.hub != self.output(0):
+            raise EditError("STALE_PLAN", "Plan changed during publication.")
+        plan.require_safe()
+        for path, key in self.d["dirs"].items():
+            with self.s.directory(path) as fd:
+                require(identity(os.fstat(fd)) == key)
+        self.originals()
+
+    def live_original(self):
+        info, raw = self.s.read(self.paths[0], self.d["source"]["size"])
+        require(identity(info) == self.d["source"]["inode"] and info.st_nlink == 1 and
+                revision(raw) == self.d["source"]["hash"] and
+                [info.st_uid, info.st_gid, info.st_mode] == self.d["metadata"])
+        return raw
+
+    def apply(self, plan, destination, target):
+        self.paths = [plan.path, *plan.children]
+        info, raw = self.s.read(plan.path, self.config.max_source_bytes, sync=True)
+        if info.st_uid != os.geteuid() or not info.st_mode & 0o400 or info.st_nlink != 1:
+            unsupported()
+        if raw != plan.original:
+            raise EditError("STALE_PLAN", "Source changed.")
+        for path in plan.children:
+            if self.s.stat(path):
+                raise EditError("STALE_PLAN", "Destination already exists.")
+        if not self.s.stat(ROOT):
+            self.s.mkdir(ROOT)
+        self.s.mkdir(self.folder)
+        self.files = {}
+        self.d = dict(version=1, id=self.id, state="PREPARING", seq=0,
+                      paths=self.paths, files=self.files, count=0, pending=None,
+                      plan=plan.plan_id, manifest=plan.manifest, destination=destination,
+                      target=target, dirs=dict(self.s.directories),
+                      source=dict(inode=identity(info), hash=plan.revision, size=len(raw)),
+                      metadata=[info.st_uid, info.st_gid, info.st_mode], xattrs={})
+        try:
+            self.save()
+        except (OSError, EditError):
+            # Only the creating call may discard its still-empty, identity-checked folder.
+            if not self.s.entries(self.folder):
+                self.s.remove(self.folder, directory=True)
+            raise
+        self.stage("backup", raw)
+        hashes = [plan.manifest["hub_revision"], *(child["revision"] for child in plan.manifest["children"])]
+        for i, output in enumerate([plan.hub, *plan.children.values()]):
+            if revision(output) != hashes[i]:
+                raise EditError("STALE_PLAN", "Generated bytes differ from the reviewed plan.")
+            self.stage(f"o{i}", output)
+        for i in range(len(self.paths)):
+            self.output(i)
+        for i, path in enumerate(self.paths[1:], 1):
+            self.save(pending=i)
+            self.s.publish(self.private(f"o{i}"), path)
+            self.output(i, public=True)
+            self.save(pending=None, count=i)
+            self.validate()
+        self.save(state="CHILDREN_READY")
+        self.validate()
+        self.live_original()
+        self.s.move(plan.path, self.private("original"))
+        self.files["original"] = self.d["source"]
+        self.originals()
+        self.save(state="SOURCE_MOVED")
+        return self.commit()
+
+    def commit(self):
+        self.validate()
+        if not self.s.stat(self.paths[0]):
+            self.save(pending=0)
+            self.s.publish(self.private("o0"), self.paths[0])
+        else:
+            require(self.d["pending"] == 0)
+        self.output(0, public=True)
+        self.validate()
+        self.output(0, public=True)
+        self.save(state="HUB_COMMITTED", pending=None)
+        return self.receipt()
+
+    def check_restore(self):
+        children = {}
+        for i in range(1, self.d["count"] + 1):
+            # Exclude a path from the surviving-reference scan only with a live witness.
+            slot = f"q{i}"
+            if slot in self.files:
+                self.read(f"o{i}", self.private(slot))
+                require(not self.s.stat(self.paths[i]))
+            children[self.paths[i]] = self.output(i, public=slot not in self.files)
+        original = self.read("backup")
+        hub = self.output(0) if self.d["state"] in ("UNDOING", "HUB_COMMITTED") else b""
+        note_split.check_restore(self.config, self.paths[0], original, children, hub=hub,
+                                 ranges=self.d["manifest"]["children"][:len(children)])
+
+    def undo(self):
+        require(self.d["state"] == "HUB_COMMITTED")
+        self.originals()
+        try:
+            for i in range(len(self.paths)):
+                self.output(i, public=True)
+        except _FAILURES:
+            raise EditError("OUTPUT_CHANGED", "The hub or a child changed. Undo refused.") from None
+        self.check_restore()
+        self.save(state="UNDOING")
+        try:
+            return self.restore()
+        except EditError:
+            # After the intent is durable this is no longer a preflight rejection.
+            # Do not let a later restart silently retry the interrupted deletion.
+            self.save(state=ATTENTION)
+            return self.receipt()
+
+    def quarantine(self, i):
+        key = f"q{i}"
+        public = self.paths[i]
+        slot = self.private(key)
+        if key in self.files:
+            self.read(f"o{i}", slot)
+            self.output(i)
+            require(not self.s.stat(public) or i == 0)
+            return
+        self.originals()
+        if not self.s.stat(slot):
+            self.output(i, public=True)
+            self.save(quarantining=i)
+            self.s.move(public, slot)
+        else:
+            require(self.d.get("quarantining") == i)
+        try:
+            self.read(f"o{i}", slot)
+            self.output(i)
+        except _FAILURES:
+            with suppress(OSError):
+                self.s.move(slot, public)
+            raise
+        self.files[key] = self.files[f"o{i}"]
+        self.save(quarantining=None)
+
+    def restore(self):
+        undo = self.d["state"] == "UNDOING"
+        if self.d.get("restoring") and not self.s.stat(self.private("original")):
+            self.live_original()
+            del self.files["original"]
+            self.save(restoring=False)
+        self.originals()
+        if undo:
+            # Once the hub is aside, restore the source before checking children again.
+            if "q0" not in self.files and not self.s.stat(self.private("q0")):
+                self.check_restore()
+            self.quarantine(0)
+        if "original" in self.files:
+            self.save(restoring=True)
+            self.originals()
+            self.s.move(self.private("original"), self.paths[0])
+            self.live_original()
+            del self.files["original"]
+            self.save(restoring=False)
+        self.live_original()
+        if self.d["count"]:
+            pending = self.d.get("quarantining")
+            if pending and self.s.stat(self.private(f"q{pending}")):
+                self.quarantine(pending)
+            self.check_restore()
+            for i in range(1, self.d["count"] + 1):
+                self.quarantine(i)
+        if undo:
+            self.save(state="UNDONE")
+            return self.receipt()
+        return self.finalize()
+
+    def verify_private(self):
+        require(set(self.s.entries(self.folder)) == {*self.files, JOURNAL})
+        self.originals()
+        for key in self.files:
+            self.read(key, allow_live_edit=True)
+
+    def finalize(self):
+        if self.d["state"] != "FINALIZING":
+            require(self.d["state"] in STABLE | {"ROLLING_BACK"})
+            self.verify_private()
+            self.save(state="FINALIZING", origin=self.d["state"])
+        deleting = self.d.get("deleting")
+        if deleting and not self.s.stat(self.private(deleting)):
+            del self.files[deleting]
+            self.save(deleting=None)
+        self.verify_private()
+        for key in sorted(self.files, key=lambda k: k == "backup"):
+            self.save(deleting=key)
+            self.originals()
+            self.read(key, allow_live_edit=True)
+            self.s.remove(self.private(key))
+            del self.files[key]
+            self.save(deleting=None)
+        require(self.s.entries(self.folder) == [JOURNAL])
+        done = f"{ROOT}/.done-{self.id}"
+        self.s.move(self.private(JOURNAL), done)
+        _finish(self.s, done, self.id)
+        return {"split_id": self.id, "state": "FINALIZED"}
+
+    def resume(self, *, rollback=False):
+        state = self.d["state"]
+        # A visible rename or link may have been interrupted before its directory sync.
+        folders = [self.folder]
+        if self.d.get("restoring"):
+            folders.insert(0, os.path.dirname(self.paths[0]))
+        elif state == "CHILDREN_READY":
+            folders.append(os.path.dirname(self.paths[0]))
+        for key in ("pending", "quarantining"):
+            index = self.d.get(key)
+            if index is not None:
+                folders.append(os.path.dirname(self.paths[index]))
+        for folder in folders:
+            with self.s.directory(folder) as fd:
+                os.fsync(fd)
+        if state in STABLE:
+            self.verify_private()
+            return self.receipt()
+        if state == "FINALIZING":
+            return self.finalize()
+        if state in ("UNDOING", "ROLLING_BACK"):
+            return self.restore()
+        require(state in ("PREPARING", "CHILDREN_READY", "SOURCE_MOVED"))
+        creating = self.d.get("creating")
+        if creating and not self.s.stat(self.private(creating)):
+            del self.files[creating]
+            self.save(creating=None)
+        pending = self.d["pending"]
+        if pending and self.s.stat(self.paths[pending]):
+            self.output(pending, public=True)
+            self.save(count=pending, pending=None)
+        if state == "CHILDREN_READY" and self.s.stat(self.private("original")):
+            self.files["original"] = self.d["source"]
+            self.originals()
+            self.save(state="SOURCE_MOVED")
+        if self.d["state"] == "SOURCE_MOVED":
+            if self.s.stat(self.paths[0]) or not rollback:
+                return self.commit()
+        self.verify_private()
+        self.save(state="ROLLING_BACK")
+        return self.restore()
+
+
+def _terminal(store, marker, split_id):
+    # A durable terminal journal distinguishes cleanup from a pre-journal crash.
+    data = _load(store, marker, split_id)
+    require(data["state"] == "FINALIZING" and not data["files"])
+    folder = f"{ROOT}/{split_id}"
+    info = store.stat(folder)
+    if info:
+        require(identity(info) == data["dirs"][folder] and not store.entries(folder))
+    return data
+
+
+def _finish(store, marker, split_id):
+    _terminal(store, marker, split_id)
+    folder = f"{ROOT}/{split_id}"
+    if store.stat(folder):
+        store.remove(folder, directory=True)
+    store.remove(marker)
+
+
+def _entries(store):
+    if not store.stat(ROOT):
+        return []
+    return store.entries(ROOT)
+
+
+def _recover(store, config, name, *, rollback=False):
+    tx = Transaction(store, config, name)
+    try:
+        tx.load(resume=True)
+        return tx.resume(rollback=rollback)
+    except _FAILURES as error:
+        if isinstance(error, OSError) and error.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            return {"split_id": name, "state": "RECOVERY_BLOCKED_READ_ONLY"}
+        with suppress(*_FAILURES):
+            tx.load()
+            if tx.d["state"] != ATTENTION:
+                tx.save(state=ATTENTION)
+        return {"split_id": name, "state": ATTENTION, "action": "Preserve files for manual inspection."}
+
+
+def recover_note_splits(config):
+    def recover(store, config):
+        for name in _entries(store):
+            if ID.fullmatch(name):
+                _recover(store, config, name)
+            elif name.startswith(".done-") and ID.fullmatch(name[6:]):
+                with suppress(*_FAILURES):
+                    _finish(store, f"{ROOT}/{name}", name[6:])
+
+    with suppress(*_FAILURES):
+        with Storage(config.vault_path) as store:
+            if not _entries(store):
+                return
+        confined(config, recover)
+
+
+def inspect_journals(config):
+    result = {}
+    warning = False
+    try:
+        with Storage(config.vault_path) as store:
+            names = set(_entries(store))
+            ids = set()
+            for name in names:
+                key = name.removeprefix(".done-")
+                if ID.fullmatch(key):
+                    ids.add(key)
+                else:
+                    warning = True
+            for name in sorted(ids):
+                try:
+                    marker = f".done-{name}"
+                    if marker in names:
+                        data = _terminal(store, f"{ROOT}/{marker}", name)
+                        writable = {ROOT}
+                        needs_write = True
+                    else:
+                        tx = Transaction(store, config, name).load()
+                        data = tx.d
+                        writable = {tx.folder}
+                        needs_write = tx.pending_update or data["state"] not in STABLE
+                        if not needs_write:
+                            tx.verify_private()
+                        elif data["state"] == "FINALIZING":
+                            writable.add(ROOT)
+                        elif data["state"] not in STABLE:
+                            if "original" in tx.files or data["state"] in ("CHILDREN_READY", "SOURCE_MOVED"):
+                                writable.add(os.path.dirname(tx.paths[0]))
+                            for i in range(1, (data["pending"] or data["count"]) + 1):
+                                if f"q{i}" not in tx.files:
+                                    writable.add(os.path.dirname(tx.paths[i]))
+                    state = data["state"]
+                    if needs_write and state != ATTENTION:
+                        if any(not os.access(os.path.join(config.vault_path, folder), os.W_OK)
+                               for folder in writable):
+                            state = "RECOVERY_BLOCKED_READ_ONLY"
+                        elif state in STABLE:
+                            state = "RECOVERY_PENDING"
+                    result[name] = (state, data["paths"], data["seq"], data["plan"], "backup" in data["files"])
+                except _FAILURES:
+                    result[name] = (ATTENTION, [], 0, None, False)
+    except _FAILURES:
+        warning = True
+    return result, warning
+
+
+def apply(store, config, path, plan_id, expected_revision, destination, target):
+    entries, warning = inspect_journals(config)
+    if warning or any(entry[0] not in STABLE for entry in entries.values()):
+        raise EditError(ATTENTION, "Inspect outstanding split journals first.")
+    plan = note_split.build_plan(config, path, destination, target)
+    if plan.plan_id != plan_id or plan.revision != expected_revision:
+        raise EditError("STALE_PLAN", "Recompute the split plan before applying.")
+    plan.require_safe()
+    tx = Transaction(store, config, secrets.token_hex(16))
+    try:
+        return tx.apply(plan, destination, target)
+    except _FAILURES as error:
+        if tx.s.stat(ROOT) and tx.s.stat(tx.folder):
+            result = _recover(tx.s, config, tx.id, rollback=True)
+            if result["state"] != "FINALIZED":
+                return result
+        if isinstance(error, EditError):
+            raise
+        if isinstance(error, FileExistsError):
+            raise EditError("STALE_PLAN", "Destination occupied during publication.") from None
+        unsupported()
+
+
+def change(store, config, split_id, action):
+    try:
+        tx = Transaction(store, config, split_id).load(resume=True)
+        if tx.d["state"] not in STABLE or action == "undo" and tx.d["state"] != "HUB_COMMITTED":
+            raise EditError("INVALID_STATE", "This operation is unavailable in the current state.")
+        return tx.undo() if action == "undo" else tx.finalize()
+    except _FAILURES as error:
+        if isinstance(error, EditError) and error.code != ATTENTION:
+            raise
+        result = _recover(store, config, split_id)
+        if result["state"] in STABLE and not (action == "undo" and result["state"] == "UNDONE"):
+            raise EditError("SPLIT_FAILED", "Operation could not start. Check split status.") from None
+        return result

@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,7 +30,7 @@ GENERATION_PREFIX = "vault_chunks__gen_"
 MANIFEST_NAME = "_index_manifest.json"
 MANIFEST_FORMAT_VERSION = 1
 BATCH_SIZE = 50
-SCHEMA_VERSION = 3  # v3 adds content_hash
+SCHEMA_VERSION = 4  # v4 adds raw chunk anchors
 
 _GENERATION_RE = re.compile(r"^vault_chunks__gen_[0-9a-f]{32}$")
 _reindex_lock = threading.RLock()
@@ -323,7 +323,7 @@ def _schema_dimensions(table) -> int | None:
     return getattr(vector_field.type, "list_size", None)
 
 
-def _table_has_current_schema(table, provider_dims: int | None = None) -> bool:
+def _table_is_readable(table, provider_dims: int | None = None) -> bool:
     try:
         fields = {field.name for field in table.schema}
     except Exception:
@@ -338,6 +338,35 @@ def _table_has_current_schema(table, provider_dims: int | None = None) -> bool:
     return provider_dims is None or dims == provider_dims
 
 
+def _table_has_current_schema(table, provider_dims: int | None = None) -> bool:
+    return _table_is_readable(table, provider_dims) and {
+        "source_start_byte", "source_end_byte", "section_id",
+    }.issubset(table.schema.names)
+
+
+def _generation_identity(db_path, name):
+    identities = (_read_manifest(db_path) or {}).get("embeddings")
+    return identities.get(name) if isinstance(identities, dict) else None
+
+
+def _compatible(db_path, name, table, provider) -> bool:
+    from .embeddings import embedding_identity
+
+    return (table is not None and _table_is_readable(table, provider.dimensions)
+            and _generation_identity(db_path, name) == embedding_identity(provider))
+
+
+@contextmanager
+def ranked_table_reader(db_path, provider):
+    with active_table_reader(db_path, provider.dimensions) as (_, table, name, _):
+        yield table if _compatible(db_path, name, table, provider) else None
+
+
+def has_compatible_index(db_path, provider) -> bool:
+    with ranked_table_reader(db_path, provider) as table:
+        return table is not None
+
+
 def _resolve_table_name(db, db_path: str, provider_dims: int | None = None) -> tuple[str | None, bool]:
     names = set(db.list_tables().tables)
     manifest = _read_manifest(db_path)
@@ -345,7 +374,7 @@ def _resolve_table_name(db, db_path: str, provider_dims: int | None = None) -> t
         active = manifest["active"]
         if active in names:
             try:
-                if _table_has_current_schema(db.open_table(active), provider_dims):
+                if _table_is_readable(db.open_table(active), provider_dims):
                     return active, False
             except Exception:
                 pass
@@ -353,7 +382,7 @@ def _resolve_table_name(db, db_path: str, provider_dims: int | None = None) -> t
         if previous in names:
             try:
                 table = db.open_table(previous)
-                if provider_dims is None or _schema_dimensions(table) == provider_dims:
+                if _table_is_readable(table, provider_dims):
                     _update_runtime_state(db_path, serving_degraded=True)
                     return previous, True
             except Exception:
@@ -437,6 +466,8 @@ def _arrow_schema(dimensions: int):
         pa.field("status", pa.string()), pa.field("source", pa.string()),
         pa.field("file_mtime", pa.float64()), pa.field("content_hash", pa.string()),
         pa.field("vector", pa.list_(pa.float32(), dimensions)),
+        pa.field("source_start_byte", pa.int64()), pa.field("source_end_byte", pa.int64()),
+        pa.field("section_id", pa.string()),
     ])
 
 
@@ -514,6 +545,8 @@ def _make_record(chunk: dict, vector: list[float]) -> dict:
         "area": str(chunk.get("area") or ""), "status": str(chunk.get("status") or ""),
         "source": str(chunk.get("source") or ""), "file_mtime": float(chunk["file_mtime"]),
         "content_hash": str(chunk.get("content_hash", "")), "vector": vector,
+        "source_start_byte": chunk["source_start_byte"], "source_end_byte": chunk["source_end_byte"],
+        "section_id": chunk.get("section_id"),
     }
 
 
@@ -544,22 +577,13 @@ def _embed_chunks(chunks: list[dict], provider, batch_size: int) -> list[dict]:
 def _records_from_table(table, paths: set[str] | None = None) -> list[dict]:
     if table is None or table.count_rows() == 0:
         return []
-    frame = table.to_pandas()
-    if paths is not None:
-        frame = frame[frame["file_path"].isin(paths)]
-    records: list[dict] = []
-    for _, row in frame.iterrows():
-        record = {name: row[name] for name in frame.columns if not name.startswith("_")}
-        if hasattr(record.get("vector"), "tolist"):
-            record["vector"] = record["vector"].tolist()
-        if record.get("chunk_index") is not None:
-            record["chunk_index"] = int(record["chunk_index"])
-        records.append(record)
-    return records
+    # Arrow preserves nullable section IDs across generation copies.
+    rows = table.to_arrow().to_pylist()
+    return rows if paths is None else [row for row in rows if row["file_path"] in paths]
 
 
 def _indexed_hashes(table) -> dict[str, str]:
-    if table is None or table.count_rows() == 0 or not _table_has_current_schema(table):
+    if table is None or table.count_rows() == 0 or not _table_is_readable(table):
         return {}
     frame = table.search().select(["file_path", "content_hash"]).to_pandas()
     return {str(row["file_path"]): str(row["content_hash"])
@@ -617,9 +641,15 @@ def _process_files(vault_path: str, scan: VaultScan, provider, batch_size: int, 
     return records, processed, skipped
 
 
-def _manifest_for(active: str, previous: str | None, dimensions: int) -> dict[str, Any]:
+def _manifest_for(db_path, active, previous, provider) -> dict[str, Any]:
+    from .embeddings import embedding_identity
+
+    identities = {active: embedding_identity(provider)}
+    if previous and (identity := _generation_identity(db_path, previous)):
+        identities[previous] = identity
     return {"format_version": MANIFEST_FORMAT_VERSION, "active": active, "previous": previous,
-            "schema_version": SCHEMA_VERSION, "vector_dimensions": int(dimensions),
+            "schema_version": SCHEMA_VERSION, "vector_dimensions": int(provider.dimensions),
+            "embeddings": identities,
             "completion": "complete"}
 
 
@@ -641,7 +671,7 @@ def full_index(vault_path: str, db_path: str, provider=None, batch_size: int = B
         db = _get_db(db_path)
         old_name, _ = _resolve_table_name(db, db_path, provider.dimensions)
         old_table = db.open_table(old_name) if old_name is not None else None
-        compatible_old = bool(old_table is not None and _table_has_current_schema(old_table, provider.dimensions))
+        compatible_old = _compatible(db_path, old_name, old_table, provider)
         candidate_name = f"{GENERATION_PREFIX}{uuid.uuid4().hex}"
         publication_attempted = False
         try:
@@ -650,7 +680,7 @@ def full_index(vault_path: str, db_path: str, provider=None, batch_size: int = B
                 raise RuntimeError("Vault scan incomplete: " + "; ".join(scan.errors))
             records, processed, skipped = _process_files(
                 vault_path, scan, provider, batch_size, old_table=old_table,
-                allow_carry_forward=compatible_old,
+                allow_carry_forward=compatible_old and _table_has_current_schema(old_table),
             )
             if scan.files and not processed:
                 raise RuntimeError("Every scanned note failed during full indexing")
@@ -670,7 +700,7 @@ def full_index(vault_path: str, db_path: str, provider=None, batch_size: int = B
                 with _generation_cutover_lock(db_path, exclusive=True):
                     _publish_manifest(
                         db_path,
-                        _manifest_for(candidate_name, old_name, provider.dimensions),
+                        _manifest_for(db_path, candidate_name, old_name, provider),
                     )
                     _cleanup_inactive_generations_best_effort(db_path, db)
                 _write_schema_version(db_path)
@@ -761,21 +791,22 @@ def _sync_table_to_scan(table, vault_path: str, scan: VaultScan, provider, batch
 
 
 def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: int = BATCH_SIZE,
-                      single_file: str | None = None, only_files: set[str] | None = None) -> dict:
+                      single_file: str | None = None, only_files: set[str] | None = None, *,
+                      startup: bool = False) -> dict:
     if provider is None:
         from some_vault_some_mcp.core.embeddings import get_provider
         provider = get_provider()
     if single_file is not None and only_files is None:
         only_files = {single_file}
     watcher = None
-    if only_files is not None:
+    if startup or only_files is not None:
         try:
             from some_vault_some_mcp.core.watcher import get_watcher
 
             watcher = get_watcher(db_path)
         except Exception:
             watcher = None
-        if watcher is not None and watcher.is_buffering:
+        if not startup and watcher is not None and watcher.is_buffering:
             return full_index(
                 vault_path,
                 db_path,
@@ -784,10 +815,17 @@ def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: 
                 watcher=watcher,
             )
     start = time.time()
-    with _reindex_lock, _database_lock(db_path):
+    with _reindex_lock, _database_lock(db_path), ExitStack() as cutover:
         db, old_table, old_name, _ = resolve_active_table(db_path, provider.dimensions)
-        if old_table is None:
-            return full_index(vault_path, db_path, provider, batch_size)
+        if not _compatible(db_path, old_name, old_table, provider) or not _table_has_current_schema(old_table):
+            _check_dimension_mismatch(db, provider.dimensions)
+            if startup and watcher is None:
+                raise RuntimeError("filesystem watcher capture is unavailable; refusing full index publication")
+            return full_index(vault_path, db_path, provider, batch_size, watcher=watcher)
+        # A generation may have changed since startup. Full rebuilds take their own watcher lock.
+        if startup and watcher is not None:
+            watcher.acquire_cutover()
+            cutover.callback(watcher.release_cutover)
         scan = _scan_vault_complete(vault_path)
         if not scan.complete:
             raise RuntimeError("Vault scan incomplete: " + "; ".join(scan.errors))
@@ -814,7 +852,7 @@ def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: 
             with _generation_cutover_lock(db_path, exclusive=True):
                 _publish_manifest(
                     db_path,
-                    _manifest_for(candidate_name, old_name, provider.dimensions),
+                    _manifest_for(db_path, candidate_name, old_name, provider),
                 )
                 _cleanup_inactive_generations_best_effort(db_path, db)
             _write_schema_version(db_path)
@@ -822,7 +860,9 @@ def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: 
             # initial mode check. Never report healthy while its journal is
             # still buffering; the next targeted request will promote to a
             # full reconciliation.
-            if watcher is None or not watcher.is_buffering:
+            if startup and watcher is not None:
+                watcher.commit_cutover()
+            if startup or watcher is None or not watcher.is_buffering:
                 _update_runtime_state(
                     db_path,
                     last_rebuild_error=None,

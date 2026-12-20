@@ -56,7 +56,7 @@ def themed_vault(tmp_path, fastembed_provider):
 
     db_path = str(tmp_path / "vault.lance")
     full_index(str(vault), db_path, fastembed_provider)
-    return db_path
+    return db_path, str(vault)
 
 
 def _top_title(results):
@@ -66,20 +66,20 @@ def _top_title(results):
 
 
 def test_python_query_finds_python_doc(themed_vault, fastembed_provider):
-    results = semantic_search("list comprehension decorator", themed_vault, fastembed_provider, top_k=4)
+    results = semantic_search("list comprehension decorator", themed_vault[0], fastembed_provider, top_k=4, vault_path=themed_vault[1])
     assert _top_title(results) == "Python Programming"
 
 
 def test_cooking_query_finds_cooking_doc(themed_vault, fastembed_provider):
-    results = semantic_search("how to make pasta sauce", themed_vault, fastembed_provider, top_k=4)
+    results = semantic_search("how to make pasta sauce", themed_vault[0], fastembed_provider, top_k=4, vault_path=themed_vault[1])
     assert _top_title(results) == "Italian Cooking"
 
 
 def test_music_query_finds_music_doc(themed_vault, fastembed_provider):
-    results = semantic_search("chord progressions and scales", themed_vault, fastembed_provider, top_k=4)
+    results = semantic_search("chord progressions and scales", themed_vault[0], fastembed_provider, top_k=4, vault_path=themed_vault[1])
     assert _top_title(results) == "Music Theory"
 
 
 def test_gardening_query_finds_gardening_doc(themed_vault, fastembed_provider):
-    results = semantic_search("growing tomatoes in pots", themed_vault, fastembed_provider, top_k=4)
+    results = semantic_search("growing tomatoes in pots", themed_vault[0], fastembed_provider, top_k=4, vault_path=themed_vault[1])
     assert _top_title(results) == "Container Gardening"

@@ -40,11 +40,6 @@ def _tool_names(mcp) -> set[str]:
     return {t.name for t in tools}
 
 
-def _tool_count(mcp) -> int:
-    tools = asyncio.run(mcp.list_tools())
-    return len(tools)
-
-
 def test_default_registration_uses_default_names(tmp_path):
     """No override file → tools registered with default names."""
     from some_vault_some_mcp.server import build_server
@@ -90,10 +85,13 @@ def test_disabled_tool_excluded(tmp_path):
     assert "vault_reindex" not in names
 
 
-def test_tool_count_with_no_overrides(tmp_path):
-    """28 tools registered by default (19 original + 9 canvas tools)."""
+def test_default_readers_and_opt_in_writers(tmp_path):
     from some_vault_some_mcp.server import build_server
     cfg = _make_config(vault_path=str(tmp_path), db_path=str(tmp_path / "db.lance"))
     provider = MockProvider()
     mcp = build_server(cfg, provider)
-    assert _tool_count(mcp) == 28
+    names = _tool_names(mcp)
+    assert {"get_note", "get_daily_note", "find_in_note", "get_note_outline",
+            "get_note_section", "plan_note_split", "get_note_split_status",
+            "undo_note_split", "finalize_note_split"} <= names
+    assert not {"apply_note_split", "edit_note", "patch_note"} & names

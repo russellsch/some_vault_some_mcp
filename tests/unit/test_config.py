@@ -174,3 +174,29 @@ def test_excluded_dirs_yaml_wins_over_env(monkeypatch):
     monkeypatch.setenv("VAULT_MCP_OVERRIDES", path)
     monkeypatch.setenv("VAULT_EXCLUDED_DIRS", "external")
     assert load_config().excluded_dirs == ["vendored"]
+
+
+def test_note_limit_defaults(monkeypatch):
+    from some_vault_some_mcp.config import load_config
+
+    monkeypatch.delenv("VAULT_MAX_READ_RESPONSE_BYTES", raising=False)
+    monkeypatch.delenv("VAULT_MAX_SOURCE_BYTES", raising=False)
+    config = load_config()
+    assert config.max_read_response_bytes == 12288
+    assert config.max_source_bytes == 8388608
+
+
+@pytest.mark.parametrize("name,value", [
+    ("VAULT_MAX_READ_RESPONSE_BYTES", "511"),
+    ("VAULT_MAX_READ_RESPONSE_BYTES", "1.5"),
+    ("VAULT_MAX_SOURCE_BYTES", "0"),
+    ("VAULT_MAX_SOURCE_BYTES", "-1"),
+    ("VAULT_MAX_SOURCE_BYTES", "8MiB"),
+    ("VAULT_MAX_SOURCE_BYTES", str(2**63)),
+])
+def test_invalid_note_limits(monkeypatch, name, value):
+    from some_vault_some_mcp.config import load_config
+
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        load_config()

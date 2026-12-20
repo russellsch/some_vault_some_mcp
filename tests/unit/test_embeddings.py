@@ -107,12 +107,15 @@ def test_embed_texts_none_alignment():
     chunks = [
         {"file_path": "a.md", "chunk_index": 0, "heading": "", "content": "aaa",
          "title": "A", "tags": [], "projects": [], "area": "", "status": "",
+         "source_start_byte": 0, "source_end_byte": 3,
          "source": "", "file_mtime": 0.0, "text_to_embed": "aaa"},
         {"file_path": "b.md", "chunk_index": 0, "heading": "", "content": "bbb",
          "title": "B", "tags": [], "projects": [], "area": "", "status": "",
+         "source_start_byte": 0, "source_end_byte": 3,
          "source": "", "file_mtime": 0.0, "text_to_embed": "bbb"},
         {"file_path": "c.md", "chunk_index": 0, "heading": "", "content": "ccc",
          "title": "C", "tags": [], "projects": [], "area": "", "status": "",
+         "source_start_byte": 0, "source_end_byte": 3,
          "source": "", "file_mtime": 0.0, "text_to_embed": "ccc"},
     ]
     vectors: list[list[float] | None] = [

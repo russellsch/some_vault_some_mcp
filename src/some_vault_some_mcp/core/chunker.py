@@ -12,38 +12,72 @@ Chunking strategy:
 """
 
 import re
+from array import array
 from datetime import datetime
+from html import unescape
 from html.parser import HTMLParser
-import logging
-
-logger = logging.getLogger(__name__)
 
 TARGET_CHUNK_SIZE = 2000  # chars, ~512 tokens
 OVERLAP_SIZE = 200         # chars overlap between adjacent paragraph chunks
-HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
 
 
 class _HTMLTextExtractor(HTMLParser):
+    """Keep original positions even when markup disappears or entities expand."""
+
     def __init__(self):
-        super().__init__()
-        self._parts: list[str] = []
+        super().__init__(convert_charrefs=False)
+        self.parts = []
 
-    def handle_data(self, data: str) -> None:
-        self._parts.append(data)
+    def handle_data(self, data):
+        self.parts.append((self.getpos()[1], data, 0))
 
-    def get_text(self) -> str:
-        return "".join(self._parts)
+    def handle_entityref(self, name):
+        self.parts.append((self.getpos()[1], None, 1 + len(name)))
+
+    def handle_charref(self, name):
+        self.handle_entityref("#" + name)
 
 
-def strip_html(text: str) -> str:
+def _normalized(text):
+    from .markdown import iter_lines_with_fence_state
+
+    # No position map is needed for ordinary Markdown, including very long lines.
     if "<" not in text:
-        return text
-    ex = _HTMLTextExtractor()
-    try:
-        ex.feed(text)
-        return ex.get_text()
-    except Exception:
-        return re.sub(r"<[^>]+>", "", text)
+        return text, None, {}
+    parts = []
+    origins = array("Q")
+    entity_ends = {}
+    offset = 0
+    for line, fenced in iter_lines_with_fence_state(text):
+        if fenced or "<" not in line:
+            runs = [(0, line, 0)]
+        else:
+            parser = _HTMLTextExtractor()
+            try:
+                parser.feed(line)
+                # HTMLParser.close() drops unfinished tags on some Python versions.
+                pending = parser.getpos()[1]
+                if pending < len(line):
+                    parser.handle_data(line[pending:])
+                runs = parser.parts
+            except (AssertionError, ValueError):
+                runs = [(0, line, 0)]
+        for start, value, width in runs:
+            pos = offset + start
+            if width:
+                end = start + width + line.startswith(";", start + width)
+                value = unescape(line[start:end])
+                entity_ends[pos] = offset + end
+                origins.extend([pos] * len(value))
+            else:
+                origins.extend(range(pos, pos + len(value)))
+            parts.append(value)
+        offset += len(line)
+        if offset < len(text):
+            parts.append("\n")
+            origins.append(offset)
+            offset += 1
+    return "".join(parts), origins, entity_ends
 
 
 def _extract_metadata_fields(fm: dict) -> dict:
@@ -89,136 +123,79 @@ def _build_metadata_header(metadata: dict, heading: str | None) -> str:
     return f"[{' | '.join(parts)}]" if parts else ""
 
 
+def _sections(raw, body_start):
+    from .note_navigation import _BREAK, _headings
+    from .note_source import EditError, Snapshot
+
+    snapshot = Snapshot("", raw, "", body_start, False, (0, 0, 0))
+    # A late unsupported fence invalidates every section ID. Validate without retaining the outline.
+    headings = ()
+    if b"#" in raw:
+        try:
+            for _ in _headings(snapshot):
+                pass
+            headings = _headings(snapshot)
+        except EditError:
+            pass
+    start, label, section_id = body_start, None, None
+    section_ids = not re.search(rb"\r(?!\n)", raw)
+    for heading in headings:
+        if start < heading.start:
+            yield label, section_id, start, raw[start:heading.start].decode()
+        separator = _BREAK.search(raw, heading.start)
+        start = separator.end() if separator else len(raw)
+        label = heading.breadcrumb(TARGET_CHUNK_SIZE) or heading.titles[-1][:TARGET_CHUNK_SIZE]
+        section_id = heading.section_id if section_ids else None
+    yield label, section_id, start, raw[start:].decode()
+
+
 def _split_by_headings(body: str) -> list[tuple[str | None, str]]:
-    """Split body into (breadcrumb, content) pairs.
-
-    Tracks heading nesting to build breadcrumb path:
-    # A / ## B / ### C → "A > B > C"
-    Depth resets when a higher-level heading appears.
-    No-heading chunks get None breadcrumb.
-    """
-    matches = list(HEADING_PATTERN.finditer(body))
-    if not matches:
-        return [(None, body)]
-
-    sections: list[tuple[str | None, str]] = []
-
-    # Content before first heading
-    if matches[0].start() > 0:
-        pre = body[:matches[0].start()]
-        if pre.strip():
-            sections.append((None, pre))
-
-    # Track breadcrumb stack: list of (level, heading_text)
-    stack: list[tuple[int, str]] = []
-
-    for i, match in enumerate(matches):
-        level = len(match.group(1))  # number of # chars
-        heading_text = match.group(2).strip()
-
-        # Pop stack entries with level >= current (reset deeper / same-level)
-        while stack and stack[-1][0] >= level:
-            stack.pop()
-        stack.append((level, heading_text))
-
-        # Build breadcrumb from stack
-        breadcrumb = " > ".join(h for _, h in stack)
-
-        content_start = match.end()
-        content_end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
-        sections.append((breadcrumb, body[content_start:content_end]))
-
-    return sections
+    return [(label, text) for label, _, _, text in _sections(body.encode(), 0)]
 
 
-def _split_paragraph(text: str, target_size: int) -> list[str]:
-    """Split an oversized paragraph into sub-chunks.
-
-    Tries sentence boundaries first, falls back to character windows.
-    """
-    if len(text) <= target_size:
-        return [text]
-
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    if len(sentences) > 1:
-        groups: list[str] = []
-        current_parts: list[str] = []
-        current_len = 0
-        for sentence in sentences:
-            if current_len + len(sentence) > target_size and current_parts:
-                groups.append(" ".join(current_parts))
-                current_parts = [sentence]
-                current_len = len(sentence)
-            else:
-                current_parts.append(sentence)
-                current_len += len(sentence) + 1
-        if current_parts:
-            groups.append(" ".join(current_parts))
-        if all(len(g) <= target_size * 1.5 for g in groups):
-            return groups
-
-    chunks: list[str] = []
+def _paragraph_ranges(text, target_size):
     start = 0
     while start < len(text):
         end = min(start + target_size, len(text))
-        if end < len(text):
-            word_break = text.rfind(" ", max(start, end - 200), end)
-            if word_break > start:
-                end = word_break
-        chunk = text[start:end].strip()
-        if chunk:
-            chunks.append(chunk)
-        start = end - OVERLAP_SIZE if end < len(text) else end
-    return chunks
+        if end == len(text):
+            yield start, end
+            break
+        sentence = max(text.rfind(mark, start, end) for mark in (". ", "! ", "? "))
+        if sentence >= start:
+            yield start, sentence + 1
+            start = sentence + 2
+            continue
+        word_break = text.rfind(" ", max(start, end - 200), end)
+        if word_break > start:
+            end = word_break
+        yield start, end
+        start = max(start + 1, end - OVERLAP_SIZE)
+
+
+def _split_paragraph(text: str, target_size: int) -> list[str]:
+    return [text[a:b].strip() for a, b in _paragraph_ranges(text, target_size)]
+
+
+def _section_ranges(text, target_size):
+    """Retain ranges while grouping paragraphs and carrying short overlaps."""
+    start = 0
+    group = []
+    for gap in re.finditer(r"\n\s*\n|\Z", text):
+        for a, b in _paragraph_ranges(text[start:gap.start()], target_size):
+            left, right = start + a, start + b
+            if group and right - group[0][0] > target_size:
+                end = group[-1][1]
+                yield group[0][0], end
+                group = [(x, y) for x, y in group
+                         if end - x <= OVERLAP_SIZE and right - x <= target_size]
+            group.append((left, right))
+        start = gap.end()
+    if group:
+        yield group[0][0], group[-1][1]
 
 
 def _split_section(text: str, target_size: int = TARGET_CHUNK_SIZE) -> list[str]:
-    """Split a large section by paragraphs with OVERLAP_SIZE overlap."""
-    paragraphs = re.split(r"\n\s*\n", text)
-
-    expanded: list[str] = []
-    for para in paragraphs:
-        if len(para) > target_size:
-            expanded.extend(_split_paragraph(para, target_size))
-        else:
-            expanded.append(para)
-    paragraphs = expanded
-
-    groups: list[list[str]] = []
-    current: list[str] = []
-    current_len = 0
-
-    for para in paragraphs:
-        if current_len + len(para) > target_size and current:
-            groups.append(current)
-            current = [para]
-            current_len = len(para)
-        else:
-            current.append(para)
-            current_len += len(para) + 2
-
-    if current:
-        groups.append(current)
-
-    if len(groups) <= 1:
-        return ["\n\n".join(g) for g in groups]
-
-    chunks = []
-    for i, group in enumerate(groups):
-        if i == 0:
-            chunks.append("\n\n".join(group))
-        else:
-            prev = groups[i - 1]
-            overlap_paras = []
-            overlap_len = 0
-            for para in reversed(prev):
-                if overlap_len + len(para) > OVERLAP_SIZE:
-                    break
-                overlap_paras.insert(0, para)
-                overlap_len += len(para) + 2
-            chunks.append("\n\n".join(overlap_paras + group))
-
-    return chunks
+    return [text[a:b] for a, b in _section_ranges(text, target_size)]
 
 
 def _make_chunk(
@@ -271,39 +248,35 @@ def chunk_markdown(file_path: str, content: str, file_mtime: float | None = None
     if not body.strip():
         return []
 
-    # Strip HTML only outside fenced code — otherwise `List<int>` and other
-    # `<word` sequences in code get eaten and become unsearchable (F17).
-    from some_vault_some_mcp.core.markdown import iter_lines_with_fence_state
-    body = "\n".join(
-        line if in_code else strip_html(line)
-        for line, in_code in iter_lines_with_fence_state(body)
-    )
-    sections = _split_by_headings(body)
-    chunks: list[dict] = []
+    from .note_source import EditError, body_offset
 
-    for heading, section_text in sections:
-        if not section_text.strip():
-            continue
+    raw = content.encode()
+    try:
+        start = body_offset(raw)
+        sections = _sections(raw, start)
+    except EditError:
+        # Ambiguous frontmatter cannot supply an authoritative heading ID.
+        sections = [(None, None, len(raw) - len(body.encode()), body)]
+    chunks = []
+    for heading, section_id, base, source in sections:
+        text, origins, entity_ends = _normalized(source)
         header = _build_metadata_header(fields, heading)
-        header_len = len(header) + 2 if header else 0
-        effective_budget = max(TARGET_CHUNK_SIZE - header_len, TARGET_CHUNK_SIZE // 2)
-        if len(section_text) <= effective_budget:
-            chunks.append(_make_chunk(
-                file_path=file_path,
-                chunk_index=len(chunks),
-                heading=heading,
-                content=section_text.strip(),
-                metadata=fields,
-            ))
-        else:
-            for sub in _split_section(section_text, target_size=effective_budget):
-                if sub.strip():
-                    chunks.append(_make_chunk(
-                        file_path=file_path,
-                        chunk_index=len(chunks),
-                        heading=heading,
-                        content=sub.strip(),
-                        metadata=fields,
-                    ))
-
+        budget = max(TARGET_CHUNK_SIZE - (len(header) + 2 if header else 0), TARGET_CHUNK_SIZE // 2)
+        previous = 0
+        for left, right in _section_ranges(text, budget):
+            part = text[left:right]
+            value = part.strip()
+            if not value:
+                continue
+            left += len(part) - len(part.lstrip())
+            right = left + len(value)
+            if origins is not None:
+                last = origins[right - 1]
+                left, right = origins[left], entity_ends.get(last, last + 1)
+            base += len(source[previous:left].encode())
+            previous = left
+            chunk = _make_chunk(file_path, len(chunks), heading, value, fields)
+            chunk.update(source_start_byte=base, source_end_byte=base + len(source[left:right].encode()),
+                         section_id=section_id)
+            chunks.append(chunk)
     return chunks

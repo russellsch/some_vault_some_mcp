@@ -39,6 +39,7 @@ def _start_container(image, vault_host_path: str, mode: str = "ro"):
     container = (
         DockerContainer(str(image))
         .with_env("EMBEDDING_PROVIDER", "mock")
+        .with_env("VAULT_ENABLE_NOTE_EDITING", "true")
         .with_env("VAULT_PATH", "/opt/vault")
         .with_env("LANCE_DB_PATH", "/opt/data/vault.lance")
         .with_env("MCP_TRANSPORT", "sse")
@@ -100,16 +101,19 @@ def mcp_rw_url(docker_image, tmp_path_factory):
         yield url
 
 
-async def _mcp_call(url: str, tool: str, args: dict | None = None) -> str:
-    """Open a fresh MCP SSE session, call one tool, return text content."""
+async def _mcp_result(url: str, tool: str, args: dict | None = None):
     from mcp.client.session import ClientSession
     from mcp.client.sse import sse_client
 
     async with sse_client(url=f"{url}/sse") as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            result = await session.call_tool(tool, arguments=args or {})
-            return result.content[0].text
+            return await session.call_tool(tool, arguments=args or {})
+
+
+async def _mcp_call(url: str, tool: str, args: dict | None = None) -> str:
+    result = await _mcp_result(url, tool, args)
+    return result.content[0].text
 
 
 # ── container build + health ─────────────────────────────────────────────
@@ -146,6 +150,7 @@ class TestMCPProtocol:
             "get_tags", "get_backlinks", "get_outlinks",
             "find_orphans", "find_broken_links", "get_graph_neighbors",
             "vault_index_status", "vault_reindex",
+            "edit_note", "find_in_note", "patch_note",
         }
         assert expected <= names, f"Missing tools: {expected - names}"
 
@@ -614,3 +619,38 @@ class TestWorkflow:
 
         text = await _mcp_call(mcp_rw_url, "get_note", {"path": "lifecycle.md"})
         assert "not found" in text.lower()
+
+
+
+@pytest.mark.parametrize("fixture", ["mcp_url", "mcp_rw_url"])
+async def test_targeted_edit_over_sse(fixture, request):
+    url = request.getfixturevalue(fixture)
+    args = {"path": "simple", "old_string": "This is a simple note", "new_string": "Edited note"}
+    preview = await _mcp_result(url, "edit_note", {**args, "dry_run": True})
+    assert not preview.isError and preview.structuredContent is None and len(preview.content) == 1
+    assert len(preview.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 12288
+    plan = json.loads(preview.content[0].text)
+    assert plan["kind"] == "preview"
+    result = await _mcp_result(url, "edit_note", {**args, "expected_revision": plan["source_revision"]})
+    data = json.loads(result.content[0].text)
+    if fixture == "mcp_url":
+        assert result.isError and data["code"] == "WRITE_FAILED"
+    else:
+        assert not result.isError and data["result_revision"] == plan["result_revision"]
+
+
+async def test_paged_read_and_lookup_on_writable_mount(mcp_rw_url):
+    raw = "Line 🐾\n" * 3000 + "last needle\n"
+    await _mcp_call(mcp_rw_url, "create_note", {"path": "Paged", "content": raw})
+    first = await _mcp_result(mcp_rw_url, "get_note", {"path": "Paged"})
+    assert first.meta["some-vault-some-mcp/format"] == "note_page"
+    page = json.loads(first.content[0].text)
+    parts = [page["content"]]
+    while page["next_cursor"]:
+        page = json.loads(await _mcp_call(mcp_rw_url, "get_note", {
+            "path": page["resolved_path"], "cursor": page["next_cursor"],
+        }))
+        parts.append(page["content"])
+    assert "".join(parts) == raw
+    result = json.loads(await _mcp_call(mcp_rw_url, "find_in_note", {"path": "Paged", "query": "needle"}))
+    assert result["matches"][0]["line"] == 3001

@@ -10,11 +10,18 @@ Returns None if no match found.
 """
 
 import re
+from array import array
 from pathlib import PurePosixPath
 
+from markdown_it import MarkdownIt
 
-# Matches [[target]] and ![[target]], handling display text (|) and heading refs (#)
-_WIKILINK_RE = re.compile(r"(!)?(?<!\[)\[\[([^\]\n]+?)\]\](?!\])")
+
+# Consume escapes and whole backtick runs so neither can start a false code span.
+_INLINE = re.compile(
+    r"\\[\\`\[]|(?P<ticks>`+)(?!`)(?:.*?(?<!`)(?P=ticks)(?!`))?"
+    r"|(?P<embed>!)?(?<!\[)\[\[(?P<inner>[^\]\n]+?)\]\](?!\])", re.DOTALL,
+)
+_BLOCKS = MarkdownIt("commonmark").disable("inline")
 
 
 def extract_wikilinks(content: str) -> list[dict]:
@@ -24,34 +31,39 @@ def extract_wikilinks(content: str) -> list[dict]:
     Skips links inside fenced code blocks and inline code.
     source is left empty — caller fills in.
     """
-    from some_vault_some_mcp.core.markdown import iter_lines_with_fence_state
-    links = []
+    return [link for _, link in iter_wikilinks(content)]
 
-    for line, in_code in iter_lines_with_fence_state(content):
-        if in_code:
-            continue
 
-        # Strip inline code spans
-        cleaned = re.sub(r"`[^`\n]*`", " " * 2, line)
+def _prose_ranges(content):
+    if "[[" not in content:
+        return
+    start = int(content.startswith("\ufeff"))
+    if not any(marker in content for marker in ("`", "~~~", "    ", "\t", "<")):
+        yield start, len(content)
+        return
+    # Use the parser's block boundaries, but retain offsets in the original text.
+    lines = array("Q", [start])
+    lines.extend(m.end() for m in re.finditer(r"\r\n?|\n", content))
+    lines.append(len(content))
+    for token in _BLOCKS.parse(content[start:]):
+        if token.type == "inline":
+            yield lines[token.map[0]], lines[token.map[1]]
 
-        for m in _WIKILINK_RE.finditer(cleaned):
-            is_embed = m.group(1) == "!"
-            inner = m.group(2)
-            pipe = inner.find("|")
-            if pipe >= 0:
-                target_raw = inner[:pipe]
-                display = inner[pipe + 1:].strip()
-            else:
-                target_raw = inner
-                display = None
-            target = target_raw.strip()
-            links.append({
-                "target": target,
-                "display_text": display,
-                "is_embed": is_embed,
+
+def iter_wikilinks(content: str):
+    """Yield the character offset of the target and the parsed link."""
+    for start, end in _prose_ranges(content):
+        for m in _INLINE.finditer(content, start, end):
+            if m["inner"] is None:
+                continue
+            target, pipe, display = m["inner"].partition("|")
+            pos = m.start("inner") + len(target) - len(target.lstrip())
+            yield pos, {
+                "target": target.strip(),
+                "display_text": display.strip() if pipe else None,
+                "is_embed": m["embed"] == "!",
                 "source": "",
-            })
-    return links
+            }
 
 
 def _shared_depth(a: str, b: str) -> int:

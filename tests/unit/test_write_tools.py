@@ -298,3 +298,114 @@ async def test_move_note_rewrites_all_referrer_forms(tmp_path):
     assert result["failed_referrers"] == []
     assert set(result["updated_referrers"]) == {
         "ref_exact.md", "ref_suffix.md", "ref_heading.md", "ref_embed.md"}
+
+
+async def test_move_rewrites_only_live_targets_and_preserves_source_bytes(tmp_path):
+    (tmp_path / "old.md").write_bytes(b"target")
+    invalid = tmp_path / "invalid.md"
+    invalid.write_bytes(b"[[old]]\r\nlegacy \xff\r\n")
+    ref = tmp_path / "ref.md"
+    raw = (b"\xef\xbb\xbf`[[old]]` and ![[ old#Topic | Label ]]\r\n"
+           b"```\r\n[[old]]\r\n```\nreal [[old]]\rfinal [[old^id]]")
+    ref.write_bytes(raw)
+    result = await move_note(str(tmp_path), "old", "new")
+    assert result["updated_referrers"] == ["ref.md"]
+    assert [x["path"] for x in result["failed_referrers"]] == ["invalid.md"]
+    assert invalid.read_bytes() == b"[[old]]\r\nlegacy \xff\r\n"
+    assert ref.read_bytes() == (b"\xef\xbb\xbf`[[old]]` and ![[ new#Topic | Label ]]\r\n"
+                                b"```\r\n[[old]]\r\n```\nreal [[new]]\rfinal [[new^id]]")
+
+
+@pytest.mark.parametrize("example", [
+    "> ~~~md\n> [[ old | code ]]\n> ~~~\n\n", "    [[ old | token ]]\n\n",
+    "- ~~~\r\n  [[old]]\r\n  ~~~\r\n\r\n", "> ```\r> [[old]]\r> ```\r\r",
+    "\ufeff```md\r\n[[old]]\r\n```\r\n", "``[[old]]`` and ", "`a\n[[old]]` and ", "``x` [[old]]`` and ",
+])
+async def test_move_preserves_code_examples(tmp_path, example):
+    (tmp_path / "old.md").write_text("source")
+    ref = tmp_path / "ref.md"
+    ref.write_bytes((example + "[[old]]").encode())
+    result = await move_note(str(tmp_path), "old", "new")
+    assert result["updated_referrers"] == ["ref.md"]
+    assert ref.read_bytes() == (example + "[[new]]").encode()
+
+
+@pytest.mark.parametrize("text", ["# A `\n[[old]]\n# B `\n", "- a `\n- [[old]]\n- b `\n"])
+async def test_move_does_not_join_backticks_across_blocks(tmp_path, text):
+    (tmp_path / "old.md").write_bytes(b"source")
+    ref = tmp_path / "ref.md"
+    ref.write_bytes(text.encode())
+    result = await move_note(str(tmp_path), "old", "new")
+    assert result["updated_referrers"] == ["ref.md"]
+    assert ref.read_bytes() == text.replace("[[old]]", "[[new]]").encode()
+
+
+async def test_move_respects_markdown_escapes(tmp_path):
+    (tmp_path / "old.md").write_text("source")
+    ref = tmp_path / "ref.md"
+    text = "A literal \\` character\n[[old]] and `[[old#Frag]]`, \\[[old]] and \\\\`[[old]]`."
+    ref.write_text(text)
+    result = await move_note(str(tmp_path), "old", "new")
+    assert result["updated_referrers"] == ["ref.md"]
+    assert ref.read_text() == text.replace("\n[[old]]", "\n[[new]]")
+
+
+@pytest.mark.parametrize("destination", ["new#draft", "new^id", "new|label", "new]", " new", "new.md.md", "New", ".private/new"])
+async def test_move_rejects_ambiguous_wikilink_destination(tmp_path, destination):
+    (tmp_path / "old.md").write_text("source")
+    (tmp_path / "new.md").write_text("other")
+    ref = tmp_path / "ref.md"
+    ref.write_text("[[ old#Part | label ]]")
+    with pytest.raises(ValueError, match="wikilink"):
+        await move_note(str(tmp_path), "old", destination)
+    assert (tmp_path / "old.md").read_text() == "source"
+    assert (tmp_path / "new.md").read_text() == "other"
+    assert ref.read_text() == "[[ old#Part | label ]]"
+
+
+async def test_move_normalizes_both_paths_for_link_updates(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a/old.md").write_text("source")
+    ref = tmp_path / "ref.md"
+    ref.write_text("[[ old#Part | label ]]")
+    result = await move_note(str(tmp_path), "./a//old", "a/./new")
+    assert result["updated_referrers"] == ["ref.md"]
+    assert ref.read_text() == "[[ a/new#Part | label ]]"
+
+
+@pytest.mark.parametrize(("quote", "destination"), [
+    ("'", "Bob's work"), ('"', 'new"name'), ("'", "Bob's work/new"), ('"', 'a"b/new'),
+])
+async def test_move_reports_unsafe_yaml_without_damaging_metadata(tmp_path, quote, destination):
+    from some_vault_some_mcp.core.frontmatter import parse_frontmatter
+
+    (tmp_path / "old.md").write_text("source")
+    ref = tmp_path / "ref.md"
+    raw = f"---\r\nref: {quote}[[ old ]]{quote}\r\ntags: [important]\r\n---\r\nBody\n".encode()
+    ref.write_bytes(raw)
+    result = await move_note(str(tmp_path), "old", destination)
+    assert result["updated_referrers"] == []
+    assert [item["path"] for item in result["failed_referrers"]] == ["ref.md"]
+    assert ref.read_bytes() == raw
+    await update_note_frontmatter(str(tmp_path), "ref", {"status": "done"})
+    assert parse_frontmatter(ref.read_text())[0] == {"ref": "[[ old ]]", "tags": ["important"], "status": "done"}
+
+
+async def test_move_preserves_simple_yaml_link_format(tmp_path):
+    (tmp_path / "old.md").write_text("source")
+    ref = tmp_path / "ref.md"
+    raw = b"\xef\xbb\xbf---\r\nref: '[[ old ]]' # keep\r\n---\r\nBody\n"
+    ref.write_bytes(raw)
+    result = await move_note(str(tmp_path), "old", "next note")
+    assert result["updated_referrers"] == ["ref.md"]
+    assert ref.read_bytes() == raw.replace(b"old", b"next note")
+
+
+@pytest.mark.parametrize("yaml", ["x: 'unfinished", "one: two\none: three", "- a\n- b"])
+async def test_invalid_metadata_update_preserves_original(tmp_path, yaml):
+    ref = tmp_path / "ref.md"
+    raw = f"---\n{yaml}\n---\nBody\n".encode()
+    ref.write_bytes(raw)
+    with pytest.raises(ValueError):
+        await update_note_frontmatter(str(tmp_path), "ref", {"status": "done"})
+    assert ref.read_bytes() == raw

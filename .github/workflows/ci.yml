@@ -88,6 +88,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # Include both parents of the PR merge commit.
 
       - uses: astral-sh/setup-uv@v4
         with:
@@ -98,23 +100,28 @@ jobs:
 
       - name: Check version not already on PyPI
         if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          PKG_NAME="$(python3 -c "
-          import re, pathlib
-          text = pathlib.Path('pyproject.toml').read_text()
-          m = re.search(r\"^name\s*=\s*\\\"([^\\\"]+)\\\"\", text, re.MULTILINE)
-          print(m.group(1))
-          ")"
-          PKG_VERSION="$(python3 -c "
-          import re, pathlib
-          text = pathlib.Path('pyproject.toml').read_text()
-          m = re.search(r\"^version\s*=\s*\\\"([^\\\"]+)\\\"\", text, re.MULTILINE)
-          print(m.group(1))
-          ")"
+          read -r PKG_NAME PKG_VERSION BASE_VERSION < <(python3 - <<'PY'
+          import os, pathlib, subprocess, tomllib
+          project = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]
+          base = subprocess.check_output(["git", "show", os.environ["BASE_SHA"] + ":pyproject.toml"])
+          print(project["name"], project["version"], tomllib.loads(base.decode())["project"]["version"])
+          PY
+          )
+          if [[ "$PKG_VERSION" == "$BASE_VERSION" ]]; then
+            echo "Version unchanged. The release script bumps it after merge."
+            exit 0
+          fi
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             "https://pypi.org/pypi/${PKG_NAME}/${PKG_VERSION}/json")
           if [[ "$HTTP_CODE" == "200" ]]; then
             echo "::error::Version ${PKG_VERSION} already exists on PyPI. Bump it."
+            exit 1
+          fi
+          if [[ "$HTTP_CODE" != "404" ]]; then
+            echo "::error::Unexpected PyPI response ($HTTP_CODE)."
             exit 1
           fi
           echo "Version ${PKG_VERSION} is available."

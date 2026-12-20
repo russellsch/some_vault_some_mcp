@@ -1,0 +1,295 @@
+"""Deterministic, read-only split plans and projected transaction checks."""
+
+import hashlib
+import json
+import os
+import posixpath
+import re
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from .note_source import EditError, NoteLimits, fits, read_snapshot, revision
+from .paths import check_blocked_suffixes, ensure_md_extension, is_index_excluded
+from .split_references import TRANSACTIONS, hub_target, key, linked, metadata, parse_note, scan
+
+
+VERSION = 1
+DEFAULT_TARGET = 32 * 1024
+_COPY = ("tags", "projects", "status", "area")
+
+
+@dataclass
+class SplitPlan:
+    path: str
+    revision: str
+    original: bytes
+    hub: bytes
+    children: dict[str, bytes]
+    plan_id: str
+    manifest: dict
+    blockers: list[str]
+    findings: list[dict]
+
+    def require_safe(self):
+        if self.blockers:
+            raise EditError(self.blockers[0], "The split plan contains blocking findings.")
+
+
+def _ranges(blocks, size, target):
+    # Descend through heading ranks only inside an oversized section.
+    def divide(start, end, items, rank):
+        if end - start <= target or rank > 7:
+            yield start, end
+            return
+        cuts = [i for i, (pos, level, _) in enumerate(items)
+                if start < pos < end and (rank == 7 or level == rank)]
+        left = first = 0
+        for right in [*cuts, len(items)]:
+            stop = items[right][0] if right < len(items) else end
+            if left != first and stop - start > target:
+                middle = items[left][0]
+                yield from divide(start, middle, items[first:left], rank + 1)
+                start, first = middle, left
+            left = right
+        yield from divide(start, end, items[first:], rank + 1)
+    yield from divide(0, size, blocks, 1)
+
+
+def _slug(title):
+    return re.sub(r"[^\w-]+", "-", title, flags=re.UNICODE).strip("-")[:40] or "Part"
+
+
+def _render_hub(path, prefix, children, newline):
+    links = [f"- [Part {number}]({hub_target(path, child)})\n"
+             for number, child in enumerate(children, 1)]
+    return prefix + "".join(links).encode().replace(b"\n", newline)
+
+
+def _invalid_path():
+    raise EditError("INVALID_PATH", "Use existing, unlinked vault directories and allowed note names.")
+
+
+def check_split_path(rel, config=None, *, replay=False):
+    # Index exclusions govern new plans. A restart must still finish an existing handoff.
+    if (not isinstance(rel, str) or not rel or len(rel) > 4096 or re.search(r"[\\:\x00-\x1f]", rel)
+            or any(part in ("", ".", "..") for part in rel.split("/"))
+            or any(part.startswith(".") for part in rel.split("/")[:-1])):
+        _invalid_path()
+    try:
+        if config is not None:
+            if not replay and (is_index_excluded(rel) or any(part.lower() in config.excluded_dirs for part in rel.split("/"))):
+                _invalid_path()
+            check_blocked_suffixes(rel, config.blocked_path_suffixes)
+        rel.encode()
+    except ValueError:
+        _invalid_path()
+
+
+def _directory(root, folder):
+    current = root
+    for part in folder.split("/") if folder else ():
+        current /= part
+        info = current.lstat()
+        if linked(info) or not stat.S_ISDIR(info.st_mode):
+            _invalid_path()
+        if info.st_dev != root.stat().st_dev:
+            raise EditError("UNSUPPORTED_FILESYSTEM", "The split crosses a filesystem boundary.")
+    return current
+
+
+def _inputs(config, path, destination_folder, original, published):
+    root = Path(config.vault_path)
+    check_split_path(path, config, replay=original is not None)
+    path = ensure_md_extension(path)
+    check_split_path(path, config, replay=original is not None)
+    folder = posixpath.dirname(path) if destination_folder is None else destination_folder
+    if not isinstance(folder, str):
+        _invalid_path()
+    if folder:
+        check_split_path(folder + "/part.md", config, replay=original is not None)
+    try:
+        _directory(root, posixpath.dirname(path))
+        destination = _directory(root, folder)
+        store = root / TRANSACTIONS
+        if os.path.lexists(store):
+            _directory(root, TRANSACTIONS)
+        if original is None:
+            snap = read_snapshot(config.vault_path, path, writing=True,
+                                 limits=NoteLimits(source=config.max_source_bytes))
+            if snap.identity[0] != root.stat().st_dev:
+                raise EditError("UNSUPPORTED_FILESYSTEM", "The source is on a different filesystem.")
+            original = snap.raw
+            path = snap.path
+        occupied = {key(entry.name) for entry in destination.iterdir()
+                    if posixpath.join(folder, entry.name) not in published}
+    except (OSError, ValueError):
+        _invalid_path()
+    return path, folder, original, occupied
+
+
+def build_plan(config, path, destination_folder=None, max_bytes=None, *, original=None, published=None):
+    """Recompute using only independently verified transaction overrides, if any."""
+    target = DEFAULT_TARGET if max_bytes is None else max_bytes
+    if type(target) is not int or target <= 0:
+        raise EditError("INVALID_ARGUMENT", "Use a positive integer child target.")
+    published = published or set()
+    replay = original is not None
+    path, folder, original, occupied = _inputs(config, path, destination_folder, original, published)
+    if len(original) > config.max_source_bytes:
+        raise EditError("LIMIT_EXCEEDED", "The original exceeds the source limit.")
+    if len(original) > config.split_scan_max_file_bytes:
+        raise EditError("SCAN_INCOMPLETE", "The source exceeds the scan budget.")
+    source, start, fields = parse_note(original, source=True)
+    newline = b"\r\n" if b"\r\n" in original else b"\n"
+    copied = {name: fields[name] for name in _COPY if name in fields}
+    rev = revision(original)
+    entries, children, blockers = [], {}, []
+
+    def block(code):
+        if code not in blockers:
+            blockers.append(code)
+
+    headings = {key(title) for _, title in source.headings}
+    generated_size = 0
+    parents = []
+    index = 0
+    for number, (a, b) in enumerate(_ranges(source.blocks, len(original) - start, target), 1):
+        if number > config.split_scan_max_files:
+            raise EditError("SCAN_INCOMPLETE", "Too many generated files for a complete scan.")
+        title = ""
+        while index < len(source.blocks) and source.blocks[index][0] <= a:
+            pos, level, heading = source.blocks[index]
+            if level:
+                while parents and parents[-1][0] >= level:
+                    parents.pop()
+                if pos == a:
+                    title = heading
+                parents.append((level, heading))
+            index += 1
+        context = parents[:-1] if title else parents
+        name = f"{Path(path).stem}-{number:04d}-{_slug(title or (context[-1][1] if context else ''))}.md"
+        child = posixpath.join(folder, name)
+        check_split_path(child, config, replay=replay)
+        if len(name.encode()) > 255:
+            _invalid_path()
+        if key(name) in occupied:
+            block("DESTINATION_EXISTS")
+        occupied.add(key(name))
+        data = {**copied, "source": path, "part": number, "source_revision": rev}
+        prefix = b"---\n" + yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode() + b"---\n"
+        prefix = prefix.replace(b"\n", newline)
+        try:
+            link_lines = set()
+            if metadata(prefix, link_lines=link_lines) != (len(prefix), data) or link_lines:
+                block("INVALID_FRONTMATTER")
+        except EditError:
+            block("INVALID_FRONTMATTER")
+        if context:
+            breadcrumb = f"Part {number} - {_slug(context[-1][1])}"
+            prefix += f"# {breadcrumb}".encode() + newline * 2
+            if key(breadcrumb) in headings:
+                block("UNSAFE_REFERENCE")
+        raw = prefix + original[start + a:start + b]
+        if len(raw) > config.max_source_bytes:
+            block("LIMIT_EXCEEDED")
+        generated_size += len(raw)
+        if generated_size > config.split_scan_max_total_bytes:
+            raise EditError("SCAN_INCOMPLETE", "Generated children exceed the scan budget.")
+        children[child] = raw
+        entries.append({"path": child, "start_byte": start + a, "end_byte": start + b,
+                        "prefix_bytes": len(prefix), "bytes": len(raw), "revision": revision(raw),
+                        "above_target": len(raw) > target})
+    if not published.issubset(children):
+        raise EditError("STALE_PLAN", "The published paths differ from the plan.")
+    hub_prefix = original[:start]
+    if hub_prefix.endswith(b"---"):
+        hub_prefix += newline
+    hub = _render_hub(path, hub_prefix, children, newline)
+    try:
+        if metadata(hub) != (len(hub_prefix), fields):
+            block("INVALID_FRONTMATTER")
+    except EditError:
+        block("INVALID_FRONTMATTER")
+    if len(hub) > config.max_source_bytes:
+        block("LIMIT_EXCEEDED")
+    try:
+        digest, findings, issues = scan(config, path, original, children, hub, source, entries,
+                                        published=published)
+        for issue in issues:
+            block(issue)
+    except EditError as error:
+        if error.code != "SCAN_INCOMPLETE":
+            raise
+        digest, findings = None, []
+        block(error.code)
+    manifest = {"version": VERSION, "path": path, "revision": rev, "destination_folder": folder,
+                "max_bytes": target, "grammar": "basic-v1", "children": entries,
+                "hub_revision": revision(hub), "hub_bytes": len(hub), "copied_fields": list(copied),
+                "scan_digest": digest, "blockers": blockers}
+    plan_id = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return SplitPlan(path, rev, original, hub, children, plan_id, manifest, blockers, findings)
+
+
+def check_restore(config, path, original, children, *, hub=b"", ranges=()):
+    """Check surviving references before removing verified transaction children."""
+    source = parse_note(original, source=True)[0]
+    _, _, blockers = scan(config, path, original, children, hub, source, ranges, restoring=True)
+    if blockers:
+        raise EditError(blockers[0], "Cannot safely restore the original and remove split children.")
+
+
+def plan_note_split(config, path, destination_folder=None, max_bytes=None, cursor=None):
+    if cursor is not None:
+        match = isinstance(cursor, str) and re.fullmatch(r"split1-([0-9a-f]{64})-([1-9][0-9]{0,18})", cursor)
+        if not match:
+            raise EditError("INVALID_CURSOR", "Use a split plan cursor.")
+    try:
+        plan = build_plan(config, path, destination_folder, max_bytes)
+    except EditError:
+        if cursor is not None:
+            raise EditError("STALE_PLAN", "Cannot reproduce this plan. Start a new plan.") from None
+        raise
+    manifest = plan.manifest
+    index = 0
+    if cursor is not None:
+        if match[1] != plan.plan_id:
+            raise EditError("STALE_PLAN", "The split plan changed. Start a new plan.")
+        index = int(match[2])
+    entries = manifest["children"]
+    total = len(entries) + len(plan.findings)
+    if index >= total:
+        raise EditError("INVALID_CURSOR", "The split position is outside this plan.")
+    page = {"kind": "note_split_plan", "version": VERSION, "plan_id": plan.plan_id,
+            "resolved_path": plan.path, "revision": plan.revision, "max_bytes": manifest["max_bytes"],
+            "applicable": not plan.blockers, "blockers": plan.blockers, "hub_bytes": len(plan.hub),
+            "hub_revision": manifest["hub_revision"], "copied_fields": manifest["copied_fields"],
+            "child_count": len(entries), "finding_count": len(plan.findings),
+            "children": [], "findings": [], "next_cursor": None}
+    budget = config.max_read_response_bytes
+    if not index:
+        # A later finding can be much larger than a child descriptor.
+        for i in range(1, total):
+            field = "children" if i < len(entries) else "findings"
+            item = entries[i] if i < len(entries) else plan.findings[i - len(entries)]
+            following = f"split1-{plan.plan_id}-{i+1}" if i+1 < total else None
+            if not fits({**page, field: [item], "next_cursor": following}, budget):
+                raise EditError("INVALID_PAGE_BUDGET", "Increase the server response limit to display this plan.")
+    while index < total:
+        bucket = page["children"] if index < len(entries) else page["findings"]
+        bucket.append(entries[index] if index < len(entries) else plan.findings[index - len(entries)])
+        previous = page["next_cursor"]
+        page["next_cursor"] = f"split1-{plan.plan_id}-{index + 1}" if index + 1 < total else None
+        if not fits(page, budget):
+            bucket.pop()
+            if not previous:
+                raise EditError("INVALID_PAGE_BUDGET", "Increase the server response limit to display this plan.")
+            page["next_cursor"] = previous
+            break
+        index += 1
+    preview = plan.hub[metadata(plan.original)[0]:][:512].decode(errors="ignore")
+    if fits({**page, "hub_preview": preview}, budget):
+        page["hub_preview"] = preview
+    return page

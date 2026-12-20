@@ -77,13 +77,13 @@ def _get_daily_note_config(vault_path: str) -> dict:
         return defaults
 
 
-def _resolve_daily_note_path(vault_path: str, date_str: str | None = None) -> tuple[str, str]:
+def _resolve_daily_note_path(vault_path: str, date_str: str | None = None, *, captured: datetime | None = None) -> tuple[str, str]:
     """Return (vault_relative_path, formatted_date_str) for a daily note."""
     config = _get_daily_note_config(vault_path)
     if date_str:
         dt = parse_date_str(date_str)
     else:
-        dt = datetime.now()
+        dt = captured or datetime.now()
     formatted = format_moment_date(dt, config["format"])
     filename = ensure_md_extension(formatted)
     folder = config.get("folder", "").strip()
