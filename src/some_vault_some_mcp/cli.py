@@ -162,15 +162,7 @@ def serve(args) -> None:
                 logger.info(f"Full index complete: {result}")
             else:
                 logger.info("Background incremental_index started (server is accepting connections)...")
-                if watcher is not None:
-                    watcher.acquire_cutover()
-                try:
-                    result = incremental_index(config.vault_path, config.db_path, provider)
-                    if watcher is not None:
-                        watcher.commit_cutover()
-                finally:
-                    if watcher is not None:
-                        watcher.release_cutover()
+                result = incremental_index(config.vault_path, config.db_path, provider, startup=True)
                 logger.info(f"Incremental index complete: {result}")
             gate.set_ready()
         except Exception as e:

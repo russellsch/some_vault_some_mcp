@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -791,21 +791,22 @@ def _sync_table_to_scan(table, vault_path: str, scan: VaultScan, provider, batch
 
 
 def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: int = BATCH_SIZE,
-                      single_file: str | None = None, only_files: set[str] | None = None) -> dict:
+                      single_file: str | None = None, only_files: set[str] | None = None, *,
+                      startup: bool = False) -> dict:
     if provider is None:
         from some_vault_some_mcp.core.embeddings import get_provider
         provider = get_provider()
     if single_file is not None and only_files is None:
         only_files = {single_file}
     watcher = None
-    if only_files is not None:
+    if startup or only_files is not None:
         try:
             from some_vault_some_mcp.core.watcher import get_watcher
 
             watcher = get_watcher(db_path)
         except Exception:
             watcher = None
-        if watcher is not None and watcher.is_buffering:
+        if not startup and watcher is not None and watcher.is_buffering:
             return full_index(
                 vault_path,
                 db_path,
@@ -814,11 +815,17 @@ def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: 
                 watcher=watcher,
             )
     start = time.time()
-    with _reindex_lock, _database_lock(db_path):
+    with _reindex_lock, _database_lock(db_path), ExitStack() as cutover:
         db, old_table, old_name, _ = resolve_active_table(db_path, provider.dimensions)
         if not _compatible(db_path, old_name, old_table, provider) or not _table_has_current_schema(old_table):
             _check_dimension_mismatch(db, provider.dimensions)
-            return full_index(vault_path, db_path, provider, batch_size)
+            if startup and watcher is None:
+                raise RuntimeError("filesystem watcher capture is unavailable; refusing full index publication")
+            return full_index(vault_path, db_path, provider, batch_size, watcher=watcher)
+        # A generation may have changed since startup. Full rebuilds take their own watcher lock.
+        if startup and watcher is not None:
+            watcher.acquire_cutover()
+            cutover.callback(watcher.release_cutover)
         scan = _scan_vault_complete(vault_path)
         if not scan.complete:
             raise RuntimeError("Vault scan incomplete: " + "; ".join(scan.errors))
@@ -853,7 +860,9 @@ def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: 
             # initial mode check. Never report healthy while its journal is
             # still buffering; the next targeted request will promote to a
             # full reconciliation.
-            if watcher is None or not watcher.is_buffering:
+            if startup and watcher is not None:
+                watcher.commit_cutover()
+            if startup or watcher is None or not watcher.is_buffering:
                 _update_runtime_state(
                     db_path,
                     last_rebuild_error=None,

@@ -103,7 +103,7 @@ older storage format.
 
 Use `serve --navigation-only` to run just note reads, resources, outlines, sections and lookup. This mode skips the embedding provider, database, watcher and split recovery. It never exposes writers. It still honors authentication, vault access rules and tool overrides.
 
-The first run with schema v4 rebuilds older indexes to record source offsets and embedding settings. Ranked search can use a verified generation during a rebuild. If the embedding identity is missing or incompatible, wait for a fresh build. Exact search and live reads remain available. Changing vector dimensions still requires `--reindex-force`.
+The first run with schema v4 rebuilds older indexes to record source offsets and embedding settings. Ranked search can use a verified generation during a rebuild. If the embedding identity is missing or incompatible, wait for a fresh build. Exact search and live reads remain available. Exact search warns when it skips unreadable notes or notes larger than `VAULT_MAX_SOURCE_BYTES`. Changing vector dimensions still requires `--reindex-force`.
 
 CLI flags override env vars.
 
@@ -168,7 +168,7 @@ Find notes by text, meaning, or exact string.
 
 Search reports `Truncated: true` when results are clipped. Narrow the query or folder. Exact mode shows at most 20 matching lines per file. Use `find_in_note` for more matches in one note. Ranked results require a discoverable live path and matching content hash.
 
-When available, a `Locator` line carries JSON. Call `get_note` with `path`, `expected_revision` set to `source_revision` and `start_byte` set to `match_start_byte` for exact hits or `source_start_byte` for indexed passages. The corresponding end offset is exclusive. A normalized snippet can differ from the original text. For line context, use `page_start_byte` instead.
+When available, a `Locator` line carries JSON. Call `get_note` with `path`, `expected_revision` set to `source_revision` and `start_byte` set to `match_start_byte` for exact hits or `source_start_byte` for indexed passages. The corresponding end offset is exclusive. A normalized snippet can differ from the original text. For line context, use `page_start_byte` when present. If the server cannot verify some indexed matches, it flags the search as partial. Retry after reindexing or use exact search.
 
 ### Read
 
@@ -338,7 +338,7 @@ Insert text after frontmatter, before the note body.
 
 #### `update_frontmatter`
 
-Merge key-value pairs into YAML frontmatter. Unlisted keys preserved.
+Merge key-value pairs into YAML frontmatter. Unlisted keys are preserved. Invalid YAML or a non-mapping value stops the update.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
@@ -353,7 +353,7 @@ Filesystems without the platform's native exclusive-rename capability are
 rejected rather than falling back to an overwriting rename. A separately named
 hard-link destination also fails closed because it cannot be removed safely
 under a concurrent destination replacement.
-Check the result for failed rewrites. A changed referrer or reused move destination can leave links that need manual repair.
+With link updates enabled, the server rejects destinations that the link resolver cannot identify reliably, such as `new#draft` or a path in an excluded folder. Use `update_links=false` to move without rewriting links. If a destination needs special YAML quoting, the server leaves affected frontmatter referrers unchanged and reports them for manual repair. Check the result for failed rewrites. A changed referrer or reused move destination can leave links that need manual repair.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|

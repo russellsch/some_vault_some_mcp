@@ -20,7 +20,7 @@ from markdown_it.rules_inline import backtick, image, link
 from ..models import CanvasData
 from .frontmatter import _normalize_frontmatter, frontmatter_boundary
 from .note_source import EditError, body_offset, json_text, revision
-from .paths import EXCLUDED_DIRS, strip_md_suffix
+from .paths import EXCLUDED_DIRS, discoverable_note_path, strip_md_suffix
 
 
 TRANSACTIONS = ".vault-mcp-transactions"
@@ -286,7 +286,9 @@ class _Candidates:
         result = self.exact.get(relative.lstrip("/"), set())
         if kind.startswith("wiki"):
             norm = strip_md_suffix(name)
-            result = result | self.bare.get(norm, set())
+            # An alias can contain a literal backslash even though paths use slashes.
+            literal = key(strip_md_suffix(path.strip()))
+            result = result | self.bare.get(norm, set()) | self.bare.get(literal, set())
             if "/" not in name:
                 return result | self.bare.get(name, set()), "basename_or_alias"
             matches = result | self.exact.get(name.lstrip("/"), set())
@@ -294,9 +296,10 @@ class _Candidates:
                 for candidate in self.bare.get(posixpath.basename(name), ()):
                     if key(candidate).endswith("/" + name) or key(strip_md_suffix(candidate)).endswith("/" + name):
                         matches.add(candidate)
-            # Only fall back to note basenames when no vault path or suffix resolves.
-            if not any(("/" + key(strip_md_suffix(p))).endswith("/" + norm)
-                       for p in matches if p.lower().endswith(".md")):
+            # A folded or hidden candidate cannot suppress the live resolver's basename fallback.
+            suffix = "/" + strip_md_suffix(path.strip()).lower()
+            if not any(("/" + strip_md_suffix(p).lower()).endswith(suffix) and discoverable_note_path(p)
+                       for p in matches):
                 basename = PurePosixPath(norm).name
                 matches.update(p for p in self.bare.get(basename, ())
                                if p.lower().endswith(".md") and key(PurePosixPath(p).stem) == basename)
@@ -389,8 +392,15 @@ def scan(config, path, original, children, hub, source, ranges, *, restoring=Fal
                 report(path, "DESTINATION_EXISTS", None, None)
                 break
 
-    starts = [r["start_byte"] for r in ranges]
+    # Only boundaries between children count. Line one starts before an optional BOM.
+    cuts = [r["start_byte"] for r in ranges[1:]]
     lines = [0, *(m.end() for m in re.finditer(b"\n", original))]
+
+    def child_path(line):
+        if not 1 <= line <= len(lines):
+            _incomplete()
+        return ranges[bisect_right(cuts, lines[line - 1])]["path"]
+
     headings = defaultdict(list)
     for number, title in source.headings:
         headings[key(title)].append(number)
@@ -402,7 +412,7 @@ def scan(config, path, original, children, hub, source, ranges, *, restoring=Fal
             old, reason = before.resolve(rel, kind, target)
             new_rel = rel
             if moved and ranges:
-                new_rel = ranges[bisect_right(starts, lines[line - 1]) - 1]["path"]
+                new_rel = child_path(line)
             new, new_reason = after.resolve(new_rel, kind, target)
             if not moved and old == new and path not in old:
                 continue
@@ -417,7 +427,7 @@ def scan(config, path, original, children, hub, source, ranges, *, restoring=Fal
                 if moved and target.startswith("#"):
                     locations = headings.get(key(decoded[1:]), ())
                     safe = (kind in {"wiki", "link"} and len(locations) == 1 and
-                            (restoring or ranges[bisect_right(starts, lines[locations[0] - 1]) - 1]["path"] == new_rel))
+                            (restoring or child_path(locations[0]) == new_rel))
                     outcome = "preserved"
             if restoring and not moved and old == new and path in old and not anchor:
                 continue

@@ -220,3 +220,13 @@ async def test_fitting_legacy_and_disabled_reader(tmp_path):
     async with Client(server(tmp_path, disabled_tools={"get_note"}, max_read_response_bytes=1024)) as client:
         response, = await client.read_resource("obsidian://note/" + path.name)
         assert json.loads(response.text)["code"] == "NAVIGATION_DISABLED"
+
+
+async def test_outline_cursor_preserves_smaller_budget_after_restart(tmp_path):
+    (tmp_path / "a.md").write_text("# Heading\n" * 100)
+    async with Client(server(tmp_path, max_read_response_bytes=600)) as client:
+        page = await call(client, "get_note_outline", 600, path="a.md")
+        assert page["next_cursor"]
+    async with Client(server(tmp_path)) as client:
+        next_page = await call(client, "get_note_outline", 600, path="a.md", cursor=page["next_cursor"])
+        assert next_page["next_cursor"] and next_page["next_cursor"] != page["next_cursor"]

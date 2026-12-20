@@ -347,6 +347,19 @@ class Transaction:
 
     def resume(self, *, rollback=False):
         state = self.d["state"]
+        # A visible rename or link may have been interrupted before its directory sync.
+        folders = [self.folder]
+        if self.d.get("restoring"):
+            folders.insert(0, os.path.dirname(self.paths[0]))
+        elif state == "CHILDREN_READY":
+            folders.append(os.path.dirname(self.paths[0]))
+        for key in ("pending", "quarantining"):
+            index = self.d.get(key)
+            if index is not None:
+                folders.append(os.path.dirname(self.paths[index]))
+        for folder in folders:
+            with self.s.directory(folder) as fd:
+                os.fsync(fd)
         if state in STABLE:
             self.verify_private()
             return self.receipt()
@@ -449,18 +462,27 @@ def inspect_journals(config):
                     marker = f".done-{name}"
                     if marker in names:
                         data = _terminal(store, f"{ROOT}/{marker}", name)
-                        writable = ROOT
+                        writable = {ROOT}
                         needs_write = True
                     else:
                         tx = Transaction(store, config, name).load()
                         data = tx.d
-                        writable = tx.folder
+                        writable = {tx.folder}
                         needs_write = tx.pending_update or data["state"] not in STABLE
                         if not needs_write:
                             tx.verify_private()
+                        elif data["state"] == "FINALIZING":
+                            writable.add(ROOT)
+                        elif data["state"] not in STABLE:
+                            if "original" in tx.files or data["state"] in ("CHILDREN_READY", "SOURCE_MOVED"):
+                                writable.add(os.path.dirname(tx.paths[0]))
+                            for i in range(1, (data["pending"] or data["count"]) + 1):
+                                if f"q{i}" not in tx.files:
+                                    writable.add(os.path.dirname(tx.paths[i]))
                     state = data["state"]
                     if needs_write and state != ATTENTION:
-                        if not os.access(os.path.join(config.vault_path, writable), os.W_OK):
+                        if any(not os.access(os.path.join(config.vault_path, folder), os.W_OK)
+                               for folder in writable):
                             state = "RECOVERY_BLOCKED_READ_ONLY"
                         elif state in STABLE:
                             state = "RECOVERY_PENDING"

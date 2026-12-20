@@ -25,12 +25,12 @@ _BOOST_FACTOR = 1.2
 
 def semantic_search(query, db_path, provider, top_k=10, tags=None, folder=None, *,
                     vault_path, limits=NoteLimits(), locators=True):
-    return _ranked(query, db_path, provider, top_k, tags, folder, vault_path, limits, locators, False)
+    return _ranked(query, db_path, provider, top_k, tags, folder, vault_path, limits, locators, False)[0] or []
 
 
 def hybrid_search(query, db_path, provider, top_k=10, tags=None, folder=None, *,
                   vault_path, limits=NoteLimits(), locators=True):
-    return _ranked(query, db_path, provider, top_k, tags, folder, vault_path, limits, locators, True)
+    return _ranked(query, db_path, provider, top_k, tags, folder, vault_path, limits, locators, True)[0] or []
 
 
 def _locator(snapshot, path, start, end, kind):
@@ -41,8 +41,9 @@ def _locator(snapshot, path, start, end, kind):
             or (end < len(raw) and raw[end] & 0xc0 == 0x80)
             or raw[start] & 0xc0 == 0x80 or not can_open_page(snapshot, start)):
         return {}
+    line = max(raw.rfind(b"\r", 0, start), raw.rfind(b"\n", 0, start)) + 1
     return {"source_revision": snapshot.revision,
-            "page_start_byte": max(raw.rfind(b"\r", 0, start), raw.rfind(b"\n", 0, start)) + 1,
+            "page_start_byte": line if line == start or can_open_page(snapshot, line) else None,
             f"{kind}_start_byte": start, f"{kind}_end_byte": end}
 
 
@@ -50,8 +51,10 @@ def _ranked(query, db_path, provider, top_k, tags, folder, vault_path, limits, l
     from some_vault_some_mcp.core.indexer import ranked_table_reader
 
     with ranked_table_reader(db_path, provider) as table:
-        if table is None or not table.count_rows():
-            return []
+        if table is None:
+            return None, False
+        if not table.count_rows():
+            return [], False
     try:
         query_vector = provider.embed_query(query)
     except Exception as exc:
@@ -60,7 +63,7 @@ def _ranked(query, db_path, provider, top_k, tags, folder, vault_path, limits, l
     # Publication may have happened while the provider ran outside the lease.
     with ranked_table_reader(db_path, provider) as table:
         if table is None:
-            return []
+            return None, False
         ranked = _rank_table(table, query, query_vector, top_k, tags, folder, hybrid)
 
     current = set(walk_vault(vault_path))
@@ -94,7 +97,7 @@ def _ranked(query, db_path, provider, top_k, tags, folder, vault_path, limits, l
                 projects=split_tokens(row.get("projects", "")), area=row.get("area") or None,
                 **locator,
             )
-    return [verified[i] for i in sorted(verified)][:top_k]
+    return [verified[i] for i in sorted(verified)][:top_k], len(verified) < len(ranked)
 
 
 def _rank_table(table, query, query_vector, top_k, tags, folder, hybrid):
@@ -184,18 +187,24 @@ def exact_search(query: str, vault_path: str, top_k: int = 10, folder: str | Non
                  case_sensitive: bool = False, tags: list[str] | None = None, *,
                  limits=NoteLimits(), locators=True) -> list[TextSearchResult]:
     """Literal substring search with one hit per matching line."""
+    return _exact_search(query, vault_path, top_k, folder, case_sensitive, tags, limits, locators)[0]
+
+
+def _exact_search(query, vault_path, top_k, folder, case_sensitive, tags, limits, locators):
     from some_vault_some_mcp.core.frontmatter import extract_all_tags
 
     needle = query if case_sensitive else query.lower()
     if not needle:
-        return []
+        return [], False
     results = []
+    skipped = False
     for path in walk_vault(vault_path):
         if folder and not path.startswith(folder.rstrip("/") + "/"):
             continue
         try:
             snapshot = read_snapshot(vault_path, path, limits=limits)
         except (EditError, OSError, UnicodeError):
+            skipped = True
             continue
         text = snapshot.raw.decode()
         if tags:
@@ -229,7 +238,7 @@ def exact_search(query: str, vault_path: str, top_k: int = 10, folder: str | Non
             results.append(TextSearchResult(relative_path=path, matches=matches))
             if len(results) >= top_k:
                 break
-    return results
+    return results, skipped
 
 
 def _locator_line(path, hit):
@@ -242,7 +251,7 @@ def _locator_line(path, hit):
     return "\n   Locator: " + json_text({"path": path, **fields})
 
 
-def _format_results(results, query, mode, top_k, limits, lookup_name):
+def _format_results(results, mode, top_k, limits, lookup_name, skipped):
     from some_vault_some_mcp.core.note_source import wire_size
 
     exact = mode == "exact"
@@ -260,14 +269,14 @@ def _format_results(results, query, mode, top_k, limits, lookup_name):
             truncated = True
         return json_text(value)[1:-1]
 
+    warning = ""
+    if skipped:
+        warning = ("Partial search. Some notes were unreadable or exceeded the source limit.\n" if exact
+                   else "Partial search. Some indexed matches could not be verified.\n")
     if not results:
-        return "No results found."
+        return warning + "No results verified." if skipped else "No results found."
     count = min(len(results), top_k)
-    text = (f'Found {count} result(s) for "{display(query, 64)}":\n' if exact
-            else f"Found {count} results ({mode}):\n")
-    if wire_size(text + advice) > limits.response:
-        text = f"Found {count} results ({mode}):\n"
-        truncated = True
+    text = warning + f"Found {count} results ({mode}):\n"
     for index, result in enumerate(results[:top_k], 1):
         if exact:
             path = result.relative_path
@@ -319,19 +328,18 @@ def search_text(query, mode, top_k, tags, folder, case_sensitive, *, vault_path,
         return "Supply a nonempty search query."
     try:
         if mode == "exact":
-            results = exact_search(query, vault_path, top_k + 1, folder, case_sensitive, tags,
-                                   limits=limits, locators=bool(reader_name))
+            results, skipped = _exact_search(query, vault_path, top_k + 1, folder, case_sensitive,
+                                             tags, limits, bool(reader_name))
         else:
-            from some_vault_some_mcp.core.indexer import has_compatible_index
-
-            if provider is None or not db_path or not has_compatible_index(db_path, provider):
+            results = None
+            if provider is not None and db_path:
+                results, skipped = _ranked(query, db_path, provider, top_k + 1, tags, folder, vault_path,
+                                           limits, bool(reader_name), mode == "hybrid")
+            if results is None:
                 if gate_message and "being built" in gate_message:
                     return "The search index is being built. Use mode='exact' while waiting."
                 return "No compatible search index is available. Use mode='exact' or rebuild the index."
-            search = semantic_search if mode == "semantic" else hybrid_search
-            results = search(query, db_path, provider, top_k + 1, tags, folder, vault_path=vault_path,
-                             limits=limits, locators=bool(reader_name))
-        return _format_results(results, query, mode, top_k, limits, lookup_name)
+        return _format_results(results, mode, top_k, limits, lookup_name, skipped)
     except EmbeddingError:
         return "Embedding provider error. Use mode='exact' or retry later."
     except Exception:

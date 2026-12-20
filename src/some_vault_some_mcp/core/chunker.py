@@ -32,7 +32,7 @@ class _HTMLTextExtractor(HTMLParser):
         self.parts.append((self.getpos()[1], data, 0))
 
     def handle_entityref(self, name):
-        self.parts.append((self.getpos()[1], unescape(f"&{name};"), 1 + len(name)))
+        self.parts.append((self.getpos()[1], None, 1 + len(name)))
 
     def handle_charref(self, name):
         self.handle_entityref("#" + name)
@@ -60,13 +60,15 @@ def _normalized(text):
             except (AssertionError, ValueError):
                 runs = [(0, line, 0)]
         for start, value, width in runs:
-            parts.append(value)
             pos = offset + start
             if width:
-                entity_ends[pos] = pos + width + line.startswith(";", start + width)
+                end = start + width + line.startswith(";", start + width)
+                value = unescape(line[start:end])
+                entity_ends[pos] = offset + end
                 origins.extend([pos] * len(value))
             else:
                 origins.extend(range(pos, pos + len(value)))
+            parts.append(value)
         offset += len(line)
         if offset < len(text):
             parts.append("\n")

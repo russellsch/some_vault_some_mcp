@@ -266,3 +266,98 @@ def test_embedding_configuration_does_not_copy_credentials(monkeypatch):
     original = embeddings.embedding_identity(provider)
     provider.query_prefix = ""
     assert original != embeddings.embedding_identity(provider)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_startup_locks_watcher_only_after_selecting_index_mode(settings, monkeypatch, changed):
+    vault, config = settings
+    note = vault / "a.md"
+    note.write_text("sample")
+    provider = MockProvider()
+    prior = MockProvider()
+    if changed:
+        prior.model = "other"
+    indexer.full_index(str(vault), config.db_path, prior)
+    handler = watcher._VaultEventHandler(str(vault), config.db_path, provider, buffering=True)
+    handler._on_event(str(note))
+    monkeypatch.setattr(watcher, "get_watcher", lambda db: handler)
+    begin = handler.begin_buffering
+
+    def check_lock():
+        assert not handler._lock.locked()
+        begin()
+
+    monkeypatch.setattr(handler, "begin_buffering", check_lock)
+    indexer.incremental_index(str(vault), config.db_path, provider, startup=True)
+    assert not handler._lock.locked()
+    assert not handler.is_buffering and handler.journal_size == 0
+    assert indexer.has_compatible_index(config.db_path, provider)
+
+
+async def test_partial_exact_search_warns_without_disclosing_rejected_paths(settings):
+    vault, config = settings
+    config.max_read_response_bytes = 512
+    config.max_source_bytes = 3000
+    (vault / "oversize.md").write_bytes(b"x" * 3000 + b"needle")
+    (vault / "invalid.md").write_bytes(b"\xffneedle")
+    async with Client(build_server(config, None, IndexGate())) as client:
+        for hit in (False, True):
+            if hit:
+                (vault / "ok.md").write_text("needle")
+            text = await _search(client, "exact", budget=512)
+            assert "Partial search" in text and "No results found" not in text
+            assert "oversize.md" not in text and "invalid.md" not in text
+            assert ("ok.md" in text) == hit
+
+
+async def test_small_budget_prioritizes_hit_and_omits_unusable_line_locator(settings):
+    vault, config = settings
+    config.max_read_response_bytes = 512
+    note = vault / "test.md"
+    async with Client(build_server(config, None, IndexGate())) as client:
+        query = "😃" * 64
+        note.write_text(query + "word", encoding="utf8")
+        text = await _search(client, "exact", query, 512)
+        assert "test.md" in text and "😃" in text
+        note.write_bytes(b"x" * 400_000 + b"needle")
+        loc, = _locators(await _search(client, "exact", budget=512))
+        assert "page_start_byte" not in loc
+        assert await _open(client, loc, "match") == b"needle"
+
+
+async def test_ranked_search_warns_when_stale_candidates_hide_live_results(settings):
+    from some_vault_some_mcp.tools.search import semantic_search
+
+    vault, config = settings
+    config.max_read_response_bytes = 512
+    provider = MockProvider()
+    for i in range(5):
+        (vault / f"note{i}.md").write_text("needle")
+    indexer.full_index(str(vault), config.db_path, provider)
+    ranked = semantic_search("needle", config.db_path, provider, 5, vault_path=str(vault))
+    for row in ranked[:4]:
+        (vault / row.file_path).unlink()
+    async with Client(build_server(config, provider)) as client:
+        for mode in ("semantic", "hybrid"):
+            text = await _search(client, mode, top_k=1, budget=512)
+            assert "Partial search" in text and "No results found" not in text
+            assert all(row.file_path not in text for row in ranked[:4])
+            assert ranked[-1].file_path in await _search(client, mode, top_k=2, budget=512)
+
+
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+async def test_index_identity_changes_during_query(settings, monkeypatch, mode):
+    vault, config = settings
+    (vault / "a.md").write_text("needle")
+    provider, other = MockProvider(), MockProvider()
+    other.model = "changed"
+    indexer.full_index(str(vault), config.db_path, provider)
+    embed = provider.embed_query
+
+    def publish_during_query(query):
+        indexer.full_index(str(vault), config.db_path, other)
+        return embed(query)
+
+    monkeypatch.setattr(provider, "embed_query", publish_during_query)
+    async with Client(build_server(config, provider)) as client:
+        assert "No compatible search index" in await _search(client, mode)

@@ -10,14 +10,15 @@ Returns None if no match found.
 """
 
 import re
+from array import array
 from pathlib import PurePosixPath
 
 from markdown_it import MarkdownIt
 
 
-# Consume code spans first, including spans delimited by multiple backticks.
+# Consume escapes and whole backtick runs so neither can start a false code span.
 _INLINE = re.compile(
-    r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"
+    r"\\[\\`\[]|(?P<ticks>`+)(?!`)(?:.*?(?<!`)(?P=ticks)(?!`))?"
     r"|(?P<embed>!)?(?<!\[)\[\[(?P<inner>[^\]\n]+?)\]\](?!\])", re.DOTALL,
 )
 _BLOCKS = MarkdownIt("commonmark").disable("inline")
@@ -34,34 +35,26 @@ def extract_wikilinks(content: str) -> list[dict]:
 
 
 def _prose_ranges(content):
-    from some_vault_some_mcp.core.markdown import iter_lines_with_fence_state
-
     if "[[" not in content:
         return
-    start = offset = int(content.startswith("\ufeff"))
-    text = content[offset:]
-    # Backtick spans can cross soft breaks, but cannot join separate Markdown blocks.
-    breaks = set()
-    if "`" in text:
-        breaks = {n for token in _BLOCKS.parse(text) if token.type == "inline" for n in token.map}
-    for number, (line, in_code) in enumerate(iter_lines_with_fence_state(text)):
-        if number in breaks and start < offset:
-            yield start, offset
-            start = offset
-        if in_code or not line.strip():
-            if start < offset:
-                yield start, offset
-            start = offset + len(line) + 1
-        offset += len(line) + 1
-    if start < len(content):
+    start = int(content.startswith("\ufeff"))
+    if not any(marker in content for marker in ("`", "~~~", "    ", "\t", "<")):
         yield start, len(content)
+        return
+    # Use the parser's block boundaries, but retain offsets in the original text.
+    lines = array("Q", [start])
+    lines.extend(m.end() for m in re.finditer(r"\r\n?|\n", content))
+    lines.append(len(content))
+    for token in _BLOCKS.parse(content[start:]):
+        if token.type == "inline":
+            yield lines[token.map[0]], lines[token.map[1]]
 
 
 def iter_wikilinks(content: str):
     """Yield the character offset of the target and the parsed link."""
     for start, end in _prose_ranges(content):
         for m in _INLINE.finditer(content, start, end):
-            if m["ticks"]:
+            if m["inner"] is None:
                 continue
             target, pipe, display = m["inner"].partition("|")
             pos = m.start("inner") + len(target) - len(target.lstrip())

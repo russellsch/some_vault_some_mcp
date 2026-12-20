@@ -712,3 +712,61 @@ async def test_status_cursors_for_long_child_paths(vault, length):
             break
         page = get_note_split_status(config, sid, cursor=page["next_cursor"])
     assert paths == [plan.path, *plan.children]
+
+
+@pytest.mark.parametrize("undo", [False, True])
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_recovery_syncs_visible_source_before_success(vault, monkeypatch, undo, persistent):
+    import errno
+
+    root, config, _ = vault
+    (root / "children").mkdir()
+    source = root / "Long.md"
+    plan = build_plan(config, source.name, "children", 22)
+
+    async def publish():
+        return await apply_note_split(config, source.name, plan.plan_id, plan.revision, "children", 22)
+
+    if undo:
+        sid = (await publish())["split_id"]
+    expected = ORIGINAL if undo else plan.hub
+    sync = os.fsync
+    attempts = 0
+
+    def fail_after_move(fd):
+        nonlocal attempts
+        if os.path.samestat(os.fstat(fd), root.stat()) and source.exists() and source.read_bytes() == expected:
+            attempts += 1
+            if persistent or attempts == 1:
+                raise OSError(errno.EIO, "directory sync failed")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_after_move)
+    receipt = await undo_note_split(config, sid) if undo else await publish()
+    assert attempts >= 2
+    assert source.read_bytes() == expected
+    if persistent:
+        assert receipt["state"] == "NEEDS_ATTENTION"
+        assert (root / storage.ROOT / receipt["split_id"] / "backup").read_bytes() == ORIGINAL
+    else:
+        assert receipt["state"] == ("UNDONE" if undo else "HUB_COMMITTED")
+
+
+async def test_read_only_child_folder_blocks_undo_recovery(vault):
+    root, config, _ = vault
+    children = root / "children"
+    children.mkdir()
+    plan = build_plan(config, "Long.md", "children", 22)
+    sid = (await apply_note_split(config, plan.path, plan.plan_id, plan.revision, "children", 22))["split_id"]
+    children.chmod(0o500)
+    try:
+        if os.access(children, os.W_OK):
+            pytest.skip("Current account bypasses directory permission checks")
+        assert (await undo_note_split(config, sid))["state"] == "RECOVERY_BLOCKED_READ_ONLY"
+        recover_note_splits(config)
+        assert get_note_split_status(config)["splits"][0]["state"] == "RECOVERY_BLOCKED_READ_ONLY"
+        assert get_note_split_status(config, sid)["state"] == "RECOVERY_BLOCKED_READ_ONLY"
+    finally:
+        children.chmod(0o700)
+    recover_note_splits(config)
+    assert get_note_split_status(config, sid)["state"] == "UNDONE"

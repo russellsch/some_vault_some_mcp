@@ -215,9 +215,11 @@ def update_frontmatter(content: str, updates: dict[str, Any]) -> str:
     try:
         data = _rt_yaml.load(raw)
     except Exception:
-        data = None
-    if not isinstance(data, dict):  # CommentedMap is a dict subclass
+        raise ValueError("Cannot update malformed YAML frontmatter.") from None
+    if not raw.strip():
         data = {}
+    if not isinstance(data, dict):  # CommentedMap is a dict subclass
+        raise ValueError("Frontmatter must be a YAML mapping.")
     for key, value in updates.items():
         data[key] = value
     return f"---\n{_rt_dump(data)}---\n{body}"

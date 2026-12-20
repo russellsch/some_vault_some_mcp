@@ -486,3 +486,45 @@ def test_encoded_leading_delimiters_in_hub_links(vault, tmp_path, path, prefix):
     plan = build_plan(vault, path)
     assert not plan.blockers
     assert b"(" + prefix + b"-0001-Topic.md)" in plan.hub
+
+
+@pytest.mark.parametrize("text", [
+    "[[#End]]\n\n# End\n\nBody\n",
+    "# End\n\nfirst\n\n# Two\n\n[back](#End)\n",
+])
+def test_bom_first_line_anchor_must_stay_in_same_child(vault, tmp_path, text):
+    (tmp_path / "Long.md").write_bytes(text.encode("utf-8-sig"))
+    assert "UNSAFE_REFERENCE" in build_plan(vault, "Long", max_bytes=16).blockers
+    assert not build_plan(vault, "Long", max_bytes=100).blockers
+
+
+@pytest.mark.parametrize(("name", "other", "folder"), [
+    ("Straße", "STRASSE", "x"), ("é", "e\u0301", "x"), ("Long", "Long", ".hidden"),
+])
+def test_split_keeps_live_wikilink_fallback_candidates(vault, tmp_path, name, other, folder):
+    from some_vault_some_mcp.core.paths import walk_vault
+    from some_vault_some_mcp.core.wikilinks import resolve_wikilink
+
+    (tmp_path / f"{name}.md").write_text("# Topic\n\nBody\n")
+    plan = build_plan(vault, name)
+    (tmp_path / folder).mkdir()
+    ref = tmp_path / "Ref.md"
+    for path in (plan.path, next(iter(plan.children))):
+        (tmp_path / folder / path.replace(name, other)).write_text("# Topic\n")
+        target = f"{folder}/{path[:-3]}"
+        ref.write_text(f"[[{target}#Topic]]", encoding="utf8")
+        candidates = walk_vault(str(tmp_path)) + list(plan.children)
+        if resolve_wikilink(target, ref.name, candidates) != path:
+            pytest.skip("Filesystem normalized the alternate name to the requested spelling")
+        if path == plan.path:
+            assert "UNSAFE_REFERENCE" in build_plan(vault, name).blockers
+        else:
+            with pytest.raises(EditError) as error:
+                check_restore(vault, plan.path, plan.original, plan.children, hub=plan.hub)
+            assert error.value.code == "UNSAFE_REFERENCE"
+
+
+def test_split_checks_literal_backslash_alias(vault, tmp_path):
+    (tmp_path / "Long.md").write_text("---\naliases: ['Team\\Alpha']\n---\n# Topic\n")
+    (tmp_path / "Ref.md").write_text("![[Team\\Alpha#Topic]]")
+    assert "UNSAFE_REFERENCE" in build_plan(vault, "Long").blockers

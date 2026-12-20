@@ -90,8 +90,7 @@ def _sections(note, offset, count, selected=None):
     return saved, index
 
 
-def _outline(note, pos, cursor_for):
-    budget = note.limits.response
+def _outline(note, pos, cursor_for, budget):
     sections, total = _sections(note, pos, budget // 100 + 1)
     if pos and pos >= total:
         raise invalid_cursor()
@@ -154,7 +153,7 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
         return f"p1.{binding}.{digest}.{position}.{budget}.{clock or ''}"
 
     if mode == "outline":
-        return _outline(note, pos, cursor_for)
+        return _outline(note, pos, cursor_for, budget)
     raw = note.raw
     lo, end = 0, len(raw)
     if mode == "section":

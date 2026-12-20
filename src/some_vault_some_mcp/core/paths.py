@@ -69,6 +69,11 @@ def is_index_excluded(rel: str) -> bool:
     return False
 
 
+def discoverable_note_path(rel: str) -> bool:
+    """Whether a Markdown path matches the vault walk's glob and exclusions."""
+    return Path(rel).match("*.md") and not is_index_excluded(rel)
+
+
 class VaultPathError(Exception):
     """Raised when a user-supplied path violates vault boundary rules."""
 

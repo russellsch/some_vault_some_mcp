@@ -235,6 +235,7 @@ def test_strip_html_preserves_generics_in_fenced_code():
 
 
 @pytest.mark.parametrize(("html", "content", "span"), [
+    ("<b>AT&T Labs, R&B, soul</b>", "AT&T Labs, R&B, soul", "AT&T Labs, R&B, soul"),
     ("<b>&eacute;</b>", "é", "&eacute;"),
     ("<b>&#x1F600;</b>", "😀", "&#x1F600;"),
     ("<b>&NotEqualTilde;</b>", "≂̸", "&NotEqualTilde;"),

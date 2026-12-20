@@ -24,8 +24,10 @@ from some_vault_some_mcp.core.frontmatter import (
     split_frontmatter,
     update_frontmatter,
 )
+from some_vault_some_mcp.core.note_source import body_offset
 from some_vault_some_mcp.core.paths import (
     check_blocked_suffixes,
+    discoverable_note_path,
     ensure_md_extension,
     resolve_vault_path,
     VaultPathError,
@@ -209,6 +211,15 @@ async def move_note(
     # resolution.  Keep the validated parent but restore the requested leaf so
     # the move primitive can distinguish a case-only rename from an exact no-op.
     full_new = str(Path(full_new).with_name(Path(resolved_new).name))
+    if update_links:
+        root = Path(vault_path).resolve()
+        resolved_old = Path(full_old).relative_to(root).as_posix()
+        resolved_new = Path(full_new).relative_to(root).as_posix()
+        target = resolved_new[:-3]
+        if (not discoverable_note_path(resolved_new)
+                or not target or target != target.strip() or target.lower().endswith(".md")
+                or any(c in target for c in "#^|[]\r\n\\")):
+            raise ValueError("Destination cannot be represented as a wikilink. Choose another name or disable link updates.")
 
     # Without inode identity, keep every scanned path locked until all rewrites finish.
     fallback = None
@@ -233,6 +244,9 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
             import anyio
 
             all_notes = walk_vault(vault_path) if fallback is None else fallback
+            if any(rel not in (resolved_old, resolved_new) and rel.lower() == resolved_new.lower()
+                   for rel in all_notes):
+                raise ValueError("Destination would make wikilinks ambiguous. Choose another name or disable link updates.")
 
             note_contents = {}
 
@@ -275,7 +289,7 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
     skipped_alias_referrers = []
 
     if update_links:
-        new_no_ext = resolved_new[:-3] if resolved_new.lower().endswith(".md") else resolved_new
+        new_no_ext = resolved_new[:-3]
         for rel in all_notes:
             if rel == resolved_old:
                 continue
@@ -303,6 +317,12 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
                 pieces.append(content[cursor:])
                 try:
                     note = scanned[rel]
+                    rewritten = "".join(pieces).encode()
+                    # Raw target substitution must not change YAML quoting or structure.
+                    if len(pieces[0].encode()) < body_offset(note_contents[rel].encode()):
+                        if (not re.fullmatch(r"[\w ./-]+", new_no_ext)
+                                or not parse_frontmatter(rewritten[:body_offset(rewritten)].decode("utf-8-sig"))[0]):
+                            raise ValueError("Cannot safely rewrite a frontmatter link. Update this referrer manually.")
 
                     def verify():
                         current = _identity(os.lstat(full_new), file_generation(full_new))
@@ -314,7 +334,7 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
                     async with file_locks(full_new, note.path) if fallback is None else nullcontext():
                         if resolve_vault_path(vault_path, rel) != note.path:
                             raise ValueError("Referrer path changed before link rewrite")
-                        await atomic_replace_bytes(note.path, "".join(pieces).encode(), verify)
+                        await atomic_replace_bytes(note.path, rewritten, verify)
                     updated_referrers.append(rel)
                 except Exception as e:
                     logger.warning(f"Failed to rewrite links in {rel}: {e}")
