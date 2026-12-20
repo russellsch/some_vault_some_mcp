@@ -362,3 +362,54 @@ def test_encoded_anchor_ambiguity_and_literal_query(vault, tmp_path):
     assert "UNSAFE_REFERENCE" in build_plan(vault, "A?B.md").blockers
     ref.write_text("[link](A%3FB.md?query)")
     assert build_plan(vault, "A?B.md").findings[0]["outcome"] == "hub"
+
+
+@pytest.mark.parametrize("suffix", ["md", "canvas"])
+@pytest.mark.parametrize(("path", "target", "prefix"), [
+    ("Some%20Note.md", "Some%20Note", ""),
+    ("Long.md", "old/Long", "old/"),
+    ("Long.md", "Short.md", "../"),
+])
+def test_wiki_candidates_apply_and_undo(vault, tmp_path, suffix, path, target, prefix):
+    (tmp_path / path).write_text("---\naliases: [Short]\n---\n# Topic\n")
+    plan = build_plan(vault, path)
+    assert not plan.blockers
+
+    def refer(text):
+        if suffix == "canvas":
+            text = json.dumps({"nodes": [canvas_node(type="text", text=text)]})
+        (tmp_path / f"Ref.{suffix}").write_text(text)
+
+    refer(f"![[{target}#Topic]]")
+    assert "UNSAFE_REFERENCE" in build_plan(vault, path).blockers
+    refer(f"[[{prefix}{next(iter(plan.children))}]]")
+    with pytest.raises(EditError) as error:
+        check_restore(vault, path, plan.original, plan.children, hub=plan.hub)
+    assert error.value.code == "UNSAFE_REFERENCE"
+
+
+def test_generated_source_link_in_metadata_blocks_apply(vault, tmp_path):
+    folder = tmp_path / "Projects [[2025]]"
+    folder.mkdir()
+    (tmp_path / "Long.md").rename(folder / "Long.md")
+    assert "INVALID_FRONTMATTER" in build_plan(vault, f"{folder.name}/Long.md").blockers
+
+
+def test_local_anchor_requires_unique_normalized_heading(vault, tmp_path):
+    (tmp_path / "Long.md").write_text("# Topic\n\n[[#Topic]]\n\n# TOPIC\n")
+    assert "UNSAFE_REFERENCE" in build_plan(vault, "Long").blockers
+
+
+@pytest.mark.parametrize("folder", ["other", "archive/other"])
+def test_qualified_wiki_avoids_unrelated_basename(vault, tmp_path, folder):
+    other = tmp_path / folder
+    other.mkdir(parents=True)
+    (other / "Long.md").write_text("# Topic\n")
+    ref = tmp_path / "Ref.md"
+    ref.write_text("[[other/Long#Topic]]")
+    plan = build_plan(vault, "Long")
+    assert not plan.blockers
+    child = next(iter(plan.children))
+    (other / child).write_text("# Topic\n")
+    ref.write_text(f"[[other/{child}]]")
+    check_restore(vault, plan.path, plan.original, plan.children, hub=plan.hub)

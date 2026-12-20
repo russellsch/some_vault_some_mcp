@@ -53,15 +53,17 @@ class NoteArguments(Middleware):
         }
         self.schemas[name] = create_model(fn.__name__, __config__=ConfigDict(extra="forbid", strict=True), **fields)
 
+    def validate(self, name, args):
+        if any(value is None and key not in ("date", "tags", "folder") for key, value in args.items()):
+            raise EditError("INVALID_ARGUMENT", "Omit unused arguments instead of sending null.")
+        self.schemas[name].model_validate(args)
+
     async def on_call_tool(self, context, call_next):
-        schema = self.schemas.get(context.message.name)
-        if schema is None:
+        if context.message.name not in self.schemas:
             return await call_next(context)
         try:
             args = context.message.arguments or {}
-            if any(value is None and key not in ("date", "tags", "folder") for key, value in args.items()):
-                raise EditError("INVALID_ARGUMENT", "Omit unused arguments instead of sending null.")
-            schema.model_validate(args)
+            self.validate(context.message.name, args)
             # A preview must be replayable with the returned source revision.
             size = 71 if args.get("dry_run") and "expected_revision" not in args else 0
             for value in args.values():
@@ -209,8 +211,8 @@ def _bound_sdk(mcp, middleware, current_uri):
         name = request.params.name
         if name in middleware.schemas and mcp.strict_input_validation:
             try:
-                middleware.schemas[name].model_validate(request.params.arguments or {})
-            except ValidationError:
+                middleware.validate(name, request.params.arguments or {})
+            except (ValidationError, EditError):
                 error = dict(kind="error", code="INVALID_ARGUMENT", message="Check argument names and types.")
                 return types.ServerResult(_result(error, middleware.budget, name in middleware.mixed).to_mcp_result())
         result = await original_call(request)

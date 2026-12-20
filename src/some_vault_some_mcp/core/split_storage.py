@@ -155,16 +155,19 @@ class Storage:
             except FileNotFoundError:
                 return None
 
-    def read(self, path, limit, *, private=False, sync=False):
+    def read(self, path, limit, *, private=False, sync=False, allow_resize=False):
         with self.parent(path) as (fd, name):
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
                 info = os.fstat(stream.fileno())
-                require(stat.S_ISREG(info.st_mode) and info.st_size <= limit)
+                require(stat.S_ISREG(info.st_mode))
                 if _mount(stream.fileno()) != self.mount or os.listxattr(stream.fileno()):
                     unsupported()
                 if private:
                     _private(info)
+                if allow_resize and info.st_size != limit:
+                    return info, None  # Already divergent. The caller must verify a live hard link.
+                require(info.st_size <= limit)
                 raw = stream.read(limit + 1)
                 require(len(raw) == info.st_size)
                 if sync:

@@ -151,8 +151,9 @@ def test_overlapping_lookup_work(tmp_path, monkeypatch, budget):
         assert cursor and consumed <= 3*(i+1)
 
 
-def test_dense_heading_lookup_skips_optional_scan(tmp_path, monkeypatch):
-    (tmp_path / "a.md").write_bytes(b"#\n"*200000)
+@pytest.mark.parametrize("line", [b"#\n", b"x\n"])
+def test_dense_heading_lookup_skips_optional_scan(tmp_path, monkeypatch, line):
+    (tmp_path / "a.md").write_bytes(b"# Title\n" + line * 200000)
     monkeypatch.setattr(nav, "_headings", lambda _: pytest.fail("unbounded hint scan"))
     page = nav.find_in_note(str(tmp_path), "a", "\n", context_lines=0)
     assert page["next_cursor"] and all("section_id" not in hit for hit in page["matches"])

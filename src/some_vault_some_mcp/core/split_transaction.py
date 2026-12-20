@@ -7,10 +7,10 @@ import os
 import re
 import secrets
 from contextlib import suppress
+from copy import copy
 
 from . import note_split
 from .note_source import EditError, json_text, revision
-from .paths import is_index_excluded
 from .split_storage import ROOT, Storage, confined, identity, require, unsupported
 
 ID = re.compile("[0-9a-f]{32}")
@@ -35,8 +35,8 @@ def _load(store, path, split_id):
     require(data["state"] in STABLE | {ATTENTION, "PREPARING", "CHILDREN_READY",
                                      "SOURCE_MOVED", "ROLLING_BACK", "UNDOING", "FINALIZING"})
     for path in data["paths"]:
-        require(isinstance(path, str) and path.lower().endswith(".md") and
-                not is_index_excluded(path) and not set(path.split("/")) & {"", ".", ".."})
+        note_split.check_split_path(path)
+        require(path.lower().endswith(".md"))
     require(data["paths"] and len(set(data["paths"])) == len(data["paths"]))
     manifest = data["manifest"]
     encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
@@ -59,7 +59,9 @@ def _load(store, path, split_id):
 
 class Transaction:
     def __init__(self, store, config, split_id):
-        self.s = store
+        # Share the open vault descriptor, never another journal's directory history.
+        self.s = copy(store)
+        self.s.directories = store.directories.copy()
         self.config = config
         self.id = split_id
         self.folder = f"{ROOT}/{split_id}"
@@ -100,8 +102,8 @@ class Transaction:
     def read(self, key, path=None, *, allow_live_edit=False):
         record = self.files[key]
         path = path or self.private(key)
-        cap = max(self.config.max_source_bytes, record["size"]) if allow_live_edit else record["size"]
-        info, raw = self.s.read(path, cap)
+        allow_live_edit = allow_live_edit and key.startswith("o") and key != "original"
+        info, raw = self.s.read(path, record["size"], allow_resize=allow_live_edit)
         require(identity(info) == record["inode"])
         if key == "original":
             require([info.st_uid, info.st_gid, info.st_mode] == self.d["metadata"])
@@ -110,8 +112,8 @@ class Transaction:
             require(info.st_nlink == 1 and not info.st_mode & 0o077)
         elif not allow_live_edit:
             require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
-        if revision(raw) != record["hash"]:
-            require(allow_live_edit and key.startswith("o") and key != "original")
+        if raw is None or revision(raw) != record["hash"]:
+            require(allow_live_edit)
             live = self.s.stat(self.paths[int(key[1:])])
             require(live is not None and identity(live) == record["inode"])
         return raw
@@ -181,7 +183,13 @@ class Transaction:
                       target=target, dirs=dict(self.s.directories),
                       source=dict(inode=identity(info), hash=plan.revision, size=len(raw)),
                       metadata=[info.st_uid, info.st_gid, info.st_mode], xattrs={})
-        self.save()
+        try:
+            self.save()
+        except (OSError, EditError):
+            # Only the creating call may discard its still-empty, identity-checked folder.
+            if not self.s.entries(self.folder):
+                self.s.remove(self.folder, directory=True)
+            raise
         self.stage("backup", raw)
         hashes = [plan.manifest["hub_revision"], *(child["revision"] for child in plan.manifest["children"])]
         for i, output in enumerate([plan.hub, *plan.children.values()]):
@@ -476,8 +484,8 @@ def apply(store, config, path, plan_id, expected_revision, destination, target):
     try:
         return tx.apply(plan, destination, target)
     except _FAILURES as error:
-        if store.stat(ROOT) and store.stat(tx.folder):
-            result = _recover(store, config, tx.id, rollback=True)
+        if tx.s.stat(ROOT) and tx.s.stat(tx.folder):
+            result = _recover(tx.s, config, tx.id, rollback=True)
             if result["state"] != "FINALIZED":
                 return result
         if isinstance(error, EditError):

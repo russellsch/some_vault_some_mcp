@@ -10,7 +10,7 @@ import unicodedata
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
 import yaml
@@ -235,17 +235,21 @@ class _Candidates:
         # The parser has already expanded Markdown escapes and entities. A
         # literal delimiter in a filename can precede a real fragment or query.
         expanded = unquote(target)
-        separators = r"[?#]|\Z" if kind in ("link", "image") else r"#|\Z"
-        if len(expanded) > 4096:
-            _incomplete()  # Outside the note path bound. Avoid unbounded prefix scans.
-        for boundary in re.finditer(separators, expanded):
-            spelling = expanded[:boundary.start()]
-            if spelling == decoded:
-                continue
-            candidates, _ = self._lookup(referrer, kind, spelling)
-            if candidates:
-                matches = matches | candidates
-                reason = "ambiguous_delimiter"
+        separators = r"[?#]|\Z" if kind in ("link", "image") else r"[#^]|\Z"
+        # A wikilink may name a literal percent escape, unlike a Markdown URL.
+        variants = (expanded, target) if kind.startswith("wiki") and target != expanded else (expanded,)
+        for variant in variants:
+            if len(variant) > 4096:
+                _incomplete()  # Outside the note path bound. Avoid unbounded prefix scans.
+            for boundary in re.finditer(separators, variant):
+                spelling = variant[:boundary.start()]
+                if spelling == decoded:
+                    continue
+                candidates, _ = self._lookup(referrer, kind, spelling)
+                if candidates:
+                    matches = matches | candidates
+                    if spelling != path:
+                        reason = "ambiguous_delimiter"
         return matches, reason
 
     def _lookup(self, referrer, kind, path):
@@ -255,6 +259,8 @@ class _Candidates:
         relative = posixpath.normpath(posixpath.join(posixpath.dirname(key(referrer)), name))
         result = self.exact.get(relative.lstrip("/"), set())
         if kind.startswith("wiki"):
+            norm = strip_md_suffix(name)
+            result = result | self.bare.get(norm, set())
             if "/" not in name:
                 return result | self.bare.get(name, set()), "basename_or_alias"
             matches = result | self.exact.get(name.lstrip("/"), set())
@@ -262,6 +268,12 @@ class _Candidates:
                 for candidate in self.bare.get(posixpath.basename(name), ()):
                     if key(candidate).endswith("/" + name) or key(strip_md_suffix(candidate)).endswith("/" + name):
                         matches.add(candidate)
+            # Only fall back to note basenames when no vault path or suffix resolves.
+            if not any(("/" + key(strip_md_suffix(p))).endswith("/" + norm)
+                       for p in matches if p.lower().endswith(".md")):
+                basename = PurePosixPath(norm).name
+                matches.update(p for p in self.bare.get(basename, ())
+                               if p.lower().endswith(".md") and key(PurePosixPath(p).stem) == basename)
             return matches, "wiki_path"
         return result, "relative"
 
@@ -342,6 +354,9 @@ def scan(config, path, original, children, hub, source, ranges, *, restoring=Fal
 
     starts = [r["start_byte"] for r in ranges]
     lines = [0, *(m.end() for m in re.finditer(b"\n", original))]
+    headings = defaultdict(list)
+    for number, title in source.headings:
+        headings[key(title)].append(number)
     for rel, doc in docs.items():
         for line, node in doc.unsupported:
             report(rel, "UNSUPPORTED_MARKDOWN", line, node)
@@ -363,9 +378,9 @@ def scan(config, path, original, children, hub, source, ranges, *, restoring=Fal
                 safe &= not anchor and kind not in {"wiki_embed", "image", "canvas"}
                 outcome = "hub"
                 if moved and target.startswith("#"):
-                    headings = [n for n, title in source.headings if key(title) == key(decoded[1:])]
-                    safe = (kind in {"wiki", "link"} and len(headings) == 1 and
-                            (restoring or ranges[bisect_right(starts, lines[headings[0] - 1]) - 1]["path"] == new_rel))
+                    locations = headings.get(key(decoded[1:]), ())
+                    safe = (kind in {"wiki", "link"} and len(locations) == 1 and
+                            (restoring or ranges[bisect_right(starts, lines[locations[0] - 1]) - 1]["path"] == new_rel))
                     outcome = "preserved"
             if restoring and not moved and old == new and path in old and not anchor:
                 continue

@@ -29,10 +29,10 @@ class _HTMLTextExtractor(HTMLParser):
         self.parts = []
 
     def handle_data(self, data):
-        self.parts.append((self.getpos()[1], data, False))
+        self.parts.append((self.getpos()[1], data, 0))
 
     def handle_entityref(self, name):
-        self.parts.append((self.getpos()[1], unescape(f"&{name};"), True))
+        self.parts.append((self.getpos()[1], unescape(f"&{name};"), 1 + len(name)))
 
     def handle_charref(self, name):
         self.handle_entityref("#" + name)
@@ -43,30 +43,36 @@ def _normalized(text):
 
     # No position map is needed for ordinary Markdown, including very long lines.
     if "<" not in text:
-        return text, None
+        return text, None, {}
     parts = []
     origins = array("Q")
+    entity_ends = {}
     offset = 0
     for line, fenced in iter_lines_with_fence_state(text):
         if fenced or "<" not in line:
-            runs = [(0, line, False)]
+            runs = [(0, line, 0)]
         else:
             parser = _HTMLTextExtractor()
             try:
                 parser.feed(line)
+                parser.close()
                 runs = parser.parts
             except (AssertionError, ValueError):
-                runs = [(0, line, False)]
-        for start, value, entity in runs:
+                runs = [(0, line, 0)]
+        for start, value, width in runs:
             parts.append(value)
             pos = offset + start
-            origins.extend([pos] * len(value) if entity else range(pos, pos + len(value)))
+            if width:
+                entity_ends[pos] = pos + width + line.startswith(";", start + width)
+                origins.extend([pos] * len(value))
+            else:
+                origins.extend(range(pos, pos + len(value)))
         offset += len(line)
         if offset < len(text):
             parts.append("\n")
             origins.append(offset)
             offset += 1
-    return "".join(parts), origins
+    return "".join(parts), origins, entity_ends
 
 
 def _extract_metadata_fields(fm: dict) -> dict:
@@ -117,10 +123,15 @@ def _sections(raw, body_start):
     from .note_source import EditError, Snapshot
 
     snapshot = Snapshot("", raw, "", body_start, False, (0, 0, 0))
-    try:
-        headings = list(_headings(snapshot))
-    except EditError:
-        headings = []
+    # A late unsupported fence invalidates every section ID. Validate without retaining the outline.
+    headings = ()
+    if b"#" in raw:
+        try:
+            for _ in _headings(snapshot):
+                pass
+            headings = _headings(snapshot)
+        except EditError:
+            pass
     start, label, section_id = body_start, None, None
     section_ids = not re.search(rb"\r(?!\n)", raw)
     for heading in headings:
@@ -243,7 +254,7 @@ def chunk_markdown(file_path: str, content: str, file_mtime: float | None = None
         sections = [(None, None, len(raw) - len(body.encode()), body)]
     chunks = []
     for heading, section_id, base, source in sections:
-        text, origins = _normalized(source)
+        text, origins, entity_ends = _normalized(source)
         header = _build_metadata_header(fields, heading)
         budget = max(TARGET_CHUNK_SIZE - (len(header) + 2 if header else 0), TARGET_CHUNK_SIZE // 2)
         previous = 0
@@ -255,7 +266,8 @@ def chunk_markdown(file_path: str, content: str, file_mtime: float | None = None
             left += len(part) - len(part.lstrip())
             right = left + len(value)
             if origins is not None:
-                left, right = origins[left], origins[right - 1] + 1
+                last = origins[right - 1]
+                left, right = origins[left], entity_ends.get(last, last + 1)
             base += len(source[previous:left].encode())
             previous = left
             chunk = _make_chunk(file_path, len(chunks), heading, value, fields)

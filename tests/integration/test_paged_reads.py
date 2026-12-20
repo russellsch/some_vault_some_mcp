@@ -57,6 +57,11 @@ async def test_strict_errors_renames_and_legacy(tmp_path, monkeypatch, strict):
                 break
             raw = await client.call_tool_mcp("recall", dict(path="a.md", cursor=data["next_cursor"]))
         assert "".join(pieces) == literal
+        invalid = await client.call_tool_mcp("recall", {"path": "a", "cursor": None})
+        check_size(invalid, 512)
+        assert invalid.isError and invalid.meta == {FORMAT: "error"}
+        assert json.loads(invalid.content[0].text)["code"] == "INVALID_ARGUMENT"
+        await call(client, "find_in_note", 512, error="INVALID_ARGUMENT", path="a", query="a", max_bytes=None)
         for name, args in [("recall", {"path": "a", "start_byte": "x"*15000}),
                            ("get_daily_note", {"cursor": [("x"*15000)]}),
                            ("find_in_note", {"path": "a", "query": ["x"*15000]}),

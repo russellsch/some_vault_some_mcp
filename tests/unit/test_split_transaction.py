@@ -566,3 +566,101 @@ async def test_started_undo_scan_failure_is_sticky(vault, monkeypatch):
         assert (root / plan.path).read_bytes() == plan.original
         for name, expected in plan.children.items():
             assert (root / name).read_bytes() == expected
+
+
+@pytest.mark.parametrize("exclude_on_restart", [False, True])
+async def test_recovery_isolates_recreated_directories(vault, monkeypatch, exclude_on_restart):
+    from some_vault_some_mcp.core.paths import configure_excluded_dirs
+    from some_vault_some_mcp.core import split_transaction as tx
+
+    root, config, _ = vault
+    folder = root / "notes"
+    folder.mkdir()
+    source = folder / "Long.md"
+    (root / "Long.md").rename(source)
+    ids = iter(["1" * 32, "2" * 32])
+    monkeypatch.setattr(tx.secrets, "token_hex", lambda n: next(ids))
+    first = await apply((root, config, build_plan(config, "notes/Long.md", max_bytes=22)))
+    assert (await undo_note_split(config, first["split_id"]))["state"] == "UNDONE"
+    folder.rename(root / "old")
+    folder.mkdir()
+    source.write_bytes(ORIGINAL + b"Second generation.")
+    plan = build_plan(config, "notes/Long.md", max_bytes=22)
+
+    def interrupt(self):
+        raise Crash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tx.Transaction, "commit", interrupt)
+        with pytest.raises(Crash):
+            await apply((root, config, plan))
+    assert not source.exists()
+    if exclude_on_restart:
+        config.excluded_dirs = ["notes"]
+        configure_excluded_dirs(config.excluded_dirs)
+    assert get_note_split_status(config, "2" * 32)["state"] == "SOURCE_MOVED"
+    for _ in range(2):
+        recover_note_splits(config)
+        assert source.read_bytes() == plan.hub
+        assert (root / "old/Long.md").read_bytes() == ORIGINAL
+        assert get_note_split_status(config, "2" * 32)["state"] == "HUB_COMMITTED"
+        assert get_note_split_status(config, first["split_id"])["state"] == "UNDONE"
+
+
+async def test_unsupported_anonymous_files_leave_no_journal(vault, monkeypatch):
+    import errno
+
+    root, config, _ = vault
+    original_open = os.open
+
+    def no_tmpfile(path, flags, *args, **kwargs):
+        if flags & os.O_TMPFILE == os.O_TMPFILE:
+            raise OSError(errno.EOPNOTSUPP, "Anonymous files unavailable")
+        return original_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", no_tmpfile)
+        with pytest.raises(EditError) as error:
+            await apply(vault)
+        assert error.value.code == "UNSUPPORTED_FILESYSTEM"
+    assert not get_note_split_status(config)["splits"]
+    assert (root / "Long.md").read_bytes() == ORIGINAL
+    assert (await apply(vault))["state"] == "HUB_COMMITTED"
+
+
+async def test_existing_journal_survives_index_exclusions(vault):
+    from some_vault_some_mcp.core.paths import configure_excluded_dirs
+
+    root, config, _ = vault
+    (root / "notes").mkdir()
+    (root / "Long.md").rename(root / "notes/Long.md")
+    plan = build_plan(config, "notes/Long.md", max_bytes=22)
+    sid = (await apply((root, config, plan)))["split_id"]
+    configure_excluded_dirs(["notes"])
+    recover_note_splits(config)
+    assert get_note_split_status(config, sid)["paths"] == [plan.path, *plan.children]
+    assert (await undo_note_split(config, sid))["state"] == "UNDONE"
+    assert (await finalize_note_split(config, sid))["state"] == "FINALIZED"
+    with pytest.raises(EditError, match="allowed note names"):
+        build_plan(config, plan.path)
+
+
+@pytest.mark.parametrize("detached", [False, True])
+async def test_large_edited_child_finalize(vault, detached):
+    root, config, plan = vault
+    sid = (await apply(vault))["split_id"]
+    child = root / next(iter(plan.children))
+    child.write_bytes(b"X" * (config.max_source_bytes + 1))
+    if detached:
+        child.unlink()
+        child.write_text("replacement")
+        assert (await finalize_note_split(config, sid))["state"] == "NEEDS_ATTENTION"
+        assert (root / storage.ROOT / sid / "o1").stat().st_size > config.max_source_bytes
+        assert child.read_text() == "replacement"
+    else:
+        assert get_note_split_status(config, sid)["state"] == "HUB_COMMITTED"
+        with pytest.raises(EditError) as error:
+            await undo_note_split(config, sid)
+        assert error.value.code == "OUTPUT_CHANGED"
+        assert (await finalize_note_split(config, sid))["state"] == "FINALIZED"
+        assert child.read_bytes() == b"X" * (config.max_source_bytes + 1)

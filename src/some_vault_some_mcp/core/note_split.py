@@ -73,13 +73,17 @@ def _invalid_path():
     raise EditError("INVALID_PATH", "Use existing, unlinked vault directories and allowed note names.")
 
 
-def _check_name(config, rel):
+def check_split_path(rel, config=None, *, replay=False):
+    # Index exclusions govern new plans. A restart must still finish an existing handoff.
     if (not isinstance(rel, str) or not rel or len(rel) > 4096 or re.search(r"[\\:\x00-\x1f]", rel)
-            or any(part in ("", ".", "..") for part in rel.split("/")) or is_index_excluded(rel)
-            or any(part.lower() in config.excluded_dirs for part in rel.split("/"))):
+            or any(part in ("", ".", "..") for part in rel.split("/"))
+            or any(part.startswith(".") for part in rel.split("/")[:-1])):
         _invalid_path()
     try:
-        check_blocked_suffixes(rel, config.blocked_path_suffixes)
+        if config is not None:
+            if not replay and (is_index_excluded(rel) or any(part.lower() in config.excluded_dirs for part in rel.split("/"))):
+                _invalid_path()
+            check_blocked_suffixes(rel, config.blocked_path_suffixes)
         rel.encode()
     except ValueError:
         _invalid_path()
@@ -99,14 +103,14 @@ def _directory(root, folder):
 
 def _inputs(config, path, destination_folder, original, published):
     root = Path(config.vault_path)
-    _check_name(config, path)
+    check_split_path(path, config, replay=original is not None)
     path = ensure_md_extension(path)
-    _check_name(config, path)
+    check_split_path(path, config, replay=original is not None)
     folder = posixpath.dirname(path) if destination_folder is None else destination_folder
     if not isinstance(folder, str):
         _invalid_path()
     if folder:
-        _check_name(config, folder + "/part.md")
+        check_split_path(folder + "/part.md", config, replay=original is not None)
     try:
         _directory(root, posixpath.dirname(path))
         destination = _directory(root, folder)
@@ -133,6 +137,7 @@ def build_plan(config, path, destination_folder=None, max_bytes=None, *, origina
     if type(target) is not int or target <= 0:
         raise EditError("INVALID_ARGUMENT", "Use a positive integer child target.")
     published = published or set()
+    replay = original is not None
     path, folder, original, occupied = _inputs(config, path, destination_folder, original, published)
     if len(original) > config.max_source_bytes:
         raise EditError("LIMIT_EXCEEDED", "The original exceeds the source limit.")
@@ -168,7 +173,7 @@ def build_plan(config, path, destination_folder=None, max_bytes=None, *, origina
         context = parents[:-1] if title else parents
         name = f"{Path(path).stem}-{number:04d}-{_slug(title or (context[-1][1] if context else ''))}.md"
         child = posixpath.join(folder, name)
-        _check_name(config, child)
+        check_split_path(child, config, replay=replay)
         if len(name.encode()) > 255:
             _invalid_path()
         if key(name) in occupied:
@@ -178,7 +183,8 @@ def build_plan(config, path, destination_folder=None, max_bytes=None, *, origina
         prefix = b"---\n" + yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode() + b"---\n"
         prefix = prefix.replace(b"\n", newline)
         try:
-            if metadata(prefix) != (len(prefix), data):
+            link_lines = set()
+            if metadata(prefix, link_lines=link_lines) != (len(prefix), data) or link_lines:
                 block("INVALID_FRONTMATTER")
         except EditError:
             block("INVALID_FRONTMATTER")

@@ -176,8 +176,7 @@ def _matches(raw: bytes, query: str, sensitive: bool, start: int) -> Iterator[tu
 
 def _hints(snapshot: Snapshot, spans: list[tuple[int, int]]) -> dict[int, _Heading]:
     raw = snapshot.raw
-    # Hints are optional. Avoid rescanning a dense outline on every match page.
-    if b"#" not in raw or raw.count(b"#") > 4096 or re.search(rb"\r(?!\n)", raw):
+    if b"#" not in raw or re.search(rb"\r(?!\n)", raw):
         return {}
     hints = {}
     previous = None
@@ -247,9 +246,10 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
         raise invalid
     if not spans:
         return result
-    hints = _hints(snapshot, spans)
     lines = array("I" if len(raw) < 2**32 else "Q", [0])
     lines.extend(m.end() for m in _BREAK.finditer(raw))
+    # Optional hints require parsing every line again, even for a single heading.
+    hints = _hints(snapshot, spans) if len(lines) <= 4096 else {}
     lines.append(len(raw))
     for i, (a, b) in enumerate(spans):
         line = bisect_right(lines, a) - 1
