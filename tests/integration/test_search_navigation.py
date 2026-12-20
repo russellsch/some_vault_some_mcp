@@ -1,0 +1,268 @@
+"""Search responses and compatibility are checked across the converted MCP boundary."""
+
+import asyncio
+import json
+import sys
+import threading
+from datetime import date
+
+import pytest
+from fastmcp import Client
+
+from some_vault_some_mcp import cli
+from some_vault_some_mcp.config import VaultMcpConfig
+from some_vault_some_mcp.core import embeddings, indexer, watcher
+from some_vault_some_mcp.core.embeddings import MockProvider
+from some_vault_some_mcp.core.paths import configure_excluded_dirs
+from some_vault_some_mcp.server import IndexGate, build_server
+
+
+@pytest.fixture
+def settings(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    return vault, VaultMcpConfig(vault_path=str(vault), db_path=str(tmp_path / "db"))
+
+
+async def _search(client, mode, query="needle", budget=12288, **kwargs):
+    result = await client.call_tool_mcp("search", dict(mode=mode, query=query, **kwargs))
+    assert not result.isError and result.structuredContent is None
+    assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= budget
+    return result.content[0].text
+
+
+def _locators(text):
+    return [json.loads(line.split("Locator: ", 1)[1]) for line in text.splitlines()
+            if line.startswith("   Locator: ")]
+
+
+async def _open(client, loc, kind):
+    start, end = loc[f"{kind}_start_byte"], loc[f"{kind}_end_byte"]
+    result = await client.call_tool_mcp("get_note", dict(
+        path=loc["path"], start_byte=start, expected_revision=loc["source_revision"]))
+    page = json.loads(result.content[0].text)
+    assert page["revision"] == loc["source_revision"]
+    assert page["range"]["start_byte"] == start < min(page["range"]["end_byte"], end)
+    text = page["content"]
+    while page["range"]["end_byte"] < end:
+        result = await client.call_tool_mcp("get_note", dict(path=loc["path"], cursor=page["next_cursor"]))
+        page = json.loads(result.content[0].text)
+        text += page["content"]
+    return text.encode()[:end-start]
+
+
+async def test_exact_unicode_caps_and_long_line(settings):
+    vault, config = settings
+    config.max_read_response_bytes = 1024
+    note = vault / "note.md"
+    note.write_bytes("  Straße\r\nİHIT\r\n".encode())
+    async with Client(build_server(config, None, IndexGate())) as client:
+        text = await _search(client, "exact", "hit", 1024)
+        loc, = _locators(text)
+        assert loc["match_start_byte"] == 13
+        assert await _open(client, loc, "match") == b"HIT"
+        assert not _locators(await _search(client, "exact", "strasse", 1024))
+        lookup = await client.call_tool_mcp("find_in_note", {"path": "note.md", "query": "strasse"})
+        assert json.loads(lookup.content[0].text)["matches"]
+        note.write_bytes(b"x" * 400_000 + b"needle")
+        text = await _search(client, "exact", budget=1024)
+        assert "needle" in text and "Truncated: true" in text
+        loc, = _locators(text)
+        assert loc["match_start_byte"] == 400_000 and loc["page_start_byte"] == 0
+        assert await _open(client, loc, "match") == b"needle"
+        note.write_bytes(b"needle\n" * 21)
+        text = await _search(client, "exact", budget=1024)
+        assert "Truncated: true" in text and "find_in_note" in text
+        (vault / "b.md").write_bytes(b"needle")
+        note.write_bytes(b"needle")
+        text = await _search(client, "exact", top_k=1, budget=1024)
+        assert "Truncated: true" in text and "folder" in text
+
+
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+async def test_live_ranked_anchors_and_reused_database(settings, tmp_path, mode):
+    vault, config = settings
+    provider = MockProvider()
+    folder = vault / "notes"
+    folder.mkdir()
+    note = folder / "live.md"
+    raw = ("# A\r\n<b>needle</b>\r\n~~~\r\n# code\r\n~~~\r\n# B\r\nneedle\r\n" +
+           " ".join(["repeat😀"] * 650)).encode()
+    note.write_bytes(raw)
+    indexer.full_index(str(vault), config.db_path, provider)
+    config.max_read_response_bytes = 4096
+    async with Client(build_server(config, provider)) as client:
+        text = await _search(client, mode, budget=4096)
+        anchors = _locators(text)
+        assert len(anchors) >= 3
+        assert {loc["section_id"] for loc in anchors} == {"s-0001", "s-0002"}
+        for loc in anchors:
+            assert await _open(client, loc, "source") == raw[loc["source_start_byte"]:loc["source_end_byte"]]
+        assert min(loc["source_start_byte"] for loc in anchors) == raw.index(b"needle")
+        configure_excluded_dirs(["notes"])
+        assert "No results" in await _search(client, mode)
+        configure_excluded_dirs([])
+        note.write_bytes(b"new needle")
+        assert "No results" in await _search(client, mode)
+        indexer.incremental_index(str(vault), config.db_path, provider, single_file="notes/live.md")
+        updated, = _locators(await _search(client, mode))
+        assert await _open(client, updated, "source") == b"new needle"
+        note.write_bytes(b"needle\xff")
+        indexer.incremental_index(str(vault), config.db_path, provider)
+        assert not _locators(await _search(client, mode))
+    other = tmp_path / "other"
+    (other / "notes").mkdir(parents=True)
+    (other / "notes/live.md").write_bytes(b"other")
+    config.vault_path = str(other)
+    async with Client(build_server(config, provider)) as client:
+        assert "No results" in await _search(client, mode)
+
+
+async def test_legacy_active_during_failed_migration_and_previous_fallback(settings, monkeypatch):
+    vault, config = settings
+    provider = MockProvider()
+    note = vault / "note.md"
+    note.write_bytes(b"needle in old schema")
+    db = config.db_path
+    indexer.full_index(str(vault), db, provider)
+    connection, active, name, _ = indexer.resolve_active_table(db)
+    old = active.to_arrow().drop(["source_start_byte", "source_end_byte", "section_id"])
+    connection.create_table(name, data=old, mode="overwrite")
+    assert indexer.check_and_maybe_migrate(connection, db)
+    assert indexer._read_manifest(db)["previous"] is None
+    gate = IndexGate()
+    entered, resume = threading.Event(), threading.Event()
+
+    def pause(*args):
+        entered.set()
+        assert resume.wait(timeout=15)
+        raise RuntimeError("injected migration failure")
+
+    async def check(client):
+        for mode in ("semantic", "hybrid"):
+            text = await _search(client, mode)
+            assert "needle in old schema" in text and not _locators(text)
+
+    async with Client(build_server(config, provider, gate)) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(indexer, "_validate_candidate", pause)
+            task = asyncio.create_task(asyncio.to_thread(indexer.full_index, str(vault), db, provider))
+            try:
+                assert await asyncio.to_thread(entered.wait, 10)
+                await check(client)
+                result = await client.call_tool_mcp("vault_reindex", {})
+                assert "already being built" in result.content[0].text
+            finally:
+                resume.set()
+                with pytest.raises(RuntimeError, match="injected"):
+                    await task
+        gate.set_failed("migration failed")
+        await check(client)
+        indexer.full_index(str(vault), db, provider)
+        connection.drop_table(indexer._read_manifest(db)["active"])
+        await check(client)
+        note.write_bytes(b"changed")
+        for mode in ("semantic", "hybrid"):
+            assert "No results" in await _search(client, mode)
+
+
+async def test_missing_or_changed_identity_requires_fresh_vectors(settings, monkeypatch):
+    vault, config = settings
+    (vault / "live.md").write_bytes(b"needle")
+    provider = MockProvider()
+    db = config.db_path
+    indexer.full_index(str(vault), db, provider)
+    for changed in ("missing", "other-model"):
+        if changed == "missing":
+            manifest = indexer._read_manifest(db)
+            del manifest["embeddings"]
+            indexer._publish_manifest(db, manifest)
+        else:
+            provider.model = changed
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "embed_query", lambda *_: pytest.fail("incompatible vectors"))
+            async with Client(build_server(config, provider)) as client:
+                for mode in ("semantic", "hybrid"):
+                    assert "compatible" in await _search(client, mode)
+                assert "live.md" in await _search(client, "exact")
+        result = indexer.incremental_index(str(vault), db, provider, single_file="unrelated.md")
+        assert result["files_indexed"] == 1
+        assert indexer.has_compatible_index(db, provider)
+    indexer._get_db(db).drop_table(indexer._read_manifest(db)["active"])
+    assert not indexer.has_compatible_index(db, provider)
+
+
+async def test_cli_navigation_only_skips_setup_and_exposes_only_readers(settings, monkeypatch):
+    vault, config = settings
+    (vault / "note.md").write_bytes(b"needle")
+    (vault / f"{date.today()}.md").write_bytes(b"today")
+    monkeypatch.setenv("VAULT_PATH", config.vault_path)
+    monkeypatch.setenv("LANCE_DB_PATH", config.db_path)
+    monkeypatch.setenv("VAULT_ENABLE_NOTE_EDITING", "true")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "ollama")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("navigation-only startup touched index, recovery or provider")
+
+    for module, name in ((embeddings, "get_provider"), (indexer, "_get_db"),
+                         (indexer, "cleanup_inactive_generations"), (watcher, "start_watcher"),
+                         (cli, "_wait_for_ollama")):
+        monkeypatch.setattr(module, name, forbidden)
+    monkeypatch.setattr("some_vault_some_mcp.tools.split.recover_note_splits", forbidden)
+    servers = []
+    monkeypatch.setattr(cli, "_run_transport", lambda cfg, server: servers.append(server))
+    monkeypatch.setattr(sys, "argv", ["some-vault-some-mcp", "serve", "--navigation-only"])
+    cli.main()
+    async with Client(servers[0]) as client:
+        assert {tool.name for tool in await client.list_tools()} == {
+            "get_note", "get_daily_note", "find_in_note", "get_note_outline", "get_note_section"}
+        for name, args, expected in (("get_note", {"path": "note.md"}, "needle"),
+                                     ("get_daily_note", {}, "today"),
+                                     ("find_in_note", {"path": "note.md", "query": "needle"}, "needle")):
+            result = await client.call_tool_mcp(name, args)
+            assert expected in result.content[0].text
+        for uri, expected in (("obsidian://daily", "today"), ("obsidian://note/note.md", "needle")):
+            assert expected in (await client.read_resource_mcp(uri)).contents[0].text
+    sys.argv.append("--reindex-force")
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+
+
+async def test_minimum_budget_disabled_advice_and_line_cap(settings):
+    vault, config = settings
+    provider = MockProvider()
+    note = vault / "sample.md"
+    note.write_text("# " + "😄" * 500 + "\n" + "\\" * 800 + "needle" + '"' * 400, encoding="utf8")
+    config.max_read_response_bytes = 512
+    config.disabled_tools = {"find_in_note", "get_note"}
+    indexer.full_index(str(vault), config.db_path, provider)
+    async with Client(build_server(config, provider)) as client:
+        for mode in ("exact", "semantic", "hybrid"):
+            text = await _search(client, mode, budget=512)
+            assert "Truncated: true" in text and "sample.md" in text
+            assert not _locators(text) and "find_in_note" not in text and "get_note" not in text
+            if mode == "exact":
+                assert "Line 2: needle" in text or "\\needle" in text
+        for invalid in (0, -1, 101):
+            assert "top_k" in await _search(client, "exact", top_k=invalid, budget=512)
+    config.max_read_response_bytes = 12288
+    config.disabled_tools.clear()
+    note.write_bytes(b"needle\n" * 21)
+    async with Client(build_server(config, provider)) as client:
+        text = await _search(client, "exact")
+        assert len(_locators(text)) == 20
+        assert "Truncated: true" in text and "find_in_note" in text
+
+
+def test_embedding_configuration_does_not_copy_credentials(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "example-secret")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://user:example-secret@example.invalid")
+    identity = embeddings.embedding_identity(embeddings.OpenAIProvider())
+    assert "example-secret" not in json.dumps(identity)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://other.invalid")
+    assert identity != embeddings.embedding_identity(embeddings.OpenAIProvider())
+    provider = embeddings.OllamaProvider()
+    original = embeddings.embedding_identity(provider)
+    provider.query_prefix = ""
+    assert original != embeddings.embedding_identity(provider)

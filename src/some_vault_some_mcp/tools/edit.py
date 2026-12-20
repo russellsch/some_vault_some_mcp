@@ -109,7 +109,7 @@ def _result(note, output, count, spans, dry_run):
     raw = note.raw
     if body_offset(output) != note.body_start or output[:note.body_start] != raw[:note.body_start]:
         raise EditError("PROTECTED_FRONTMATTER", "The edit would change the metadata boundary.")
-    kind = "unchanged" if output == raw else ("preview" if dry_run else "edited")
+    kind = "unchanged" if output == raw else "preview"
     changes = []
     result = dict(kind=kind, resolved_path=note.path, source_revision=note.revision,
                   result_revision=revision(output), count=count, changes=changes,
@@ -128,6 +128,8 @@ def _result(note, output, count, spans, dry_run):
             changes.pop()
             result["truncated"] = True
             break
+    if not dry_run:
+        result["kind"] = "edited"
     return result
 
 

@@ -637,3 +637,20 @@ async def test_targeted_edit_over_sse(fixture, request):
         assert result.isError and data["code"] == "WRITE_FAILED"
     else:
         assert not result.isError and data["result_revision"] == plan["result_revision"]
+
+
+async def test_paged_read_and_lookup_on_writable_mount(mcp_rw_url):
+    raw = "Line 🐾\n" * 3000 + "last needle\n"
+    await _mcp_call(mcp_rw_url, "create_note", {"path": "Paged", "content": raw})
+    first = await _mcp_result(mcp_rw_url, "get_note", {"path": "Paged"})
+    assert first.meta["some-vault-some-mcp/format"] == "note_page"
+    page = json.loads(first.content[0].text)
+    parts = [page["content"]]
+    while page["next_cursor"]:
+        page = json.loads(await _mcp_call(mcp_rw_url, "get_note", {
+            "path": page["resolved_path"], "cursor": page["next_cursor"],
+        }))
+        parts.append(page["content"])
+    assert "".join(parts) == raw
+    result = json.loads(await _mcp_call(mcp_rw_url, "find_in_note", {"path": "Paged", "query": "needle"}))
+    assert result["matches"][0]["line"] == 3001

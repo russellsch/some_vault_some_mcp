@@ -17,6 +17,7 @@ MAX_SOURCE = 8 * 1024 * 1024
 MAX_ARGUMENT_BYTES = 8 * 1024 * 1024
 MAX_RESPONSE = 12 * 1024
 MIN_RESPONSE = 512
+FORMAT = "some-vault-some-mcp/format"
 
 
 @dataclass(frozen=True)
@@ -44,10 +45,20 @@ def json_text(value: dict) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def wire_size(text, kind=None, uri=None):
+    if uri is None:
+        wire = {"content": [{"type": "text", "text": text}], "isError": kind == "error"}
+        item = wire
+    else:
+        item = {"uri": uri, "mimeType": "text/plain", "text": text}
+        wire = {"contents": [item]}
+    if kind:
+        item["_meta"] = {FORMAT: kind}
+    return len(json_text(wire).encode())
+
+
 def fits(payload: dict, budget: int = MAX_RESPONSE) -> bool:
-    # Count JSON escaping twice, including the enclosing MCP text item.
-    wire = {"content": [{"type": "text", "text": json_text(payload)}], "isError": False}
-    return len(json_text(wire).encode()) <= budget
+    return wire_size(json_text(payload)) <= budget
 
 
 def revision(raw: bytes) -> str:

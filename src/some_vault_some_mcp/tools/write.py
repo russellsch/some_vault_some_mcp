@@ -250,6 +250,16 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
 
         Path(full_new).parent.mkdir(parents=True, exist_ok=True)
         source = os.stat(full_old)
+        if update_links:
+            # The thread yielded to other writers, including creators and notes
+            # which did not contain any links when we scanned them.
+            stale = "Notes changed during link scan. Retry the move."
+            if set(walk_vault(vault_path)) != set(all_notes):
+                raise ValueError(stale)
+            for rel, note in scanned.items():
+                path = resolve_vault_path(vault_path, rel)
+                if path != note.path or _identity(os.stat(path), file_generation(path)) != note.identity:
+                    raise ValueError(stale)
         exclusive_move(full_old, full_new, vault_path)
         mark_mutation(full_old)
         mark_mutation(full_new)

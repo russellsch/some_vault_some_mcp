@@ -1,0 +1,103 @@
+"""MCP-level split opt-in, serialisation and cross-tool checks."""
+
+import asyncio
+import json
+import platform
+
+import pytest
+from fastmcp import Client
+
+from some_vault_some_mcp.config import VaultMcpConfig, load_config
+from some_vault_some_mcp.server import build_server
+from some_vault_some_mcp.tools import split
+
+
+@pytest.mark.parametrize("key, value", [
+    ("VAULT_SPLIT_SCAN_MAX_FILE_BYTES", "0"), ("VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES", "4294967297"),
+    ("VAULT_SPLIT_SCAN_MAX_FILES", "1000001"), ("VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES", "1"),
+])
+def test_scan_config(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="VAULT_SPLIT_SCAN"):
+        load_config()
+
+
+@pytest.mark.parametrize("enabled, grammar", [(False, "basic-v1"), (True, ""), (True, "basic-v1")])
+async def test_apply_registration(tmp_path, enabled, grammar):
+    config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_split_apply=enabled, note_split_grammar=grammar)
+    tools = {tool.name: tool for tool in await build_server(config, None).list_tools()}
+    assert ("apply_note_split" in tools) == (enabled and grammar == "basic-v1")
+    for name in ("get_note_split_status", "plan_note_split"):
+        assert tools[name].annotations.readOnlyHint
+    for name in ("undo_note_split", "finalize_note_split", "apply_note_split"):
+        if name in tools:
+            assert tools[name].annotations.destructiveHint
+
+
+async def test_gate_covers_all_writer_classes(tmp_path, monkeypatch):
+    config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_editing=True,
+                            enable_note_split_apply=True, note_split_grammar="basic-v1")
+    app = build_server(config, None)
+    (tmp_path / "note.md").write_text("old")
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def pause(*args):
+        entered.set()
+        await proceed.wait()
+        return dict(kind="note_split_receipt", state="HUB_COMMITTED")
+
+    monkeypatch.setattr(split, "apply_note_split", pause)
+    async with asyncio.timeout(10):
+        pending = asyncio.create_task(app.call_tool("apply_note_split", dict(
+            path="note", plan_id="x", expected_revision="x")))
+        await entered.wait()
+        writers = [
+            ("create_note", dict(path="one", content="a")),
+            ("edit_note", dict(path="note", old_string="old", new_string="new")),
+            ("patch_note", dict(path="note", patch="@@\n-new\n+after")),
+            ("create_daily_note", dict(date="2026-12-20")),
+            ("create_canvas", dict(path="demo")),
+            ("move_note", dict(old_path="one", new_path="two")),
+            ("undo_note_split", dict(split_id="unavailable")),
+            ("finalize_note_split", dict(split_id="unavailable")),
+        ]
+        tasks = [asyncio.create_task(app.call_tool(name, args)) for name, args in writers]
+        await asyncio.sleep(0.1)
+        assert not any(t.done() for t in tasks)
+        assert (await app.call_tool("get_note", dict(path="note"))).content[0].text == "old"
+        proceed.set()
+        await asyncio.gather(pending, *tasks)
+        assert (tmp_path / "2026-12-20.md").exists()
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="Linux split confinement")
+async def test_split_edit_detach_finalize(tmp_path):
+    config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_editing=True,
+                            enable_note_split_apply=True, note_split_grammar="basic-v1")
+    (tmp_path / "A.md").write_text("# Heading\n\nBody.\n\n# Section\n\nNext.\n")
+
+    async with Client(build_server(config, None)) as client:
+        async def invoke(name, **opts):
+            result = await client.call_tool_mcp(name, opts)
+            return json.loads(result.content[0].text)
+
+        args = dict(path="A.md", max_bytes=19)
+        plan = await invoke("plan_note_split", **args)
+        assert plan["applicable"] and len(plan["children"]) == 2
+        receipt = await invoke("apply_note_split", **args, plan_id=plan["plan_id"],
+                               expected_revision=plan["revision"])
+        if receipt.get("code") == "UNSUPPORTED_FILESYSTEM":
+            pytest.skip("Kernel or mount lacks safe split support")
+        sid = receipt["split_id"]
+        status = await invoke("get_note_split_status", split_id=sid)
+        assert status["state"] == "HUB_COMMITTED"
+        child = plan["children"][0]["path"]
+        edit = dict(path=child, old_string="Body.", new_string="Edited.", dry_run=True)
+        assert (await invoke("edit_note", **edit))["code"] == "INVALID_PATH"
+        await client.call_tool("append_to_note", dict(path=child, content="Appended"))
+        assert (await invoke("edit_note", **edit))["kind"] == "preview"
+        assert (await invoke("undo_note_split", split_id=sid))["code"] == "OUTPUT_CHANGED"
+        assert (await invoke("finalize_note_split", split_id=sid))["state"] == "FINALIZED"
+        assert "Appended" in (tmp_path / child).read_text()
+        assert (await invoke("get_note_split_status"))["splits"] == []

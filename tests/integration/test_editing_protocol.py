@@ -26,7 +26,8 @@ async def test_opt_in_and_sdk_guard(tmp_path, monkeypatch, enabled, strict):
         return
     server = build_server(cfg, None)
     names = {t.name for t in await server.list_tools()}
-    for tool in ("edit_note", "patch_note", "find_in_note"):
+    assert "find_in_note" in names
+    for tool in ("edit_note", "patch_note"):
         assert (tool in names) == enabled
 
 

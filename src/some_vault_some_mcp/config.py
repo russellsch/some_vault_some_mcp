@@ -50,6 +50,21 @@ class VaultMcpConfig:
     enable_note_editing: bool = False
     max_read_response_bytes: int = MAX_RESPONSE
     max_source_bytes: int = MAX_SOURCE
+    enable_note_split_apply: bool = False
+    note_split_grammar: str = ""
+    split_scan_max_file_bytes: int = 16 * 1024**2
+    split_scan_max_total_bytes: int = 512 * 1024**2
+    split_scan_max_files: int = 50_000
+
+    def __post_init__(self):
+        for name, ceiling in (("split_scan_max_file_bytes", 64 * 1024**2),
+                              ("split_scan_max_total_bytes", 4 * 1024**3),
+                              ("split_scan_max_files", 1_000_000)):
+            value = getattr(self, name)
+            if type(value) is not int or not 1 <= value <= ceiling:
+                raise ValueError(f"VAULT_{name.upper()} must be between 1 and {ceiling}.")
+        if self.split_scan_max_file_bytes > self.split_scan_max_total_bytes:
+            raise ValueError("VAULT_SPLIT_SCAN_MAX_FILE_BYTES exceeds VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES.")
 
 
 def load_overrides(
@@ -158,6 +173,11 @@ def load_config() -> VaultMcpConfig:
         _byte_setting("VAULT_MAX_SOURCE_BYTES", MAX_SOURCE),
     )
     return VaultMcpConfig(
+        enable_note_split_apply=os.getenv("VAULT_ENABLE_NOTE_SPLIT_APPLY", "").strip().lower() == "true",
+        note_split_grammar=os.getenv("VAULT_NOTE_SPLIT_GRAMMAR", "").strip(),
+        split_scan_max_file_bytes=_byte_setting("VAULT_SPLIT_SCAN_MAX_FILE_BYTES", VaultMcpConfig.split_scan_max_file_bytes),
+        split_scan_max_total_bytes=_byte_setting("VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES", VaultMcpConfig.split_scan_max_total_bytes),
+        split_scan_max_files=_byte_setting("VAULT_SPLIT_SCAN_MAX_FILES", VaultMcpConfig.split_scan_max_files),
         max_read_response_bytes=limits.response,
         max_source_bytes=limits.source,
         vault_path=os.getenv("VAULT_PATH", ""),

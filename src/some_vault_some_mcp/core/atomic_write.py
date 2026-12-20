@@ -61,8 +61,8 @@ async def atomic_replace_bytes(full_path: str, content: bytes, verify: Callable[
             stream.write(content)
         os.chmod(staged, mode)
         verify()
-        mark_mutation(full_path)
         os.replace(staged, full_path)
+        mark_mutation(full_path)
     except BaseException:
         if os.name == "nt":
             with suppress(OSError):
@@ -87,8 +87,8 @@ async def atomic_write(full_path: str, content: str) -> None:
             os.chmod(str(tmp), os.stat(full_path).st_mode)
         except FileNotFoundError:
             pass  # new file — keep default mode
-        mark_mutation(full_path)
         os.replace(str(tmp), full_path)
+        mark_mutation(full_path)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)

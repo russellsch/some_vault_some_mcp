@@ -46,7 +46,7 @@ def serve(args) -> None:
     from some_vault_some_mcp.core.embeddings import get_provider
     from some_vault_some_mcp.core.indexer import (
         _check_dimension_mismatch, _get_db, _get_table, check_and_maybe_migrate,
-        cleanup_inactive_generations, full_index, incremental_index, resolve_active_table,
+        cleanup_inactive_generations, full_index, incremental_index, has_compatible_index,
     )
     from some_vault_some_mcp.core.watcher import start_watcher
     from some_vault_some_mcp.server import build_server
@@ -77,6 +77,13 @@ def serve(args) -> None:
         sys.exit(1)
 
     logger.info(f"Vault path: {config.vault_path}")
+    if getattr(args, "navigation_only", False):
+        if getattr(args, "reindex_force", False):
+            logger.error("--navigation-only conflicts with --reindex-force")
+            sys.exit(2)
+        _run_transport(config, build_server(config, None, navigation_only=True))
+        return
+
     logger.info(f"LanceDB path: {config.db_path}")
     logger.info(f"Transport: {config.transport}")
 
@@ -130,13 +137,16 @@ def serve(args) -> None:
 
     gate = IndexGate()
     table = _get_table(db)
-    needs_full_index = table is None
+    needs_full_index = table is None or not has_compatible_index(config.db_path, provider)
     if not needs_full_index and check_and_maybe_migrate(db, config.db_path):
         logger.warning("Index schema is outdated — rebuilding from scratch (one-time reindex).")
         needs_full_index = True
     if getattr(args, "reindex_force", False):
         logger.info("--reindex-force: rebuilding the index from scratch.")
         needs_full_index = True
+
+    # Complete startup recovery before watching or scanning the vault.
+    mcp = build_server(config, provider, gate)
 
     # Capture changes before any scan. Full publication is refused if capture
     # cannot start, because a scan/cutover gap would otherwise lose changes.
@@ -170,17 +180,17 @@ def serve(args) -> None:
             # A compatible published generation remains usable when a staged
             # rebuild fails. Keep search available in degraded mode; only fail
             # closed when there is no valid table to serve.
-            _, active, _, _ = resolve_active_table(config.db_path, provider.dimensions)
-            if active is None:
+            if not has_compatible_index(config.db_path, provider):
                 gate.set_failed(str(e))
             else:
                 gate.set_ready()
 
     threading.Thread(target=_background_index, daemon=True, name="background-indexer").start()
 
-    # Step 5: build and run server
-    mcp = build_server(config, provider, gate)
+    _run_transport(config, mcp)
 
+
+def _run_transport(config, mcp):
     if config.transport == "stdio":
         mcp.run(transport="stdio")
     else:
@@ -277,6 +287,8 @@ def main():
     serve_p.add_argument("--transport", choices=["sse", "stdio"], default=None)
     serve_p.add_argument("--host", default=None)
     serve_p.add_argument("--port", type=int, default=None)
+    serve_p.add_argument("--navigation-only", action="store_true",
+                         help="Serve note readers and lookup without indexing or writes")
     serve_p.add_argument("--reindex-force", action="store_true",
                          help="Drop the existing index and rebuild it from scratch")
 

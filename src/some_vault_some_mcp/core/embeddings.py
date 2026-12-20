@@ -35,10 +35,30 @@ class EmbeddingProvider(Protocol):
         ...
 
 
+def embedding_identity(provider: EmbeddingProvider) -> dict:
+    """Persist vector compatibility settings, never provider credentials."""
+    cls = type(provider)
+    identity = {
+        "provider": f"{cls.__module__}.{cls.__qualname__}",
+        "model": provider.model,
+        "dimensions": int(provider.dimensions),
+        "max_chars": getattr(provider, "_max_chars", None),
+    }
+    if isinstance(provider, OllamaProvider):
+        identity["endpoint_hash"] = hashlib.sha256(provider._url.encode()).hexdigest()
+        identity["prefixes"] = [provider.document_prefix, provider.query_prefix]
+    elif isinstance(provider, OpenAIProvider):
+        endpoint = os.getenv("OPENAI_BASE_URL", "")
+        identity["endpoint_hash"] = hashlib.sha256(endpoint.encode()).hexdigest()
+    return identity
+
+
 class OllamaProvider:
     """Embeddings via Ollama REST API (batch-capable)."""
 
     model = "nomic-embed-text"
+    document_prefix = "search_document: "
+    query_prefix = "search_query: "
     dimensions = 768
     _max_chars = 8192 * 4  # ~8k tokens at ~4 chars/token
 
@@ -61,7 +81,7 @@ class OllamaProvider:
             return []
         client = self._client()
         # Add document prefix for nomic-embed-text
-        prefixed = [f"search_document: {self._truncate(t)}" for t in texts]
+        prefixed = [self.document_prefix + self._truncate(t) for t in texts]
         try:
             response = client.embed(model=self.model, input=prefixed)
             embs = response.get("embeddings") or response.get("embedding") or []
@@ -96,7 +116,7 @@ class OllamaProvider:
     def embed_query(self, text: str) -> list[float]:
         """Embed a search query with query prefix."""
         client = self._client()
-        prefixed = f"search_query: {self._truncate(text)}"
+        prefixed = self.query_prefix + self._truncate(text)
         resp = client.embed(model=self.model, input=prefixed)
         embs = resp.get("embeddings") or resp.get("embedding") or []
         if embs and isinstance(embs[0], list):

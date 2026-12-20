@@ -1,13 +1,16 @@
 """FastMCP server: tool registration with override support + MCP resources."""
 
-import datetime
+import asyncio
 import json
 import logging
-import os
 import threading
-from pathlib import Path
+from functools import wraps
 
 from fastmcp import FastMCP
+from fastmcp.tools import ToolResult
+
+from .core.note_source import NoteLimits
+from .editing_tools import register_notes
 
 from some_vault_some_mcp.config import VaultMcpConfig, apply_override
 from some_vault_some_mcp.core.embeddings import EmbeddingProvider
@@ -64,27 +67,8 @@ def _check_index_gate(gate: "IndexGate | None", tool_name: str) -> str | None:
     )
 
 
-def _json_default(obj):
-    if isinstance(obj, (datetime.date, datetime.datetime)):
-        return obj.isoformat()
-    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
-
-
-def _format_search_results(results, label: str) -> str:
-    """Render semantic/hybrid SearchResults (shared by both modes)."""
-    lines = [f"Found {len(results)} results ({label}):\n"]
-    for i, r in enumerate(results, 1):
-        heading = f" > {r.heading}" if r.heading else ""
-        ellipsis = "..." if len(r.snippet) >= 300 else ""  # only when actually truncated
-        lines.append(f"**{i}. {r.title or r.file_path}**{heading}")
-        lines.append(f"   Path: {r.file_path}")
-        lines.append(f"   Score: {r.score:.3f}")
-        lines.append(f"   {r.snippet}{ellipsis}")
-        lines.append("")
-    return "\n".join(lines)
-
-
-def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: IndexGate | None = None) -> FastMCP:
+def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gate: IndexGate | None = None,
+                 *, navigation_only: bool = False) -> FastMCP:
     """Create and configure the FastMCP server with all tools registered."""
     mcp = FastMCP("some-vault-some-mcp")
 
@@ -94,13 +78,28 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
     disabled = config.disabled_tools
 
     _READ_ONLY = {
+        "plan_note_split", "get_note_split_status", "get_note_outline", "get_note_section",
         "search", "get_note", "get_daily_note", "get_tags", "get_backlinks",
         "get_outlinks", "find_orphans", "find_broken_links", "get_graph_neighbors",
         "vault_index_status", "list_canvases", "read_canvas", "find_in_note",
     }
-    _DESTRUCTIVE = {"edit_note", "patch_note", "delete_note", "move_note", "remove_canvas_nodes", "remove_canvas_edges"}
+    _DESTRUCTIVE = {"apply_note_split", "undo_note_split", "finalize_note_split",
+                    "edit_note", "patch_note", "delete_note", "move_note", "remove_canvas_nodes", "remove_canvas_edges"}
     _IDEMPOTENT = {"update_frontmatter", "update_canvas_node", "update_canvas_edge"}
-    _seen_names: set[str] = set()
+    names = {}
+    limits = NoteLimits(config.max_read_response_bytes, config.max_source_bytes)
+    mutation_gate = asyncio.Lock()
+
+    def gated(fn):
+        # Only the outer MCP entry acquires this lock. Daily creation can call
+        # create_note and transactions can take sorted file locks underneath it.
+        @wraps(fn)
+        async def run(**kwargs):
+            if kwargs.get("dry_run"):
+                return await fn(**kwargs)
+            async with mutation_gate:
+                return await fn(**kwargs)
+        return run
 
     def _reg(default_name: str, default_desc: str, fn, **kwargs):
         """Register a tool with override applied and MCP hint annotations; skip if disabled."""
@@ -108,12 +107,14 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
             logger.info(f"Tool '{default_name}' disabled by override file")
             return
         name, desc = apply_override(default_name, default_desc, overrides)
-        if name in _seen_names:
+        if name in names.values():
             raise ValueError(
                 f"Duplicate tool name '{name}' after overrides — two tools resolved "
                 f"to the same name."
             )
-        _seen_names.add(name)
+        names[default_name] = name
+        if default_name not in _READ_ONLY and default_name not in {"vault_reindex", "list_notes"}:
+            fn = gated(fn)
         annotations = {
             "readOnlyHint": default_name in _READ_ONLY,
             "destructiveHint": default_name in _DESTRUCTIVE,
@@ -122,9 +123,13 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
         mcp.tool(name=name, description=desc, annotations=annotations, **kwargs)(fn)
         return name
 
-    if config.enable_note_editing:
-        from .editing_tools import register_editing
-        register_editing(mcp, _reg, config)
+    arguments = register_notes(mcp, _reg, config, limits, names, navigation_only)
+    if navigation_only:
+        return mcp
+
+    # Startup is single-threaded. Recover before exposing any write operation.
+    from .tools.split import recover_note_splits
+    recover_note_splits(config)
 
     # ── search ──────────────────────────────────────────────────────────
     def search(
@@ -139,75 +144,17 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
 
         mode: hybrid (default), semantic, or exact.
         """
-        from some_vault_some_mcp.tools.search import (
-            EmbeddingError, exact_search, hybrid_search, semantic_search,
-        )
-        if mode not in ("hybrid", "semantic", "exact"):
-            return f"Unknown mode '{mode}'. Use 'hybrid', 'semantic', or 'exact'."
-        if mode in ("hybrid", "semantic"):
-            gate_msg = _check_index_gate(gate, "search")
-            if gate_msg:
-                return gate_msg + "\nYou can call this tool with mode='exact' to search without the index."
-        if mode == "semantic":
-            try:
-                results = semantic_search(query, db_path, provider, top_k, tags, folder)
-            except EmbeddingError as e:
-                return f"Embedding provider error: {e}\nUse mode='exact' or retry when Ollama is back."
-            except Exception as e:
-                return f"Search failed: {e}"
-            if not results:
-                return "No results found."
-            return _format_search_results(results, "semantic")
+        from .tools.search import search_text
+        return ToolResult(content=search_text(
+            query, mode, top_k, tags, folder, case_sensitive, vault_path=vault_path, db_path=db_path,
+            provider=provider, limits=limits, reader_name=names.get("get_note"),
+            lookup_name=names.get("find_in_note"), gate_message=_check_index_gate(gate, "search"),
+        ))
 
-        elif mode == "exact":
-            results = exact_search(query, vault_path, top_k, folder, case_sensitive, tags)
-            if not results:
-                return f'No results found for "{query}"'
-            lines = [f'Found {len(results)} result(s) for "{query}":\n']
-            for r in results:
-                lines.append(f"## {r.relative_path}")
-                for m in r.matches:
-                    lines.append(f"  Line {m.line}: {m.content}")
-                lines.append("")
-            return "\n".join(lines)
-
-        else:  # hybrid (default)
-            try:
-                results = hybrid_search(query, db_path, provider, top_k, tags, folder)
-            except EmbeddingError as e:
-                return f"Embedding provider error: {e}\nUse mode='exact' or retry when Ollama is back."
-            except Exception as e:
-                return f"Search failed: {e}"
-            if not results:
-                return "No results found."
-            return _format_search_results(results, "hybrid")
-
-    _reg("search", "Find notes by text, meaning, or exact string.", search)
-
-    # ── read ─────────────────────────────────────────────────────────────
-    def get_note(path: str):
-        """Read the full content of a note by vault-relative path.
-
-        The .md extension is optional ("todo" and "todo.md" both work), and a
-        bare note name resolves to a matching note anywhere in the vault.
-        """
-        from some_vault_some_mcp.tools.read import get_note as _get_note
-        note = _get_note(vault_path, path)
-        if note is None:
-            return f"Note not found: {path}"
-        header = []
-        if note.frontmatter:
-            header.append("--- Frontmatter ---")
-            for k, v in note.frontmatter.items():
-                header.append(f"{k}: {json.dumps(v, default=_json_default)}")
-            header.append("--- End Frontmatter ---")
-            header.append("")
-        if note.tags:
-            header.append(f"Tags: {', '.join(note.tags)}")
-            header.append("")
-        return "\n".join(header) + note.content
-
-    _reg("get_note", "Read a single note with parsed frontmatter and tags. Path extension is optional.", get_note)
+    if name := _reg("search", "Search by meaning, hybrid ranking (default), or exact text. "
+                    "Narrow truncated results. Open live byte locators with their revision.", search,
+                    output_schema=None):
+        arguments.add(name, search)
 
     def list_notes(
         folder: str | None = None,
@@ -372,28 +319,6 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
     _reg("delete_note", "Delete a note. Moves to .trash by default (restore or empty trashed notes from within Obsidian or the filesystem — no tool lists/restores .trash); set permanent=true for an irreversible hard delete.", delete_note)
 
     # ── daily ─────────────────────────────────────────────────────────────
-    def get_daily_note(date: str | None = None):
-        """Read today's (or a date's) daily note."""
-        from some_vault_some_mcp.tools.daily import get_daily_note as _get_daily
-        try:
-            result = _get_daily(vault_path, date)
-        except ValueError as e:
-            return f"Error: {e}"
-        if result is None:
-            target = date or "today"
-            return f"Daily note not found for {target}."
-        lines = [f"Daily Note: {result['date']}", f"Path: {result['path']}", ""]
-        if result["frontmatter"]:
-            lines.append("--- Frontmatter ---")
-            for k, v in result["frontmatter"].items():
-                lines.append(f"{k}: {json.dumps(v, default=_json_default)}")
-            lines.append("--- End Frontmatter ---")
-            lines.append("")
-        lines.append(result["content"])
-        return "\n".join(lines)
-
-    _reg("get_daily_note", "Read today's or a specific date's daily note.", get_daily_note)
-
     async def create_daily_note(
         date: str | None = None,
         content: str | None = None,
@@ -556,7 +481,17 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
 
     _reg("vault_index_status", "Check search index health and statistics.", vault_index_status)
 
+    reindex_lock = threading.Lock()
+
     def vault_reindex(path: str | None = None):
+        if not reindex_lock.acquire(blocking=False):
+            return "A reindex is already running."
+        try:
+            return run_reindex(path)
+        finally:
+            reindex_lock.release()
+
+    def run_reindex(path):
         """Trigger incremental reindex (single file or full vault).
 
         Sync def on purpose: the body is entirely blocking (embedding can take
@@ -573,9 +508,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
         except Exception as e:
             # A failed compatible generation rebuild leaves the prior active
             # table queryable. Only fail the gate when no active table remains.
-            from some_vault_some_mcp.core.indexer import resolve_active_table
-            _, active, _, _ = resolve_active_table(db_path, provider.dimensions)
-            if gate is not None and active is None:
+            from some_vault_some_mcp.core.indexer import has_compatible_index
+            if gate is not None and not has_compatible_index(db_path, provider):
                 gate.set_failed(str(e))
             return f"Reindex failed: {e}"
         if gate is not None and not gate.is_ready:
@@ -817,32 +751,11 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
     _reg("remove_canvas_edges", "Remove edges from a canvas by ID.", remove_canvas_edges)
 
     # ── MCP resources ─────────────────────────────────────────────────────
-    @mcp.resource("obsidian://note/{path}")
-    def resource_note(path: str) -> str:
-        """Read any note by vault-relative path."""
-        from some_vault_some_mcp.tools.read import get_note as _get_note
-        note = _get_note(vault_path, path)
-        if note is None:
-            return f"Note not found: {path}"
-        return note.content
-
     @mcp.resource("obsidian://tags")
     def resource_tags() -> str:
         """Tag index with usage counts as JSON."""
         from some_vault_some_mcp.tools.tags import get_tags as _get_tags
         tags = _get_tags(vault_path)
         return json.dumps(tags)
-
-    @mcp.resource("obsidian://daily")
-    def resource_daily() -> str:
-        """Today's daily note content."""
-        from some_vault_some_mcp.tools.daily import get_daily_note as _get_daily
-        try:
-            result = _get_daily(vault_path)
-        except ValueError as e:
-            return f"Error: {e}"
-        if result is None:
-            return "No daily note for today."
-        return result["content"]
 
     return mcp

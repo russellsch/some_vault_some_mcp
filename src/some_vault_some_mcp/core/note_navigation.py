@@ -6,10 +6,9 @@ import re
 from array import array
 from bisect import bisect_right
 from collections.abc import Iterator
-from itertools import islice
 from typing import NamedTuple
 
-from .note_source import MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, NoteLimits, Snapshot, fits, read_snapshot
+from .note_source import MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, NoteLimits, Snapshot, fits, json_text, read_snapshot, wire_size
 
 
 class _Heading(NamedTuple):
@@ -175,25 +174,26 @@ def _matches(raw: bytes, query: str, sensitive: bool, start: int) -> Iterator[tu
         pos = index
 
 
-def _hints(snapshot: Snapshot, starts: list[int]) -> dict[int, _Heading]:
-    if b"#" not in snapshot.raw:
+def _hints(snapshot: Snapshot, spans: list[tuple[int, int]]) -> dict[int, _Heading]:
+    raw = snapshot.raw
+    # Hints are optional. Avoid rescanning a dense outline on every match page.
+    if b"#" not in raw or raw.count(b"#") > 4096 or re.search(rb"\r(?!\n)", raw):
         return {}
     hints = {}
     previous = None
-    remaining = iter(starts)
-    pos = next(remaining, None)
+    i = 0
     try:
         for heading in _headings(snapshot):
-            while pos is not None and pos < heading.start:
-                if previous:
-                    hints[pos] = previous
-                pos = next(remaining, None)
+            while i < len(spans) and spans[i][0] < heading.start:
+                a, b = spans[i]
+                if previous and b <= heading.start:
+                    hints[a] = previous
+                i += 1
             previous = heading
     except EditError:
         return {}
-    if previous and pos is not None:
-        hints[pos] = previous
-        hints.update(dict.fromkeys(remaining, previous))
+    if previous:
+        hints.update((a, previous) for a, _ in spans[i:])
     return hints
 
 
@@ -231,16 +231,23 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
             raise invalid
     result = dict(kind="note_matches", resolved_path=snapshot.path, revision=snapshot.revision,
                   query=query, matches=[], next_cursor=None, truncated=False)
-    if not fits(result, budget):
+    used = wire_size(json_text(result))
+    if used > budget:
         raise EditError("LIMIT_EXCEEDED", "Use a shorter query or a larger page budget.")
-    # Even an empty snippet's field names take over 100 bytes. Keep one lookahead.
-    lookahead = budget // 100 + 2
-    spans = list(islice(_matches(raw, query, case_sensitive, start), lookahead))
+    # Count the minimum item overhead and the mandatory complete match.
+    # The first item beyond the budget supplies the next cursor.
+    spans = []
+    remaining = budget
+    for a, b in _matches(raw, query, case_sensitive, start):
+        spans.append((a, b))
+        remaining -= 100 + b - a
+        if remaining < 0:
+            break
     if cursor is not None and (not spans or spans[0][0] != start):
         raise invalid
     if not spans:
         return result
-    hints = _hints(snapshot, [a for a, _ in spans])
+    hints = _hints(snapshot, spans)
     lines = array("I" if len(raw) < 2**32 else "Q", [0])
     lines.extend(m.end() for m in _BREAK.finditer(raw))
     lines.append(len(raw))
@@ -271,7 +278,11 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
                 hi -= 1
             match.update(snippet_start_byte=lo, snippet=raw[lo:hi].decode(),
                          clipped=lo != left or hi != right)
-            if fits(result, budget):
+            # The ASCII cursor replaces null with two escaped quotes plus its
+            # text. Count each escaped match once instead of all prior matches.
+            cost = len(json_text(json_text(match)).encode()) - 2 + int(i > 0)
+            if used + cost + len(result["next_cursor"] or "") <= budget:
+                used += cost
                 break
             if radius:
                 radius //= 2
@@ -280,7 +291,7 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
             elif i:
                 result["matches"].pop()
                 result["next_cursor"] = previous
-                _check_continuation(result, path, raw, spans[i:], len(spans) == lookahead,
+                _check_continuation(result, path, raw, spans[i:], remaining < 0,
                                     case_sensitive, budget)
                 return result
             else:

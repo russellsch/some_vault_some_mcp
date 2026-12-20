@@ -10,7 +10,10 @@ Warning: This is a hot vibe coded mess, user beware
 
 - Hybrid search - vector similarity (70%) + full-text keyword (30%), with overlap boost
 - Semantic search - pure embedding-based retrieval
-- Exact search - literal substring matching, optional case sensitivity and regex
+- Exact search - literal substring matching, optional case sensitivity
+- Paged Markdown and daily reads, heading outlines and literal lookup
+- Opt-in targeted edits and context patches, with previews and revision checks
+- Read-only split plans and opt-in physical splitting with guarded undo
 - Note CRUD - create, read, append, prepend, move, delete (soft delete to .trash by default)
 - Frontmatter parsing - YAML extraction, tag collection (frontmatter + inline #hashtags), property filtering
 - Wikilink graph - backlinks, outlinks, orphan detection, broken link detection, BFS neighbor traversal (depth 1-5)
@@ -90,13 +93,17 @@ generations without dropping an in-flight reader's table.
 ### CLI flags
 
 ```
-some-vault-some-mcp serve [--transport sse|stdio] [--host 127.0.0.1] [--port 3789] [--reindex-force]
+some-vault-some-mcp serve [--transport sse|stdio] [--host 127.0.0.1] [--port 3789] [--navigation-only | --reindex-force]
 ```
 
 `--reindex-force` builds and validates a replacement generation without dropping
 the active index first. It is required when embedding dimensions change. The server
 also rebuilds automatically (one time) when it detects an index written by an
 older storage format.
+
+Use `serve --navigation-only` to run just note reads, resources, outlines, sections and lookup. This mode skips the embedding provider, database, watcher and split recovery. It never exposes writers. It still honors authentication, vault access rules and tool overrides.
+
+The first run with schema v4 rebuilds older indexes to record source offsets and embedding settings. Ranked search can use a verified generation during a rebuild. If the embedding identity is missing or incompatible, wait for a fresh build. Exact search and live reads remain available. Changing vector dimensions still requires `--reindex-force`.
 
 CLI flags override env vars.
 
@@ -116,9 +123,14 @@ CLI flags override env vars.
 | `OPENAI_API_KEY` | | Required if provider is `openai` (requires `--extra openai`) |
 | `VAULT_API_KEY` | | Enables Bearer token auth on SSE transport (constant-time compare; covers `/sse` and websocket connections) |
 | `VAULT_ALLOW_UNAUTH_SSE` | `false` | `true` exempts the `/sse` GET from auth — only for clients that cannot send an `Authorization` header on the SSE stream (Cursor/Claude Code/Claude Desktop all can, so leave `false`) |
-| `VAULT_ENABLE_NOTE_EDITING` | `false` | Enable live note lookup, exact edits and context patches. |
-| `VAULT_MAX_READ_RESPONSE_BYTES` | `12288` | Converted MCP result limit for lookup, edit and patch, in bytes. Minimum 512. |
-| `VAULT_MAX_SOURCE_BYTES` | `8388608` | Maximum raw note size for these tools, including the edited file. Minimum 1 byte. |
+| `VAULT_ENABLE_NOTE_EDITING` | `false` | Enable `edit_note` and `patch_note`. Lookup is enabled independently. |
+| `VAULT_MAX_READ_RESPONSE_BYTES` | `12288` | UTF-8 byte limit for note pages and resources, lookup, search, targeted edits and split replies. Minimum 512. |
+| `VAULT_MAX_SOURCE_BYTES` | `8388608` | Maximum raw input and output note size. Minimum 1 byte. |
+| `VAULT_ENABLE_NOTE_SPLIT_APPLY` | `false` | Enable split publication only with the grammar setting below. |
+| `VAULT_NOTE_SPLIT_GRAMMAR` | unset | Set `basic-v1` only for a vault that uses the supported syntax. |
+| `VAULT_SPLIT_SCAN_MAX_FILE_BYTES` | `16777216` | Maximum individual Markdown or Canvas scan size, from 1 to 67108864 bytes. |
+| `VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES` | `536870912` | Aggregate scan limit, from the per-file limit to 4294967296 bytes. |
+| `VAULT_SPLIT_SCAN_MAX_FILES` | `50000` | Scan at most this many Markdown and Canvas files, from 1 to 1000000. |
 | `VAULT_SOFT_DELETE_IS_PERMANENT` | `false` | `true` makes delete_note do hard deletes |
 | `some_vault_some_mcp_OVERRIDES` | | Path to YAML override file |
 
@@ -149,10 +161,14 @@ Find notes by text, meaning, or exact string.
 |---|---|---|---|
 | `query` | string | (required) | Search query text |
 | `mode` | string | `"hybrid"` | `hybrid`, `semantic`, or `exact` |
-| `top_k` | int | `10` | Max results to return |
+| `top_k` | int | `10` | Maximum results to return, from 1 to 100 |
 | `tags` | string[] | `null` | Pre-filter by tags |
 | `folder` | string | `null` | Pre-filter by folder path prefix |
 | `case_sensitive` | bool | `false` | Exact mode only - match case |
+
+Search reports `Truncated: true` when results are clipped. Narrow the query or folder. Exact mode shows at most 20 matching lines per file. Use `find_in_note` for more matches in one note. Ranked results require a discoverable live path and matching content hash.
+
+When available, a `Locator` line carries JSON. Call `get_note` with `path`, `expected_revision` set to `source_revision` and `start_byte` set to `match_start_byte` for exact hits or `source_start_byte` for indexed passages. The corresponding end offset is exclusive. A normalized snippet can differ from the original text. For line context, use `page_start_byte` instead.
 
 ### Read
 
@@ -163,6 +179,29 @@ Read a single note with parsed frontmatter and tags.
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `path` | string | (required) | Vault-relative path to the note. Extension-agnostic — `todo` and `todo.md` both resolve to `todo.md`. A bare basename resolves Obsidian-style to a matching note anywhere in the vault. |
+
+Fitting reads retain the original display text. Large reads immediately return a `note_page`. To request the raw file from the beginning, even for short notes, pass `max_bytes` between 512 and the server limit. A smaller budget applies to the whole reply. If it cannot hold a character and the required fields, increase it. No request bypasses the source ceiling.
+
+```json
+{"path":"Projects/Website.md","max_bytes":4096}
+```
+
+For the next page, copy the returned `resolved_path` and `next_cursor`.
+
+```json
+{"path":"Projects/Website.md","cursor":"<next_cursor>"}
+```
+
+- Concatenate `content` in order until `next_cursor` is null. Pages preserve the BOM, frontmatter, line endings and UTF-8 text. `range` is a half-open byte interval. `continued_line_start` and `continued_line_end` identify partial lines.
+- For a direct seek, supply `start_byte` and `expected_revision` on the exact resolved path. A lookup hit gives you `match_range.start_byte` and `revision`. Keep cursors separate from seeks. On `STALE_REVISION` start again.
+- Mixed-format tools mark generated JSON in result `_meta["some-vault-some-mcp/format"]` as `note_page` or `error`. A resource places this marker on its content item. Unmarked text is literal even when it looks like page JSON. Clients that discard metadata should request raw pages explicitly.
+- `read_tools` lists available continuations or lookup helpers after overrides, as space permits. `source_bytes` gives the total raw length. An error includes `code` and `message`.
+
+#### `get_note_outline` and `get_note_section`
+
+Call `get_note_outline(path)` for `note_outline` pages of `sections`. A section has a revision-local `section_id`, `level`, `own_range`, `hierarchy_end_byte` and line numbers. Very long heading labels can be omitted with `clipped=true`. The optional `preamble` is read-only.
+
+Use the outline’s `resolved_path`, `section_id` and `revision` as the path, ID and `expected_revision` for `get_note_section`. A `note_section` page contains the exact heading and its own content. Set `include_descendants=true` to inspect the full scope of a section edit. For continuation, repeat the path, ID and subtree choice with `cursor` and omit the revision. Use whole-note pages if heading structure is ambiguous.
 
 #### `list_notes`
 
@@ -177,12 +216,12 @@ Enumerate vault notes with optional metadata filters. Index-backed fields (tags,
 | `area` | string | `null` | Filter by area field (index-backed) |
 | `frontmatter_property` | string | `null` | Arbitrary frontmatter key to filter on |
 | `frontmatter_value` | string | `null` | Value to match for `frontmatter_property` (case-insensitive) |
-| `include_content` | bool | `false` | Include note content in results |
+| `include_content` | bool | `false` | Accepted for compatibility. The MCP listing still displays metadata only. |
 | `limit` | int | `50` | Max results to return |
 
-### Targeted editing (opt-in)
+### Literal lookup and targeted editing
 
-Set `VAULT_ENABLE_NOTE_EDITING=true` and restart to register the three tools below. Use the same YAML tool overrides to rename or disable each one. For lookup only, disable `edit_note` and `patch_note`. The tools read live Markdown without waiting for the search index. These limits apply only to `find_in_note`, `edit_note` and `patch_note`. `get_note` and `get_daily_note` still return whole notes. Lookup pages through matches.
+`find_in_note` is read-only and available by default. Disable it independently with `disabled: [find_in_note]` in the override YAML. Set `VAULT_ENABLE_NOTE_EDITING=true` and restart to opt into `edit_note` and `patch_note`. These tools work with the live file during indexing.
 
 For example, add these entries to the MCP server's `env` object and restart to allow 32 KiB replies and 16 MiB notes.
 
@@ -208,7 +247,7 @@ Find a literal passage without loading the whole file into the model's context.
 
 The default search ignores case and shows three lines of context on either side. Set `case_sensitive=true` for exact spelling. Use `max_bytes` between 512 and the configured response limit to request a smaller page. A 512-byte budget can be too small for a match with a cursor. The requested size must fit at least one match with its continuation. Repeat the same arguments with `cursor` set to `next_cursor` until it is null. If the revision changes, restart lookup.
 
-The result includes `resolved_path`, `revision` and `matches`. Each match includes a one-based physical line, a verbatim snippet, a clipping flag and edit eligibility. `match_range` is a half-open UTF-8 byte range. Subtract `snippet_start_byte` from both offsets to slice the encoded snippet. `page_start_byte` is the line start. Section IDs and breadcrumbs appear when available. Copy the actual spelling and whitespace into an edit.
+The `note_matches` result includes `resolved_path`, `revision`, `query`, `matches`, `next_cursor` and `truncated`. Each match includes a one-based physical line, a verbatim snippet, a clipping flag and edit eligibility. `match_range` is a half-open UTF-8 byte range. Subtract `snippet_start_byte` from both offsets to slice the encoded snippet. `page_start_byte` is the line start. Section IDs and breadcrumbs appear when available. Copy the actual spelling and whitespace into an edit.
 
 #### `edit_note`
 
@@ -249,6 +288,23 @@ Results contain one JSON text item. Errors include a code and message. On `AMBIG
 - Input and resulting files default to 8 MiB each. Replies default to 12 KiB. Combined text arguments have an independent 8 MiB limit. Bulk edits support up to 100,000 occurrences. Patches support up to 128 hunks and 128 MiB of estimated scan work, charged per hunk for the framed body and search pattern.
 - Use UTF-8 with LF or CRLF. Writes preserve untouched bytes, the BOM, metadata and permission bits. They refuse malformed or ambiguous metadata boundaries, mixed endings, NUL, symlink paths and hard-linked targets. Lookup can follow allowed in-vault links.
 - Use a trusted local vault. An edit checks live bytes and identity before atomic replacement. In-process locks coordinate participating tools. Another editor or sync process can still write after the check. Pause competing writers for unattended bulk work and keep a backup. Restoring an older server does not undo edits.
+
+The locked SSE transport limits each serialized JSON-RPC POST to 4 MiB, including escaping and framing. A preview can fit while the request adding its revision exceeds the HTTP limit. Include the revision in both requests when available. If you receive HTTP 413, shorten the change and preview again. Keep the revision check. Stdio and client-side limits can differ.
+
+### Splitting a note
+
+Use pagination for reading. A physical split changes the vault and is always explicit.
+
+1. Call `plan_note_split(path, destination_folder=None, max_bytes=32768)`. This makes no writes. Use an existing destination directory or omit it for siblings. The size is a target. The planner keeps lists, quotes, fences and other indivisible blocks together. Review the hub preview, generated fields, paths, references and blockers. Repeat the settings with `cursor` until `next_cursor` is null.
+2. For a quiescent, backed-up vault with compatible storage, opt into apply with both `VAULT_ENABLE_NOTE_SPLIT_APPLY=true` and `VAULT_NOTE_SPLIT_GRAMMAR=basic-v1`. Restart, recheck the plan, then call `apply_note_split` with the identical path and settings, `plan_id` and the plan’s `revision` as `expected_revision`. Replan on `STALE_PLAN`. The source becomes a hub linking to the children. The hub keeps the original frontmatter. Children may copy tags, projects, status and area.
+3. Save `split_id`. Use `get_note_split_status()` to discover outstanding operations after a lost reply, or supply the ID for paths, state and advice. Both forms support `cursor`. Normal startup attempts recovery before serving even if apply was disabled.
+4. `undo_note_split(split_id)` requires the unchanged published files and a safe scan of remaining links. `finalize_note_split(split_id)` permanently removes retained private copies and ends undo eligibility. Undo and finalize remain available after disabling apply. The hub and children share hard links with the journal until cleanup, which blocks targeted edits and previews. A replacement such as append can detach a file and prevent undo.
+
+The supported split grammar includes ATX headings, paragraphs, fenced code, lists, quotes, basic inline styling, ordinary links, images and wikilinks. The server cannot detect arbitrary plugin semantics. Unsupported syntax, ambiguous links, inbound anchors, embeds and Canvas file references can block a split. Scans include hidden and excluded folders, apart from Git, trash and transaction storage. Budgets must cover the original and children together. Review the findings before enabling apply.
+
+Split writes require a writable Linux x86-64 or ARM64 host with Landlock ABI 3+, `/proc` file descriptor information, exclusive rename, anonymous temporary files, hard links and directory sync on one mount. The source must be owner-readable, owned by the service account, without extra hard links, ACLs or extended attributes. Generated notes use mode `0600`. Unsupported storage refuses publication. The default read-only Docker mount supports reading and planning.
+
+Pause other editors, sync services and writers with open handles during publication and recovery. The server coordinates its own writers only. For `RECOVERY_BLOCKED_READ_ONLY`, restart with the original writable mount. For `NEEDS_ATTENTION`, stop writers and preserve the vault and `.vault-mcp-transactions/<split_id>/` together. Inspect the journal, independent `backup`, moved original and any quarantined files. Compare them with live files and your external backup before restoring anything manually. Keep divergent copies. Never delete a pending journal to clear an error.
 
 ### Write
 
@@ -318,11 +374,13 @@ Delete a note. Moves to .trash by default; use permanent for hard delete.
 
 #### `get_daily_note`
 
-Read today's or a specific date's daily note. Uses Obsidian's daily-notes config for folder and date format. Returns a text message (not an error) if no note exists for the requested date.
+Read today's or a specific date's daily note using Obsidian's folder and date format. Large reads return a `note_page` with the resolved date and path. Repeat with `cursor` for the next page. Use `get_note` on the resolved path for direct seeks.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `date` | string | `null` | Date string (e.g. `"2024-03-15"`). Omit for today |
+| `max_bytes` | int | server ceiling | Request a smaller raw page |
+| `cursor` | string | omitted | Continue the same daily note even after midnight |
 
 #### `create_daily_note`
 
@@ -521,9 +579,11 @@ when the path is omitted.
 
 ## MCP resources
 
-- `obsidian://note/{path}` - read a note by path
+- `obsidian://note/{path}` - read a note by path, encoding nested paths as one segment such as `folder%2Fnote.md`
 - `obsidian://tags` - all tags
 - `obsidian://daily` - today's daily note
+
+Large resources return the first page. Continue through the first tool in `read_tools` with the returned cursor. A whole-note continuation also requires `resolved_path` as `path`.
 
 ## Tool name overrides
 
@@ -572,8 +632,8 @@ First matching step wins.
 - Tool paths are validated against the vault root and reject `../`, null bytes,
   and static symlink escapes. These pathname checks do not close the concurrent
   symlink-swap race described as SR-04 in `SECURITY_REVIEW.md`.
-- `.obsidian`, `.git`, `.trash` denied at the tool boundary and excluded from indexing
-- Any folder whose name starts with `.` (for example `.claude/`) is skipped by the indexer and by note listings. Add more folder names with `VAULT_EXCLUDED_DIRS=external,archive` or with an `excluded_dirs: [external, archive]` list in the override file. These folders are hidden, not denied: search, listings, backlinks and link rewrites skip them, but a tool call with the exact path still works. `resolve_vault_path` still denies only `.obsidian`, `.git` and `.trash`.
+- `.obsidian`, `.git`, `.trash` and `.vault-mcp-transactions` denied at the tool boundary and excluded from indexing
+- Any folder whose name starts with `.` (for example `.claude/`) is skipped by the indexer and by note listings. Add more folder names with `VAULT_EXCLUDED_DIRS=external,archive` or with an `excluded_dirs: [external, archive]` list in the override file. These folders are hidden, not denied: search, listings, backlinks and link rewrites skip them, but a tool call with the exact path still works. The reserved directories above remain inaccessible.
 - Optional Bearer token auth on SSE transport
 - Docker container runs as non-root
 - Frontmatter normalization rejects recursive aliases, excessive depth, excessive
