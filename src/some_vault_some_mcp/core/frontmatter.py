@@ -118,37 +118,40 @@ def _rt_dump(data: Any) -> str:
     return buf.getvalue()
 
 
-def _scan_frontmatter(content: str) -> tuple[str | None, str]:
-    """Locate the frontmatter block without parsing its YAML.
-
-    Returns (raw_yaml_text, body). raw_yaml_text is None when there is no valid
-    frontmatter, in which case body is the original content unchanged.
-    """
+def frontmatter_boundary(content: str) -> tuple[str, int] | None:
+    """Return the raw YAML and untrimmed body start, in characters."""
     if not content.startswith("---"):
-        return None, content
+        return None
     first_newline = content.find("\n")
     if first_newline == -1:
-        return None, content
+        return None
     if content[:first_newline].rstrip("\r") != "---":
-        return None, content
+        return None
     offset = first_newline + 1
     lines = 0
     while offset < len(content) and offset < MAX_FRONTMATTER_BYTES:
         if lines >= MAX_FRONTMATTER_LINES:
-            return None, content
+            return None
         next_newline = content.find("\n", offset)
         line_end = next_newline if next_newline != -1 else len(content)
         line = content[offset:line_end].rstrip("\r")
         if line == "---":
             raw = content[first_newline + 1:offset]
             body_start = line_end + 1 if next_newline != -1 else line_end
-            body = content[body_start:].lstrip("\n")
-            return raw, body
+            return raw, body_start
         if next_newline == -1:
-            return None, content
+            return None
         offset = next_newline + 1
         lines += 1
-    return None, content
+    return None
+
+
+def _scan_frontmatter(content: str) -> tuple[str | None, str]:
+    boundary = frontmatter_boundary(content)
+    if boundary is None:
+        return None, content
+    raw, start = boundary
+    return raw, content[start:].lstrip("\n")
 
 
 def split_frontmatter(content: str) -> tuple[str | None, str]:

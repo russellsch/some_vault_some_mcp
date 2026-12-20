@@ -3,10 +3,19 @@
 import logging
 import os
 import re
+from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from some_vault_some_mcp.core.atomic_write import atomic_create, atomic_write, with_file_lock
+from some_vault_some_mcp.core.atomic_write import (
+    atomic_create,
+    atomic_write,
+    file_generation,
+    file_locks,
+    mark_mutation,
+    with_file_lock,
+)
 from some_vault_some_mcp.core.exclusive_move import exclusive_move
 from some_vault_some_mcp.core.frontmatter import (
     parse_frontmatter,
@@ -155,8 +164,28 @@ async def delete_note(vault_path: str, path: str, permanent: bool = False) -> No
                     f"{trash_target.stem}.{stamp}{trash_target.suffix}"
                 )
             os.rename(full_path, str(trash_target))
+        mark_mutation(full_path)
 
     await with_file_lock(full_path, _delete)
+
+
+@dataclass(frozen=True)
+class _ScannedNote:
+    path: str
+    raw: bytes
+    identity: tuple[int, int, int, int]
+
+
+def _identity(info: os.stat_result, generation: int) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_ctime_ns, generation
+
+
+def _scan_note(vault_path: str, rel: str) -> _ScannedNote:
+    path = resolve_vault_path(vault_path, rel)
+    generation = file_generation(path)
+    with open(path, "rb") as stream:
+        identity = _identity(os.fstat(stream.fileno()), generation)
+        return _ScannedNote(path, stream.read(), identity)
 
 
 async def move_note(
@@ -180,34 +209,59 @@ async def move_note(
     # the move primitive can distinguish a case-only rename from an exact no-op.
     full_new = str(Path(full_new).with_name(Path(resolved_new).name))
 
-    if not Path(full_old).exists():
-        raise FileNotFoundError(f"Note not found: {resolved_old}")
+    # Without inode identity, keep every scanned path locked until all rewrites finish.
+    fallback = None
+    if update_links and Path(full_old).exists() and not os.stat(full_old).st_ino:
+        fallback = walk_vault(vault_path)
+    guard = nullcontext() if fallback is None else file_locks(
+        full_old, full_new, *(resolve_vault_path(vault_path, rel) for rel in fallback)
+    )
+    async with guard:
+        return await _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback)
 
-    # Gather all notes for link rewriting before the move
-    all_notes = walk_vault(vault_path) if update_links else []
-    note_contents: dict[str, str] = {}
-    if update_links:
-        import anyio
 
-        def _read_all() -> dict[str, str]:
-            contents: dict[str, str] = {}
-            for rel in all_notes:
-                try:
-                    contents[rel] = (Path(vault_path) / rel).read_text(encoding="utf-8", errors="replace")
-                except Exception:
-                    pass
-            return contents
+async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback):
+    scanned: dict[str, _ScannedNote] = {}
+    failed_referrers = []
+    destination = None
+    async with file_locks(full_old, full_new) if fallback is None else nullcontext():
+        if not Path(full_old).exists():
+            raise FileNotFoundError(f"Note not found: {resolved_old}")
 
-        # Offload the whole-vault read off the event loop (F10).
-        note_contents = await anyio.to_thread.run_sync(_read_all)
-        alias_map = build_alias_map(all_notes, note_contents)
+        if update_links:
+            import anyio
 
-    # Perform the move
-    Path(full_new).parent.mkdir(parents=True, exist_ok=True)
-    exclusive_move(full_old, full_new, vault_path)
+            all_notes = walk_vault(vault_path) if fallback is None else fallback
+
+            def _read_all():
+                for rel in all_notes:
+                    try:
+                        scanned[rel] = _scan_note(vault_path, rel)
+                    except (OSError, VaultPathError) as error:
+                        failed_referrers.append({"path": rel, "error": str(error)})
+
+            await anyio.to_thread.run_sync(_read_all)
+            # Match the legacy text writer's universal newline handling.
+            note_contents = {
+                rel: note.raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                for rel, note in scanned.items()
+            }
+            alias_map = build_alias_map(all_notes, note_contents)
+
+        Path(full_new).parent.mkdir(parents=True, exist_ok=True)
+        source = os.stat(full_old)
+        exclusive_move(full_old, full_new, vault_path)
+        mark_mutation(full_old)
+        mark_mutation(full_new)
+        if update_links:
+            try:
+                moved = os.lstat(full_new)
+                if (moved.st_ino or fallback is not None) and os.path.samestat(source, moved):
+                    destination = _identity(moved, file_generation(full_new))
+            except OSError:
+                pass  # The move committed. Report uncertainty on each affected rewrite.
 
     updated_referrers = []
-    failed_referrers = []
     skipped_alias_referrers = []
 
     if update_links:
@@ -247,12 +301,14 @@ async def move_note(
 
             if new_content != content:
                 try:
-                    full_referrer = resolve_vault_path(vault_path, rel)
-
-                    async def _rewrite(full=full_referrer, nc=new_content):
-                        await atomic_write(full, nc)
-
-                    await with_file_lock(full_referrer, _rewrite)
+                    note = scanned[rel]
+                    async with file_locks(full_new, note.path) if fallback is None else nullcontext():
+                        current = _identity(os.lstat(full_new), file_generation(full_new))
+                        if destination is None or current != destination:
+                            raise ValueError("Move destination changed before link rewrite")
+                        if (not note.identity[1] and fallback is None) or _scan_note(vault_path, rel) != note:
+                            raise ValueError("Referrer changed before link rewrite")
+                        await atomic_write(note.path, new_content)
                     updated_referrers.append(rel)
                 except Exception as e:
                     logger.warning(f"Failed to rewrite links in {rel}: {e}")

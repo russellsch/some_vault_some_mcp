@@ -2,6 +2,9 @@
 
 ## Release a new version
 
+Merge feature branches without a version bump. PR CI checks PyPI availability only when the package version differs from the PR base.
+After merge, run the release script once from a clean `main`. For the targeted editing feature, `minor` takes 0.2.1 to 0.3.0.
+
 ```bash
 ./scripts/release.sh patch   # 0.0.2 → 0.0.3
 ./scripts/release.sh minor   # 0.0.3 → 0.1.0

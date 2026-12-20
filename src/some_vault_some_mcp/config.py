@@ -45,6 +45,7 @@ class VaultMcpConfig:
     blocked_suffix_message: str = ""
     # Folder names (any depth) hidden from the index and from listings.
     excluded_dirs: list[str] = field(default_factory=list)
+    enable_note_editing: bool = False
 
 
 def load_overrides(
@@ -150,6 +151,7 @@ def load_config() -> VaultMcpConfig:
         blocked_path_suffixes=blocked,
         blocked_suffix_message=blocked_message,
         excluded_dirs=excluded_dirs,
+        enable_note_editing=os.getenv("VAULT_ENABLE_NOTE_EDITING", "").strip().lower() == "true",
     )
 
 

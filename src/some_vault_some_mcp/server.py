@@ -96,9 +96,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
     _READ_ONLY = {
         "search", "get_note", "get_daily_note", "get_tags", "get_backlinks",
         "get_outlinks", "find_orphans", "find_broken_links", "get_graph_neighbors",
-        "vault_index_status", "list_canvases", "read_canvas",
+        "vault_index_status", "list_canvases", "read_canvas", "find_in_note",
     }
-    _DESTRUCTIVE = {"delete_note", "move_note", "remove_canvas_nodes", "remove_canvas_edges"}
+    _DESTRUCTIVE = {"edit_note", "patch_note", "delete_note", "move_note", "remove_canvas_nodes", "remove_canvas_edges"}
     _IDEMPOTENT = {"update_frontmatter", "update_canvas_node", "update_canvas_edge"}
     _seen_names: set[str] = set()
 
@@ -120,6 +120,11 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
             "idempotentHint": default_name in _IDEMPOTENT,
         }
         mcp.tool(name=name, description=desc, annotations=annotations, **kwargs)(fn)
+        return name
+
+    if config.enable_note_editing:
+        from .editing_tools import register_editing
+        register_editing(mcp, _reg, vault_path)
 
     # ── search ──────────────────────────────────────────────────────────
     def search(
@@ -326,11 +331,11 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
             lines = [f"Moved '{old_path}' to '{new_path}'."]
             if update_links:
                 n_updated = len(result["updated_referrers"])
-                lines.append(
-                    f"Updated references in {n_updated} file(s)."
-                    if n_updated else "No other notes referenced this file."
-                )
                 failed = result.get("failed_referrers", [])
+                if n_updated:
+                    lines.append(f"Updated references in {n_updated} file(s).")
+                elif not failed and not result.get("skipped_alias_referrers"):
+                    lines.append("No other notes referenced this file.")
                 if failed:
                     names = ", ".join(f["path"] for f in failed)
                     lines.append(
@@ -349,7 +354,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider, gate: Inde
         except Exception as e:
             return f"Error moving note: {e}"
 
-    _reg("move_note", "Move or rename a note. ALL wikilinks across the vault are updated automatically — do not create redirect stubs at the old path. The .md extension is added automatically. Do not use this to create backups; use delete_note instead (it moves to .trash).", move_note)
+    _reg("move_note", "Move or rename a note. Referencing wikilinks are updated by default. Check the result for any skipped files — do not create redirect stubs at the old path. The .md extension is added automatically. Do not use this to create backups; use delete_note instead (it moves to .trash).", move_note)
 
     async def delete_note(path: str, permanent: bool = False):
         """Delete a note. Default: move to .trash. permanent=True: hard delete."""

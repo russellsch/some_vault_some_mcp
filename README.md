@@ -116,6 +116,7 @@ CLI flags override env vars.
 | `OPENAI_API_KEY` | | Required if provider is `openai` (requires `--extra openai`) |
 | `VAULT_API_KEY` | | Enables Bearer token auth on SSE transport (constant-time compare; covers `/sse` and websocket connections) |
 | `VAULT_ALLOW_UNAUTH_SSE` | `false` | `true` exempts the `/sse` GET from auth — only for clients that cannot send an `Authorization` header on the SSE stream (Cursor/Claude Code/Claude Desktop all can, so leave `false`) |
+| `VAULT_ENABLE_NOTE_EDITING` | `false` | Enable live note lookup, exact edits and context patches. |
 | `VAULT_SOFT_DELETE_IS_PERMANENT` | `false` | `true` makes delete_note do hard deletes |
 | `some_vault_some_mcp_OVERRIDES` | | Path to YAML override file |
 
@@ -134,7 +135,7 @@ Runs as non-root user (vault:vault, UID 1000). Index data persists in `/opt/data
 
 To use Ollama instead: `docker run ... -e EMBEDDING_PROVIDER=ollama -e OLLAMA_URL=http://ollama:11434 some-vault-some-mcp`
 
-## Tools (27)
+## Tools
 
 ### Search
 
@@ -176,6 +177,64 @@ Enumerate vault notes with optional metadata filters. Index-backed fields (tags,
 | `frontmatter_value` | string | `null` | Value to match for `frontmatter_property` (case-insensitive) |
 | `include_content` | bool | `false` | Include note content in results |
 | `limit` | int | `50` | Max results to return |
+
+### Targeted editing (opt-in)
+
+Set `VAULT_ENABLE_NOTE_EDITING=true` and restart to register the three tools below. Use the same YAML tool overrides to rename or disable each one. For lookup only, disable `edit_note` and `patch_note`. The tools read live Markdown without waiting for the search index. Other tools retain their existing behavior.
+
+Leave `FASTMCP_STRICT_INPUT_VALIDATION` unset or false. With editing enabled, the server refuses to start when this setting is true. The SDK can otherwise reject requests before the tool's bounded error handler runs. The new tools validate their own arguments strictly. Use native JSON integers and booleans. Omit unused arguments. Explicit null values fail validation.
+
+#### `find_in_note`
+
+Find a literal passage without loading the whole file into the model's context.
+
+```json
+{"path":"Projects/Website.md","query":"- [ ] Review","context_lines":2}
+```
+
+The default search ignores case and shows three lines of context on either side. Set `case_sensitive=true` for exact spelling. Use `max_bytes` between 512 and 12288 to reduce the response budget. The requested size must fit at least one match with its continuation. Repeat the same arguments with `cursor` set to `next_cursor` until it is null. If the revision changes, restart lookup.
+
+The result includes `resolved_path`, `revision` and `matches`. Each match includes a one-based physical line, a verbatim snippet, a clipping flag and edit eligibility. `match_range` is a half-open UTF-8 byte range. Subtract `snippet_start_byte` from both offsets to slice the encoded snippet. `page_start_byte` is the line start. Section IDs and breadcrumbs appear when available. Copy the actual spelling and whitespace into an edit.
+
+#### `edit_note`
+
+Pass a vault-relative path and replace a unique literal in the Markdown body. Use the actual folder path. The `.md` extension is optional.
+
+```json
+{"path":"Projects/Website.md","old_string":"- [ ] Review","new_string":"- [x] Review","line":143,"dry_run":true}
+```
+
+- Repeat a unique anchor in both strings to insert beside it. Use an empty `new_string` to delete. The old string must be nonempty.
+- `line` restricts where the match starts, counting from one and including frontmatter. Incorrect lines never fall back to other locations.
+- `section` accepts an exact ATX heading title or breadcrumb such as `Work > Tasks`. Its scope includes the heading and descendants. Ambiguous or unsupported structures fail. Alternatively, supply `section_id` with the lookup's `expected_revision`.
+- `replace_all=true` changes every nonoverlapping occurrence in scope. Overlaps fail the whole call. Omit `line` for bulk edits.
+- Matching includes code and link text. It never rewrites other notes. Use `update_frontmatter` for YAML.
+
+#### `patch_note`
+
+Apply several line changes in one file. Send the following text as the `patch` string with a `path` argument.
+
+```diff
+@@
+ ## Progress
+-- [ ] Design database
++- [x] Design database
+@@
+ ## Decisions
++- Use PostgreSQL
+```
+
+Begin each hunk with a bare `@@` line. Prefix every line with one space for unchanged context, `-` for removal or `+` for insertion. A prefix alone denotes a blank line. Include unique original lines in every hunk. Omit file headers and line counts. All hunks match the same original body. Missing, ambiguous, overlapping or unchanged hunks abort the patch. Shared context counts as overlap. Use a literal edit to change final-newline state.
+
+#### Preview, conflicts and limits
+
+Both write tools default to applying the change. Use `dry_run=true` to preview. Pass the latest `revision` as `expected_revision` when available. A preview reports `source_revision`, predicted `result_revision`, count and bounded excerpts. Inspect `truncated` before relying on the displayed changes. Resend the same arguments with `dry_run=false` and the preview's `source_revision` as `expected_revision`. A read-only mount supports lookup and preview. Applying requires write access to the directory.
+
+Results contain one JSON text item. Errors include a code and message. On `AMBIGUOUS_MATCH` add context or constrain the target. On `NO_MATCH` read fresh text. On a lost response, repeat the preview with the original precondition. A `STALE_REVISION` error includes `current_revision` for readable, supported notes. If it matches the predicted revision, the desired bytes are present. Otherwise inspect the note before retrying. Blind retries can duplicate insertions.
+
+- The input file, combined text arguments and resulting file each have an 8 MiB limit. Replies fit 12 KiB. Bulk edits support up to 100,000 occurrences. Patches support up to 128 hunks and 128 MiB of estimated scan work, charged per hunk for the framed body and search pattern.
+- Use UTF-8 with LF or CRLF. Writes preserve untouched bytes, the BOM, metadata and permission bits. They refuse malformed or ambiguous metadata boundaries, mixed endings, NUL, symlink paths and hard-linked targets. Lookup can follow allowed in-vault links.
+- Use a trusted local vault. An edit checks live bytes and identity before atomic replacement. In-process locks coordinate participating tools. Another editor or sync process can still write after the check. Pause competing writers for unattended bulk work and keep a backup. Restoring an older server does not undo edits.
 
 ### Write
 
@@ -224,6 +283,7 @@ Filesystems without the platform's native exclusive-rename capability are
 rejected rather than falling back to an overwriting rename. A separately named
 hard-link destination also fails closed because it cannot be removed safely
 under a concurrent destination replacement.
+Check the result for failed rewrites. A changed referrer or reused move destination can leave links that need manual repair.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|

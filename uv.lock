@@ -2541,7 +2541,7 @@ dev = [
 requires-dist = [
     { name = "fastembed", specifier = ">=0.5.0" },
     { name = "fastembed-gpu", marker = "extra == 'gpu'", specifier = ">=0.5.0" },
-    { name = "fastmcp", specifier = ">=3.2,<4" },
+    { name = "fastmcp", specifier = ">=3.4.7,<4" },
     { name = "lancedb", specifier = ">=0.30.2,<0.40" },
     { name = "ollama", marker = "extra == 'ollama'", specifier = ">=0.3.0" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=1.0.0" },

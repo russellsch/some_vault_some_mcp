@@ -1,0 +1,285 @@
+"""Live literal lookup and conservative, revision-local Markdown sections."""
+
+import base64
+import hashlib
+import re
+from array import array
+from bisect import bisect_right
+from collections.abc import Iterator
+from itertools import islice
+from typing import NamedTuple
+
+from .note_source import MAX_RESPONSE, EditError, Snapshot, fits, read_snapshot
+
+
+class _Heading(NamedTuple):
+    start: int
+    line: int
+    level: int
+    section_id: str
+    titles: tuple[str, ...]
+
+    def breadcrumb(self, limit: int) -> str | None:
+        if sum(map(len, self.titles)) <= limit:
+            return " > ".join(self.titles)
+        return None
+
+
+_BREAK = re.compile(rb"\r\n?|\n")
+_ATX = re.compile(rb" {0,3}(#{1,6})(?=[ \t]|$)")
+_FENCE = re.compile(rb"([ \t]*)(`{3,}|~{3,})")
+_CONTAINER = re.compile(rb"(?:[ \t]*(?:>|[-+*][ \t]|[0-9]+[.)][ \t]))+[ \t]*(?:`{3}|~{3})")
+_LIST = re.compile(rb" {0,3}(?:[-+*]|[0-9]+[.)])(?:[ \t]|$)")
+
+
+def _unsupported():
+    return EditError("UNSUPPORTED_STRUCTURE", "Cannot identify Markdown sections reliably.")
+
+
+def _headings(snapshot: Snapshot) -> Iterator[_Heading]:
+    raw, start = snapshot.raw, snapshot.body_start
+    line = 1 + raw.count(b"\n", 0, start)
+    fence = b""
+    parents = []
+    ordinal = 0
+    paragraph = in_list = False
+    while start < len(raw):
+        separator = _BREAK.search(raw, start)
+        text = raw[start:separator.start() if separator else len(raw)]
+        offset, number = start, line
+        start = separator.end() if separator else len(raw)
+        line += 1
+        delimiter = _FENCE.match(text)
+        if delimiter:
+            indent, markers = delimiter.groups()
+            if len(indent) > 3 or b"\t" in indent:
+                raise _unsupported()
+            tail = text[delimiter.end():]
+            if fence:
+                if markers.startswith(fence) and not tail.strip(b" \t"):
+                    fence = b""
+            else:
+                if (in_list and indent) or (markers.startswith(b"`") and b"`" in tail):
+                    raise _unsupported()
+                fence = markers
+                paragraph = in_list = False
+            continue
+        if fence:
+            continue
+        if _CONTAINER.match(text):
+            raise _unsupported()
+        if paragraph and re.fullmatch(rb" {0,3}(?:=+|-+)[ \t]*", text):
+            raise _unsupported()
+        if _LIST.match(text):
+            in_list = True
+        heading = _ATX.match(text)
+        paragraph = not heading and bool(text.strip(b" \t"))
+        if heading:
+            # A lazy list continuation can be flush left. Only a definite
+            # top-level block lets us forget the preceding list.
+            if text.startswith(b"#"):
+                in_list = False
+            level = len(heading[1])
+            title = text[heading.end():].rstrip(b" \t")
+            without_hashes = title.rstrip(b"#")
+            if without_hashes.endswith((b" ", b"\t")):
+                title = without_hashes
+            while parents and parents[-1][0] >= level:
+                parents.pop()
+            parents.append((level, title.strip(b" \t").decode()))
+            ordinal += 1
+            yield _Heading(offset, number, level, f"s-{ordinal:04d}", tuple(t for _, t in parents))
+    if fence:
+        raise _unsupported()
+
+
+def section_range(snapshot: Snapshot, section: str | None, section_id: str | None,
+                  expected_revision: str | None) -> tuple[int, int]:
+    selector = section if section is not None else section_id
+    if (section is not None and section_id is not None) or not isinstance(selector, str) or not selector.strip():
+        raise EditError("INVALID_ARGUMENT", "Supply one nonempty section selector.")
+    if section_id and expected_revision is None:
+        raise EditError("INVALID_ARGUMENT", "A section ID requires expected_revision.")
+    if expected_revision is not None and expected_revision != snapshot.revision:
+        raise EditError("STALE_REVISION", "The note changed.", current_revision=snapshot.revision)
+    found = None
+    end = None
+    candidates = []
+    prefix_ends = [0]
+    for heading in _headings(snapshot):
+        if found and end is None and heading.level <= found.level:
+            end = heading.start
+        if len(candidates) == 2:
+            continue  # Still validate the remaining structure.
+        if section_id is not None:
+            matches = section_id == heading.section_id
+        else:
+            # Compare each ancestor once, even for a huge title with many children.
+            depth = len(heading.titles)
+            del prefix_ends[depth:]
+            title = heading.titles[-1]
+            component = (" > " if depth > 1 else "") + title
+            offset = prefix_ends[-1]
+            if offset >= 0 and selector.startswith(component, offset):
+                offset += len(component)
+            else:
+                offset = -1
+            prefix_ends.append(offset)
+            matches = selector == title or offset == len(selector)
+        if matches:
+            found = heading
+            candidate = {"section_id": heading.section_id, "line": heading.line}
+            breadcrumb = heading.breadcrumb(512)
+            if breadcrumb is not None and fits({"breadcrumb": breadcrumb}, 2048):
+                candidate["breadcrumb"] = breadcrumb
+            candidates.append(candidate)
+    if not found:
+        raise EditError("NO_MATCH", "No such section. Check the current headings.")
+    if len(candidates) > 1:
+        raise EditError("AMBIGUOUS_MATCH", "Choose a section ID and revision.",
+                        current_revision=snapshot.revision, candidates=candidates)
+    return found.start, end if end is not None else len(snapshot.raw)
+
+
+def _matches(raw: bytes, query: str, sensitive: bool, start: int) -> Iterator[tuple[int, int]]:
+    if sensitive or raw.isascii():
+        needle = (query if sensitive else query.casefold()).encode()
+        source = raw if sensitive else raw.lower()
+        while (pos := source.find(needle, start)) >= 0:
+            yield pos, pos + len(needle)
+            start = pos + 1
+        return
+
+    # Track folded character offsets lazily, without a per-character Python map.
+    text = raw[start:].decode()
+    folded, needle = text.casefold(), query.casefold()
+    byte, index = start, 0
+    pos = 0
+    chars = iter(text)
+    while (pos := folded.find(needle, pos)) >= 0:
+        # A hit can start or end within a fold such as ß -> ss. Emit one
+        # complete span per original start, so a byte cursor never repeats it.
+        while index <= pos:
+            char = next(chars)
+            first = byte
+            index += len(char.casefold())
+            byte += len(char.encode())
+        end, length = byte, index
+        if length < pos + len(needle):
+            for char in raw[byte:byte + 4 * len(needle)].decode(errors="ignore"):
+                length += len(char.casefold())
+                end += len(char.encode())
+                if length >= pos + len(needle):
+                    break
+        yield first, end
+        pos = index
+
+
+def _hints(snapshot: Snapshot, starts: list[int]) -> dict[int, _Heading]:
+    if b"#" not in snapshot.raw:
+        return {}
+    hints = {}
+    previous = None
+    remaining = iter(starts)
+    pos = next(remaining, None)
+    try:
+        for heading in _headings(snapshot):
+            while pos is not None and pos < heading.start:
+                if previous:
+                    hints[pos] = previous
+                pos = next(remaining, None)
+            previous = heading
+    except EditError:
+        return {}
+    if previous and pos is not None:
+        hints[pos] = previous
+        hints.update(dict.fromkeys(remaining, previous))
+    return hints
+
+
+def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int = 3,
+                 case_sensitive: bool = False, cursor: str | None = None,
+                 max_bytes: int | None = None) -> dict:
+    budget = MAX_RESPONSE if max_bytes is None else max_bytes
+    if type(budget) is not int or not 512 <= budget <= MAX_RESPONSE:
+        raise EditError("INVALID_PAGE_BUDGET", "Use a page budget of 512 to 12288 bytes.")
+    if (type(context_lines) is not int or context_lines < 0 or type(case_sensitive) is not bool
+            or not isinstance(query, str) or not query or "\0" in query):
+        raise EditError("INVALID_ARGUMENT", "Provide a literal query and nonnegative line context.")
+    if len(query) > budget:
+        raise EditError("LIMIT_EXCEEDED", "Use a shorter query.")
+    try:
+        digest = hashlib.sha256(query.encode()).hexdigest()
+    except UnicodeError:
+        raise EditError("INVALID_ARGUMENT", "Use a UTF-8 query.") from None
+    snapshot = read_snapshot(vault_path, path)
+    raw = snapshot.raw
+    key = base64.urlsafe_b64encode(snapshot.path.encode()).decode().rstrip("=")
+    prefix = f"v1.{key}.{digest}.{int(case_sensitive)}.{context_lines:x}.{budget}."
+    start = 0
+    invalid = EditError("INVALID_CURSOR", "Use the continuation from this lookup.")
+    if cursor is not None:
+        if not isinstance(cursor, str) or len(cursor) > budget or not cursor.startswith(prefix):
+            raise invalid
+        parsed = re.fullmatch(r"([a-f0-9]{64})\.([1-9][0-9]{0,7})", cursor[len(prefix):])
+        if not parsed:
+            raise invalid
+        if parsed[1] != snapshot.revision[7:]:
+            raise EditError("STALE_REVISION", "The note changed.", current_revision=snapshot.revision)
+        start = int(parsed[2])
+        if start >= len(raw) or raw[start] & 0xC0 == 0x80:
+            raise invalid
+    result = dict(kind="note_matches", resolved_path=snapshot.path, revision=snapshot.revision,
+                  query=query, matches=[], next_cursor=None, truncated=False)
+    if not fits(result, budget):
+        raise EditError("LIMIT_EXCEEDED", "Use a shorter query or a larger page budget.")
+    # Even an empty snippet's field names take over 100 bytes. Keep one lookahead.
+    spans = list(islice(_matches(raw, query, case_sensitive, start), budget // 100 + 2))
+    if cursor is not None and (not spans or spans[0][0] != start):
+        raise invalid
+    if not spans:
+        return result
+    hints = _hints(snapshot, [a for a, _ in spans])
+    lines = array("I", [0])
+    lines.extend(m.end() for m in _BREAK.finditer(raw))
+    lines.append(len(raw))
+    for i, (a, b) in enumerate(spans):
+        line = bisect_right(lines, a) - 1
+        last = bisect_right(lines, b - 1) - 1
+        left = lines[max(0, line - context_lines)]
+        right = lines[min(len(lines) - 1, last + context_lines + 1)]
+        match = dict(line=line + 1, page_start_byte=lines[line],
+                     match_range=dict(start_byte=a, end_byte=b),
+                     editable=snapshot.editable and a >= snapshot.body_start
+                     and not (raw[a:a+1] == b"\n" and a and raw[a-1] == 13)
+                     and raw[b-1:b+1] != b"\r\n")
+        previous = result["next_cursor"]
+        result["next_cursor"] = (f"{prefix}{snapshot.revision[7:]}.{spans[i+1][0]}"
+                                 if i + 1 < len(spans) else None)
+        result["matches"].append(match)
+        if heading := hints.get(a):
+            breadcrumb = heading.breadcrumb(budget)
+            if breadcrumb is not None:
+                match.update(section_id=heading.section_id, breadcrumb=breadcrumb)
+        radius = min(budget, max(a - left, right - b))
+        while True:
+            lo, hi = max(left, a - radius), min(right, b + radius)
+            while lo < a and raw[lo] & 0xC0 == 0x80:
+                lo += 1
+            while hi < len(raw) and raw[hi] & 0xC0 == 0x80:
+                hi -= 1
+            match.update(snippet_start_byte=lo, snippet=raw[lo:hi].decode(),
+                         clipped=lo != left or hi != right)
+            if fits(result, budget):
+                break
+            if radius:
+                radius //= 2
+            elif "breadcrumb" in match:
+                del match["breadcrumb"], match["section_id"]
+            elif i:
+                result["matches"].pop()
+                result["next_cursor"] = previous
+                return result
+            else:
+                raise EditError("INVALID_PAGE_BUDGET", "Use a shorter query or a larger page budget.")
+    return result

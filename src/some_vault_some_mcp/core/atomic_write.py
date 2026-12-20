@@ -8,19 +8,68 @@ Per-path asyncio.Lock serialises concurrent MCP calls to the same file.
 import asyncio
 import os
 import secrets
+import stat
+import tempfile
+import unicodedata
+from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
+from weakref import WeakValueDictionary
 
-# Per-path locks. Lock key is the resolved absolute path (lower-cased on
-# case-insensitive filesystems would be needed, but we target Linux only).
-_locks: dict[str, asyncio.Lock] = {}
-_locks_mutex = asyncio.Lock()
+# All participating tasks run on one event loop. Resolve symlinks at the
+# caller, then also coalesce case and Unicode aliases on insensitive volumes.
+_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_generations: dict[str, int] = {}
 
 
-async def _get_lock(full_path: str) -> asyncio.Lock:
-    async with _locks_mutex:
-        if full_path not in _locks:
-            _locks[full_path] = asyncio.Lock()
-        return _locks[full_path]
+def _key(path: str) -> str:
+    return unicodedata.normalize("NFD", path.casefold())
+
+
+def file_generation(path: str) -> int:
+    """Distinguish even same-inode, same-timestamp path reuse by this server."""
+    return _generations.get(os.path.normcase(path), 0)
+
+
+def mark_mutation(path: str) -> None:
+    _generations[os.path.normcase(path)] = file_generation(path) + 1
+
+
+@asynccontextmanager
+async def file_locks(*paths: str):
+    """Acquire once per key and in global order, including for case-only moves."""
+    keys = {_key(path) for path in paths}
+    # Path keys survive replacement. Also coordinate existing hard links and
+    # alternate spellings that cannot be derived from Unicode normalization.
+    for path in paths:
+        with suppress(OSError):
+            info = os.stat(path)
+            if info.st_ino:
+                keys.add(f"ino:{info.st_dev}:{info.st_ino}")
+    async with AsyncExitStack() as stack:
+        for key in sorted(keys):
+            await stack.enter_async_context(_locks.setdefault(key, asyncio.Lock()))
+        yield
+
+
+async def atomic_replace_bytes(full_path: str, content: bytes, verify: Callable[[], None]) -> None:
+    """Publish a guarded edit under the caller's lock. Replacement commits it."""
+    mode = stat.S_IMODE(os.stat(full_path).st_mode)
+    fd, staged = tempfile.mkstemp(dir=Path(full_path).parent, prefix=".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+        os.chmod(staged, mode)
+        verify()
+        mark_mutation(full_path)
+        os.replace(staged, full_path)
+    except BaseException:
+        if os.name == "nt":
+            with suppress(OSError):
+                os.chmod(staged, stat.S_IWRITE)
+        with suppress(OSError):
+            os.unlink(staged)
+        raise
 
 
 async def atomic_write(full_path: str, content: str) -> None:
@@ -38,6 +87,7 @@ async def atomic_write(full_path: str, content: str) -> None:
             os.chmod(str(tmp), os.stat(full_path).st_mode)
         except FileNotFoundError:
             pass  # new file — keep default mode
+        mark_mutation(full_path)
         os.replace(str(tmp), full_path)
     except Exception:
         try:
@@ -69,6 +119,5 @@ async def atomic_create(full_path: str, content: str) -> None:
 
 async def with_file_lock(full_path: str, fn) -> None:
     """Acquire the per-path lock and call fn() inside it."""
-    lock = await _get_lock(full_path)
-    async with lock:
+    async with file_locks(full_path):
         await fn()
