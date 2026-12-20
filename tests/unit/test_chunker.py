@@ -241,6 +241,7 @@ def test_strip_html_preserves_generics_in_fenced_code():
     ("<b>&NotEqualTilde;</b>", "≂̸", "&NotEqualTilde;"),
     ("<b>text</b> &mark", "text &mark", "text</b> &mark"),
     ("foo <incomplete", "foo <incomplete", "foo <incomplete"),
+    ("<b>é &amp; 文</b> <draft", "é & 文 <draft", "é &amp; 文</b> <draft"),
 ])
 def test_html_chunk_source_extent(html, content, span):
     text = "# 世界\r\n" + html

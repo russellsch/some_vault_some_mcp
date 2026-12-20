@@ -55,7 +55,10 @@ def _normalized(text):
             parser = _HTMLTextExtractor()
             try:
                 parser.feed(line)
-                parser.close()
+                # HTMLParser.close() drops unfinished tags on some Python versions.
+                pending = parser.getpos()[1]
+                if pending < len(line):
+                    parser.handle_data(line[pending:])
                 runs = parser.parts
             except (AssertionError, ValueError):
                 runs = [(0, line, 0)]
