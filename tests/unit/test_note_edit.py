@@ -63,10 +63,14 @@ async def test_edit_bytes(tmp_path, raw, old, new, options, expected):
     (b"---\nx", "x", "y", {}, "PROTECTED_FRONTMATTER"),
     (b"x---\nx\n---", "x---", "---", {}, "PROTECTED_FRONTMATTER"),
     (b"x", "x", "\ufeffx", {}, "PROTECTED_FRONTMATTER"),
-    (b"---\n" + b"t\n" * 510 + b"---\nx", "x", "y", {}, "PROTECTED_FRONTMATTER"),
-    (b"x" * 100001, "x", "y", {"replace_all": True}, "LIMIT_EXCEEDED"),
-    (b"abcd" * 4096, "a", "x" * 2048, {"replace_all": True}, "LIMIT_EXCEEDED"),
-    (b"x" * (MAX_SOURCE + 1), "x", "y", {}, "LIMIT_EXCEEDED"),
+    pytest.param(b"---\n" + b"t\n" * 510 + b"---\nx", "x", "y", {}, "PROTECTED_FRONTMATTER",
+                 id="frontmatter-line-limit"),
+    pytest.param(b"x" * 100001, "x", "y", {"replace_all": True}, "LIMIT_EXCEEDED",
+                 id="match-count-limit"),
+    pytest.param(b"abcd" * 4096, "a", "x" * 2048, {"replace_all": True}, "LIMIT_EXCEEDED",
+                 id="replacement-size-limit"),
+    pytest.param(b"x" * (MAX_SOURCE + 1), "x", "y", {}, "LIMIT_EXCEEDED",
+                 id="source-size-limit"),
 ])
 async def test_refusals_leave_original(tmp_path, raw, old, new, options, code):
     path = tmp_path / "A.md"
