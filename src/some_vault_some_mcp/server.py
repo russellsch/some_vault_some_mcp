@@ -670,6 +670,14 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("update_canvas_node", "Update any property of an existing canvas node by ID.", update_canvas_node)
 
+    def parse_canvas_ids(value: str) -> list[str]:
+        ids = json.loads(value)
+        if not isinstance(ids, list) or not all(isinstance(item, str) and item.strip() for item in ids):
+            raise ValueError
+        for item in ids:
+            item.encode("utf-8")  # Reject unpaired surrogates before removing anything.
+        return ids
+
     async def remove_canvas_nodes(canvas_path: str, node_ids: str):
         """Remove nodes from a canvas. Auto-cleans dangling edges.
 
@@ -677,9 +685,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         """
         from some_vault_some_mcp.tools.canvas import remove_canvas_nodes as _remove
         try:
-            ids = json.loads(node_ids)
-        except json.JSONDecodeError:
-            return "Error: Invalid JSON in node_ids parameter."
+            ids = parse_canvas_ids(node_ids)
+        except ValueError:
+            return ToolResult(content="node_ids must be a JSON array of non-empty strings.", is_error=True)
         try:
             result = await _remove(vault_path, canvas_path, ids)
             lines = [f"Removed {len(result['removed_nodes'])} node(s)."]
@@ -751,9 +759,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         """
         from some_vault_some_mcp.tools.canvas import remove_canvas_edges as _remove
         try:
-            ids = json.loads(edge_ids)
-        except json.JSONDecodeError:
-            return "Error: Invalid JSON in edge_ids parameter."
+            ids = parse_canvas_ids(edge_ids)
+        except ValueError:
+            return ToolResult(content="edge_ids must be a JSON array of non-empty strings.", is_error=True)
         try:
             result = await _remove(vault_path, canvas_path, ids)
             lines = [f"Removed {len(result['removed'])} edge(s)."]
