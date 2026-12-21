@@ -386,7 +386,7 @@ Read today's or a specific date's daily note using Obsidian's folder and date fo
 
 #### `create_daily_note`
 
-Create a daily note for today or a given date. Fails if one exists. Supports `{{date}}` placeholder in templates.
+Create a daily note for today or a given date. Fails if one exists. Supply at most one of `content` and `template_path`. Empty strings count as supplied. Templates support the `{{date}}` placeholder.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
