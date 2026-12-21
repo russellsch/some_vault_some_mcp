@@ -131,7 +131,7 @@ CLI flags override env vars.
 | `VAULT_SPLIT_SCAN_MAX_FILE_BYTES` | `16777216` | Maximum individual Markdown or Canvas scan size, from 1 to 67108864 bytes. |
 | `VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES` | `536870912` | Aggregate scan limit, from the per-file limit to 4294967296 bytes. |
 | `VAULT_SPLIT_SCAN_MAX_FILES` | `50000` | Scan at most this many Markdown and Canvas files, from 1 to 1000000. |
-| `VAULT_SOFT_DELETE_IS_PERMANENT` | `false` | `true` makes delete_note do hard deletes |
+| `VAULT_SOFT_DELETE_IS_PERMANENT` | `false` | `true` disables trash and requires explicit `permanent=true` |
 | `some_vault_some_mcp_OVERRIDES` | | Path to YAML override file |
 
 ## Docker
@@ -214,10 +214,10 @@ Enumerate vault notes with optional metadata filters. Index-backed fields (tags,
 | `projects` | string[] | `null` | Filter by projects (index-backed) |
 | `status` | string | `null` | Filter by status field (index-backed) |
 | `area` | string | `null` | Filter by area field (index-backed) |
-| `frontmatter_property` | string | `null` | Arbitrary frontmatter key to filter on |
-| `frontmatter_value` | string | `null` | Value to match for `frontmatter_property` (case-insensitive) |
+| `frontmatter_property` | string | `null` | Nonempty key, supplied together with `frontmatter_value` |
+| `frontmatter_value` | string | `null` | Case-insensitive match. An empty string matches an empty string |
 | `include_content` | bool | `false` | Accepted for compatibility. The MCP listing still displays metadata only. |
-| `limit` | int | `50` | Max results to return |
+| `limit` | int | `50` | Positive maximum number of results |
 
 ### Literal lookup and targeted editing
 
@@ -365,7 +365,7 @@ With link updates enabled, the server checks existing link targets before moving
 
 #### `delete_note`
 
-Delete a note. By default the server moves it to `.trash` and uses a unique name on collision. If the filesystem cannot guarantee an exclusive move, the delete fails. Use `permanent=true` for hard deletion.
+Delete a note. By default the server moves it to `.trash` and uses a unique name on collision. If the filesystem cannot guarantee an exclusive move, the delete fails. Use `permanent=true` for irreversible deletion. When `VAULT_SOFT_DELETE_IS_PERMANENT=true`, omitting `permanent` or passing `false` returns an error and leaves the note unchanged.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
@@ -386,7 +386,7 @@ Read today's or a specific date's daily note using Obsidian's folder and date fo
 
 #### `create_daily_note`
 
-Create a daily note for today or a given date. Fails if one exists. Supports `{{date}}` placeholder in templates.
+Create a daily note for today or a given date. Fails if one exists. Supply at most one of `content` and `template_path`. Empty strings count as supplied. Templates support the `{{date}}` placeholder.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
@@ -408,7 +408,7 @@ List all unique tags in the vault with per-note usage counts.
 
 #### `get_backlinks`
 
-Find notes that link to a given note.
+Find notes that link to a given note, with one entry per matching source line.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
@@ -438,7 +438,7 @@ Find wikilinks pointing at notes that don't exist.
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `folder` | string | `null` | Limit scan to a folder |
-| `max_results` | int | `200` | Max broken links to return |
+| `max_results` | int | `200` | Positive occurrence limit. Truncated reports omit totals. Increase this limit for more results. |
 
 #### `get_graph_neighbors`
 
@@ -462,11 +462,16 @@ List all .canvas files in the vault.
 
 #### `read_canvas`
 
-Read canvas structure (nodes + edges).
+Read a summary, or supply one ID to get a JSON object under `node` or `edge` with full text, styles and custom fields.
+If the response contains `next_cursor`, repeat with the same arguments and that cursor until it is null.
+Join the `text` fields without separators before parsing detail JSON. Restart if the report changes.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `path` | string | (required) | Vault-relative path to .canvas file |
+| `node_id` | string | omitted | Node ID from the summary |
+| `edge_id` | string | omitted | Edge ID from the summary |
+| `cursor` | string | omitted | Continuation from the previous page |
 
 #### `create_canvas`
 

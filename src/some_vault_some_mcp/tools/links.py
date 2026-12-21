@@ -6,7 +6,7 @@ from pathlib import Path
 
 from some_vault_some_mcp.core.frontmatter import extract_aliases
 from some_vault_some_mcp.core.paths import resolve_note_path, walk_vault
-from some_vault_some_mcp.core.wikilinks import extract_wikilinks, resolve_wikilink
+from some_vault_some_mcp.core.wikilinks import extract_wikilinks, iter_wikilinks, resolve_wikilink
 
 logger = logging.getLogger(__name__)
 
@@ -27,19 +27,13 @@ def _build_alias_map(all_notes: list[str], contents: dict[str, str]) -> dict[str
     return amap
 
 
-def _find_link_line(lines: list[str], link_target: str) -> tuple[int, str]:
-    """Find the line number (1-indexed) and content of a wikilink."""
-    target_lower = link_target.lower()
-    for i, line in enumerate(lines):
-        ll = line.lower()
-        if f"[[{target_lower}" in ll or f"[[{target_lower}|" in ll:
-            return i + 1, line.strip()
-    # Basename fallback
-    basename = target_lower.split("/")[-1]
-    for i, line in enumerate(lines):
-        if f"[[{basename}" in line.lower():
-            return i + 1, line.strip()
-    return 0, ""
+def _located_links(content: str):
+    line = 1
+    previous = 0
+    for offset, link in iter_wikilinks(content):
+        line += content.count("\n", previous, offset)
+        previous = offset
+        yield line, link
 
 
 def get_backlinks(vault_path: str, path: str) -> list[dict]:
@@ -55,25 +49,16 @@ def get_backlinks(vault_path: str, path: str) -> list[dict]:
         if note == target:
             continue
         content = contents.get(note, "")
-        links = extract_wikilinks(content)
         lines = content.split("\n")
-        for link in links:
+        last_match = None
+        for line, link in _located_links(content):
+            if line == last_match:
+                continue
             target_base = link["target"].split("#")[0].strip()
-            resolved = resolve_wikilink(target_base, note, all_notes, alias_map)
-            if resolved == target:
-                line_num, ctx = _find_link_line(lines, link["target"])
-                results.append({"source": note, "line": line_num, "context": ctx})
-
-    # Deduplicate by source+line
-    seen: set[str] = set()
-    deduped = []
-    for r in results:
-        key = f"{r['source']}:{r['line']}"
-        if key not in seen:
-            seen.add(key)
-            deduped.append(r)
-
-    return deduped
+            if resolve_wikilink(target_base, note, all_notes, alias_map) == target:
+                results.append({"source": note, "line": line, "context": lines[line - 1].strip()})
+                last_match = line
+    return results
 
 
 def get_outlinks(vault_path: str, path: str) -> dict:
@@ -181,24 +166,24 @@ def find_broken_links(
     if folder:
         scan_notes = [n for n in all_notes if n.startswith(folder.rstrip("/") + "/") or n == folder]
 
+    if max_results <= 0:
+        return []
     broken: list[dict] = []
     for note in scan_notes:
-        if len(broken) >= max_results:
-            break
         content = contents.get(note, "")
-        lines = content.split("\n")
-        for link in extract_wikilinks(content):
+        for line_num, link in _located_links(content):
             target_base = link["target"].split("#")[0].strip()
             if not target_base:
                 continue
             resolved = resolve_wikilink(target_base, note, all_notes, alias_map)
             if not resolved:
-                line_num, _ = _find_link_line(lines, link["target"])
                 broken.append({
                     "source_path": note,
                     "target_link": link["target"],
                     "line": line_num,
                 })
+                if len(broken) >= max_results:
+                    return broken
 
     return broken
 

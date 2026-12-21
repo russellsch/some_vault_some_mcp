@@ -5,13 +5,17 @@ import json
 import logging
 import threading
 from functools import wraps
+from typing import Annotated
+
+from pydantic import Field, StrictInt
 
 from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
+from pydantic import StrictBool
 
-from .core.note_source import NoteLimits
+from .core.note_source import EditError, NoteLimits
 from .core.paths import AmbiguousNoteError
-from .editing_tools import register_notes
+from .editing_tools import _OptionalText, register_notes
 
 from some_vault_some_mcp.config import VaultMcpConfig, apply_override
 from some_vault_some_mcp.core.embeddings import EmbeddingProvider
@@ -80,11 +84,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _READ_ONLY = {
         "plan_note_split", "get_note_split_status", "get_note_outline", "get_note_section",
-        "search", "get_note", "get_daily_note", "get_tags", "get_backlinks",
+        "search", "list_notes", "get_note", "get_daily_note", "get_tags", "get_backlinks",
         "get_outlinks", "find_orphans", "find_broken_links", "get_graph_neighbors",
         "vault_index_status", "list_canvases", "read_canvas", "find_in_note",
     }
-    _DESTRUCTIVE = {"apply_note_split", "undo_note_split", "finalize_note_split",
+    _DESTRUCTIVE = {"update_frontmatter", "update_canvas_node", "update_canvas_edge",
+                    "apply_note_split", "undo_note_split", "finalize_note_split",
                     "edit_note", "patch_note", "delete_note", "move_note", "remove_canvas_nodes", "remove_canvas_edges"}
     _IDEMPOTENT = {"update_frontmatter", "update_canvas_node", "update_canvas_edge"}
     names = {}
@@ -114,7 +119,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 f"to the same name."
             )
         names[default_name] = name
-        if default_name not in _READ_ONLY and default_name not in {"vault_reindex", "list_notes"}:
+        if default_name not in _READ_ONLY and default_name != "vault_reindex":
             fn = gated(fn)
         annotations = {
             "readOnlyHint": default_name in _READ_ONLY,
@@ -166,18 +171,21 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         frontmatter_property: str | None = None,
         frontmatter_value: str | None = None,
         include_content: bool = False,
-        limit: int = 50,
+        limit: Annotated[StrictInt, Field(ge=1)] = 50,
     ):
         """Enumerate vault notes with optional metadata filters."""
         if tags or projects or status or area:
             gate_msg = _check_index_gate(gate, "list_notes")
             if gate_msg:
-                return gate_msg + "\nFiltering by tags/projects/status/area requires the index. Use list_notes with a folder filter or get_tags instead."
+                return ToolResult(content=gate_msg, is_error=True)
         from some_vault_some_mcp.tools.read import list_notes as _list_notes
-        results, total = _list_notes(
-            vault_path, db_path, folder, tags, projects, status, area,
-            frontmatter_property, frontmatter_value, include_content, limit,
-        )
+        try:
+            results, total = _list_notes(
+                vault_path, db_path, folder, tags, projects, status, area,
+                frontmatter_property, frontmatter_value, include_content, limit,
+            )
+        except (ValueError, RuntimeError) as exc:
+            return ToolResult(content=str(exc), is_error=True)
         lines = [f"Found {total} note(s){f' (showing first {limit})' if total > limit else ''}:\n"]
         for r in results:
             tags_str = f" [{', '.join(r.tags)}]" if r.tags else ""
@@ -187,7 +195,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg(
         "list_notes",
-        "List and filter vault notes by folder, tags, projects, status, area, or frontmatter.",
+        "List note metadata by folder, tags, projects, status, area, or frontmatter. "
+        "Supply frontmatter_property and frontmatter_value together. An empty value matches an empty string. "
+        "include_content is accepted for compatibility and has no effect.",
         list_notes,
     )
 
@@ -302,22 +312,28 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return f"Error moving note: {e}"
 
-    _reg("move_note", "Move or rename a note. Referencing wikilinks are updated by default. Check the result for any skipped files — do not create redirect stubs at the old path. The .md extension is added automatically. Do not use this to create backups; use delete_note instead (it moves to .trash).", move_note)
+    _reg("move_note", "Move or rename a note. Referencing wikilinks are updated by default. Check the result for any skipped files — do not create redirect stubs at the old path. The .md extension is added automatically.", move_note)
 
-    async def delete_note(path: str, permanent: bool = False):
-        """Delete a note. Default: move to .trash. permanent=True: hard delete."""
+    async def delete_note(path: str, permanent: StrictBool = False):
+        """Delete a note according to the server trash policy."""
         from some_vault_some_mcp.tools.write import delete_note as _delete
+        if config.soft_delete_is_permanent and not permanent:
+            return ToolResult(content="Trash is disabled. Irreversible deletion requires permanent=true.", is_error=True)
         try:
-            effective = permanent or config.soft_delete_is_permanent
-            await _delete(vault_path, path, effective)
-            method = "permanently deleted" if effective else "moved to trash"
+            await _delete(vault_path, path, permanent)
+            method = "permanently deleted" if permanent else "moved to trash"
             return f"Note '{path}' {method}."
         except FileNotFoundError:
             return f"Error: Note not found: {path}"
         except Exception as e:
             return f"Error deleting note: {e}"
 
-    _reg("delete_note", "Delete a note. Moves to .trash by default (restore or empty trashed notes from within Obsidian or the filesystem — no tool lists/restores .trash); set permanent=true for an irreversible hard delete.", delete_note)
+    delete_desc = (
+        "Trash is disabled. Delete a note irreversibly only with permanent=true."
+        if config.soft_delete_is_permanent else
+        "Delete a note. Moves to .trash by default (restore or empty trashed notes from within Obsidian or the filesystem — no tool lists/restores .trash); set permanent=true for an irreversible hard delete."
+    )
+    _reg("delete_note", delete_desc, delete_note)
 
     # ── daily ─────────────────────────────────────────────────────────────
     async def create_daily_note(
@@ -332,10 +348,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             return f"Created daily note at '{path}'."
         except FileExistsError as e:
             return f"Error: {e}"
+        except ValueError as e:
+            return ToolResult(content=f"Error creating daily note: {e}", is_error=True)
         except Exception as e:
             return f"Error creating daily note: {e}"
 
-    _reg("create_daily_note", "Create a daily note for today or a given date. Fails if one exists.", create_daily_note)
+    _reg("create_daily_note", "Create a daily note for today or a given date. Supply at most one of content and template_path. Fails if one exists.", create_daily_note)
 
     # ── tags ──────────────────────────────────────────────────────────────
     def get_tags(sort_by: str = "count"):
@@ -419,13 +437,15 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     def find_broken_links(folder: str | None = None, max_results: int = 200):
         """Find wikilinks pointing at non-existent notes."""
         from some_vault_some_mcp.tools.links import find_broken_links as _broken
-        results = _broken(vault_path, folder, max_results)
+        if max_results <= 0:
+            return ToolResult(content="max_results must be positive", is_error=True)
+        results = _broken(vault_path, folder, max_results + 1)
         if not results:
             scope = f" in folder: {folder}" if folder else ""
             return f"No broken links found{scope}"
         lines = [f"Broken links report{f' (folder: {folder})' if folder else ''}\n"]
         by_source: dict[str, list] = {}
-        for r in results:
+        for r in results[:max_results]:
             by_source.setdefault(r["source_path"], []).append(r)
         for src, items in by_source.items():
             lines.append(f"{src}:")
@@ -433,7 +453,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 line_str = f" (line {item['line']})" if item["line"] > 0 else ""
                 lines.append(f"  - [[{item['target_link']}]]{line_str}")
             lines.append("")
-        lines.append(f"Total: {len(results)} broken link(s) across {len(by_source)} file(s)")
+        if len(results) > max_results:
+            lines.append(f"Truncated: showing the first {max_results} broken link(s). Increase max_results for more.")
+        else:
+            lines.append(f"Total: {len(results)} broken link(s) across {len(by_source)} file(s)")
         return "\n".join(lines)
 
     _reg("find_broken_links", "Find wikilinks pointing at notes that don't exist.", find_broken_links)
@@ -493,7 +516,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             reindex_lock.release()
 
     def run_reindex(path):
-        """Trigger incremental reindex (single file or full vault).
+        """Rebuild the vault or request a targeted update.
 
         Sync def on purpose: the body is entirely blocking (embedding can take
         minutes), so FastMCP runs it in a threadpool instead of on the event
@@ -526,7 +549,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             f"  Duration: {result.duration_seconds}s"
         )
 
-    _reg("vault_reindex", "Trigger incremental reindex for one note or the entire vault.", vault_reindex)
+    _reg("vault_reindex", "Omit path for a full vault rebuild. Supply a vault-relative note path for an incremental update that may upgrade to a full rebuild during recovery or index migration.", vault_reindex)
 
     # ── canvas ────────────────────────────────────────────────────────────
 
@@ -544,12 +567,36 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("list_canvases", "List all .canvas files in the vault.", list_canvases)
 
-    def read_canvas(path: str):
+    def read_canvas(path: str, node_id: _OptionalText = None, edge_id: _OptionalText = None,
+                    cursor: _OptionalText = None):
+        from .core.text_pages import text_page
+
+        try:
+            report = _canvas_report(path, node_id, edge_id)
+            scope = ["read_canvas", path, node_id, edge_id]
+            return ToolResult(content=text_page(report, cursor, limits.response, scope))
+        except EditError as exc:
+            return ToolResult(content=str(exc), is_error=True)
+
+    def _canvas_report(path, node_id, edge_id):
         """Read the structure of a canvas file."""
         from some_vault_some_mcp.tools.canvas import read_canvas as _read
+        from .core.canvas import find_edge, find_node
+        from .core.note_source import json_text
+
+        if node_id is not None and edge_id is not None:
+            raise EditError("INVALID_ARGUMENT", "Specify only one of node_id and edge_id.")
         canvas = _read(vault_path, path)
         if canvas is None:
-            return f"Canvas not found: {path}"
+            raise EditError("NOT_FOUND", "Canvas not found.")
+        if node_id is not None or edge_id is not None:
+            if node_id is not None:
+                kind, item = "node", find_node(canvas, node_id)
+            else:
+                kind, item = "edge", find_edge(canvas, edge_id)
+            if item is None:
+                raise EditError("NOT_FOUND", f"Canvas {kind} not found.")
+            return json_text({kind: item.model_dump(exclude_unset=True)})
         lines = [f"Canvas: {path}"]
         lines.append(f"Nodes: {len(canvas.nodes)} | Edges: {len(canvas.edges)}\n")
         if canvas.nodes:
@@ -566,7 +613,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 lines.append(f"  [{e.id}] {e.fromNode} -> {e.toNode}{lbl}")
         return "\n".join(lines)
 
-    _reg("read_canvas", "Read canvas structure (nodes + edges).", read_canvas)
+    if name := _reg("read_canvas", "Read canvas summary or complete JSON for one node_id or edge_id. "
+                    "Join text pages by repeating with cursor=next_cursor until null.", read_canvas,
+                    output_schema=None):
+        arguments.add(name, read_canvas)
 
     async def create_canvas(path: str, nodes: str | None = None, edges: str | None = None):
         """Create a new canvas file. Fails if it already exists.
@@ -658,6 +708,14 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("update_canvas_node", "Update any property of an existing canvas node by ID.", update_canvas_node)
 
+    def parse_canvas_ids(value: str) -> list[str]:
+        ids = json.loads(value)
+        if not isinstance(ids, list) or not all(isinstance(item, str) and item.strip() for item in ids):
+            raise ValueError
+        for item in ids:
+            item.encode("utf-8")  # Reject unpaired surrogates before removing anything.
+        return ids
+
     async def remove_canvas_nodes(canvas_path: str, node_ids: str):
         """Remove nodes from a canvas. Auto-cleans dangling edges.
 
@@ -665,9 +723,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         """
         from some_vault_some_mcp.tools.canvas import remove_canvas_nodes as _remove
         try:
-            ids = json.loads(node_ids)
-        except json.JSONDecodeError:
-            return "Error: Invalid JSON in node_ids parameter."
+            ids = parse_canvas_ids(node_ids)
+        except ValueError:
+            return ToolResult(content="node_ids must be a JSON array of non-empty strings.", is_error=True)
         try:
             result = await _remove(vault_path, canvas_path, ids)
             lines = [f"Removed {len(result['removed_nodes'])} node(s)."]
@@ -739,9 +797,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         """
         from some_vault_some_mcp.tools.canvas import remove_canvas_edges as _remove
         try:
-            ids = json.loads(edge_ids)
-        except json.JSONDecodeError:
-            return "Error: Invalid JSON in edge_ids parameter."
+            ids = parse_canvas_ids(edge_ids)
+        except ValueError:
+            return ToolResult(content="edge_ids must be a JSON array of non-empty strings.", is_error=True)
         try:
             result = await _remove(vault_path, canvas_path, ids)
             lines = [f"Removed {len(result['removed'])} edge(s)."]

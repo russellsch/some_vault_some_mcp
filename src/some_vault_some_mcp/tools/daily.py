@@ -132,6 +132,8 @@ async def create_daily_note(
 
     Raises FileExistsError if note already exists.
     """
+    if content is not None and template_path is not None:
+        raise ValueError("Provide either content or template_path, not both.")
     rel_path, formatted = _resolve_daily_note_path(vault_path, date)
     # Keep validation adjacent to creation even though _resolve_daily_note_path
     # also validates: config may be changed between computation and write.
