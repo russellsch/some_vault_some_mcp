@@ -13,5 +13,3 @@ async def test_tool_discovery(tmp_path):
         assert tools[name].annotations.idempotent_hint
     help_text = tools["vault_reindex"].description
     assert "Omit path" in help_text and "full" in help_text and "upgrade" in help_text
-    for name in ("create_note", "update_frontmatter", "create_canvas", "remove_canvas_nodes", "remove_canvas_edges"):
-        assert "JSON" in tools[name].description

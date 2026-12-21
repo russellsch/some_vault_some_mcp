@@ -217,7 +217,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return f"Error creating note: {e}"
 
-    _reg("create_note", "Create a new note. Fails if it already exists. Supply frontmatter as a JSON object string. The .md extension is added automatically — do not add .md or other extensions to the path. Never create redirect stubs, backups, or temporary files.", create_note)
+    _reg("create_note", "Create a new note. Fails if it already exists. The .md extension is added automatically — do not add .md or other extensions to the path. Never create redirect stubs, backups, or temporary files.", create_note)
 
     async def append_to_note(path: str, content: str):
         """Append text to end of an existing note."""
@@ -263,7 +263,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return f"Error updating frontmatter: {e}"
 
-    _reg("update_frontmatter", "Supply properties as a JSON object string to merge into YAML frontmatter. Unlisted keys preserved. The .md extension is added automatically.", update_frontmatter)
+    _reg("update_frontmatter", "Merge key-value pairs into YAML frontmatter. Unlisted keys preserved. The .md extension is added automatically.", update_frontmatter)
 
     async def move_note(old_path: str, new_path: str, update_links: bool = True):
         """Move or rename a note, optionally rewriting wikilinks."""
@@ -596,7 +596,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("create_canvas", "Create a new .canvas file with optional nodes and edges, each a JSON array string of objects.", create_canvas)
+    _reg("create_canvas", "Create a new .canvas file with optional initial nodes/edges.", create_canvas)
 
     async def add_canvas_node(
         canvas_path: str,
@@ -677,7 +677,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("remove_canvas_nodes", "Supply node_ids as a JSON array string of node IDs. Auto-removes dangling edges.", remove_canvas_nodes)
+    _reg("remove_canvas_nodes", "Remove nodes by ID. Auto-removes dangling edges.", remove_canvas_nodes)
 
     async def add_canvas_edge(
         canvas_path: str,
@@ -749,7 +749,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("remove_canvas_edges", "Supply edge_ids as a JSON array string of edge IDs.", remove_canvas_edges)
+    _reg("remove_canvas_edges", "Remove edges from a canvas by ID.", remove_canvas_edges)
 
     # ── MCP resources ─────────────────────────────────────────────────────
     @mcp.resource("obsidian://tags")
