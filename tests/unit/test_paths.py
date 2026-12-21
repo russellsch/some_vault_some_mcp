@@ -272,3 +272,8 @@ def test_is_index_excluded_does_not_change_mcp_boundary(tmp_path):
     assert resolve_vault_path(str(vault), ".claude/b.md").endswith(".claude/b.md")
     with pytest.raises(VaultPathError):
         resolve_vault_path(str(vault), ".obsidian/app.json")
+
+
+def test_note_reference_lowercases_the_stem_without_its_extension():
+    assert resolve_note_path("ος", ["ΟΣ.md"]) == "ΟΣ.md"
+    assert resolve_note_path("ος", ["folder/ΟΣ.md"]) == "folder/ΟΣ.md"

@@ -70,8 +70,8 @@ def is_index_excluded(rel: str) -> bool:
 
 
 def discoverable_note_path(rel: str) -> bool:
-    """Whether a Markdown path participates in move-time link rewriting."""
-    return Path(rel).match("*.md") and not is_index_excluded(rel)
+    """Whether a Markdown path matches vault discovery and exclusions."""
+    return rel.lower().endswith(".md") and not is_index_excluded(rel)
 
 
 class VaultPathError(Exception):
@@ -217,10 +217,10 @@ def resolve_note_path(target: str, all_notes: list[str]) -> str | None:
     candidate = ensure_md_extension(target.replace("\\", "/"))
     if candidate in all_notes:
         return candidate
-    key = candidate.lower()
-    matches = [note for note in all_notes if note.lower() == key]
+    key = strip_md_suffix(candidate).lower()
+    matches = [note for note in all_notes if strip_md_suffix(note).lower() == key]
     if not matches and "/" not in key:
-        matches = [note for note in all_notes if note.rsplit("/", 1)[-1].lower() == key]
+        matches = [note for note in all_notes if strip_md_suffix(note.rsplit("/", 1)[-1]).lower() == key]
     if len(matches) > 1:
         examples = ", ".join(sorted(matches)[:3])[:160]
         raise AmbiguousNoteError(f"Ambiguous note. Supply a vault-relative path. Matches include {examples}")

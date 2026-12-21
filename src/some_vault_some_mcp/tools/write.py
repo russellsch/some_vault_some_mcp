@@ -284,7 +284,7 @@ def _move_paths(vault_path):
     # Path.rglob may silently omit unreadable subtrees. A move needs the complete list.
     from some_vault_some_mcp.core.indexer import _scan_vault_complete
 
-    scan = _scan_vault_complete(vault_path, discoverable_only=True)
+    scan = _scan_vault_complete(vault_path)
     if not scan.complete or scan.skipped:
         raise ValueError("Cannot scan all notes for wikilinks. Check access or disable link updates.")
     return sorted(scan.files)

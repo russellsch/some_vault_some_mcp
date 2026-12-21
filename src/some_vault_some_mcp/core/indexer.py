@@ -484,7 +484,7 @@ def _rebuild_fts_index(table, *, strict: bool = False) -> None:
         logger.warning("FTS index rebuild failed: %s", exc)
 
 
-def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False) -> VaultScan:
+def _scan_vault_complete(vault_path: str) -> VaultScan:
     from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded
 
     vault = Path(vault_path)
@@ -506,11 +506,9 @@ def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False) ->
                     if not is_index_excluded(f"{rel}/_"):
                         visit(path, rel)
                     continue
-                if not entry.name.lower().endswith(".md"):
+                if not discoverable_note_path(rel):
                     continue
-                if discoverable_only and not discoverable_note_path(rel):
-                    continue
-                if is_index_excluded(rel) or not path.resolve().is_relative_to(vault_root):
+                if not path.resolve().is_relative_to(vault_root):
                     continue
                 info = entry.stat(follow_symlinks=True)
                 if stat.S_ISREG(info.st_mode):
