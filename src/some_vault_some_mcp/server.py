@@ -79,11 +79,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _READ_ONLY = {
         "plan_note_split", "get_note_split_status", "get_note_outline", "get_note_section",
-        "search", "get_note", "get_daily_note", "get_tags", "get_backlinks",
+        "search", "list_notes", "get_note", "get_daily_note", "get_tags", "get_backlinks",
         "get_outlinks", "find_orphans", "find_broken_links", "get_graph_neighbors",
         "vault_index_status", "list_canvases", "read_canvas", "find_in_note",
     }
-    _DESTRUCTIVE = {"apply_note_split", "undo_note_split", "finalize_note_split",
+    _DESTRUCTIVE = {"update_frontmatter", "update_canvas_node", "update_canvas_edge",
+                    "apply_note_split", "undo_note_split", "finalize_note_split",
                     "edit_note", "patch_note", "delete_note", "move_note", "remove_canvas_nodes", "remove_canvas_edges"}
     _IDEMPOTENT = {"update_frontmatter", "update_canvas_node", "update_canvas_edge"}
     names = {}
@@ -113,7 +114,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 f"to the same name."
             )
         names[default_name] = name
-        if default_name not in _READ_ONLY and default_name not in {"vault_reindex", "list_notes"}:
+        if default_name not in _READ_ONLY and default_name != "vault_reindex":
             fn = gated(fn)
         annotations = {
             "readOnlyHint": default_name in _READ_ONLY,
@@ -216,7 +217,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return f"Error creating note: {e}"
 
-    _reg("create_note", "Create a new note. Fails if it already exists. The .md extension is added automatically — do not add .md or other extensions to the path. Never create redirect stubs, backups, or temporary files.", create_note)
+    _reg("create_note", "Create a new note. Fails if it already exists. Supply frontmatter as a JSON object string. The .md extension is added automatically — do not add .md or other extensions to the path. Never create redirect stubs, backups, or temporary files.", create_note)
 
     async def append_to_note(path: str, content: str):
         """Append text to end of an existing note."""
@@ -262,7 +263,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return f"Error updating frontmatter: {e}"
 
-    _reg("update_frontmatter", "Merge key-value pairs into YAML frontmatter. Unlisted keys preserved. The .md extension is added automatically.", update_frontmatter)
+    _reg("update_frontmatter", "Supply properties as a JSON object string to merge into YAML frontmatter. Unlisted keys preserved. The .md extension is added automatically.", update_frontmatter)
 
     async def move_note(old_path: str, new_path: str, update_links: bool = True):
         """Move or rename a note, optionally rewriting wikilinks."""
@@ -492,7 +493,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             reindex_lock.release()
 
     def run_reindex(path):
-        """Trigger incremental reindex (single file or full vault).
+        """Rebuild the vault or request a targeted update.
 
         Sync def on purpose: the body is entirely blocking (embedding can take
         minutes), so FastMCP runs it in a threadpool instead of on the event
@@ -523,7 +524,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             f"  Duration: {result.duration_seconds}s"
         )
 
-    _reg("vault_reindex", "Trigger incremental reindex for one note or the entire vault.", vault_reindex)
+    _reg("vault_reindex", "Omit path for a full vault rebuild. Supply a vault-relative note path for an incremental update that may upgrade to a full rebuild during recovery or index migration.", vault_reindex)
 
     # ── canvas ────────────────────────────────────────────────────────────
 
@@ -595,7 +596,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("create_canvas", "Create a new .canvas file with optional initial nodes/edges.", create_canvas)
+    _reg("create_canvas", "Create a new .canvas file with optional nodes and edges, each a JSON array string of objects.", create_canvas)
 
     async def add_canvas_node(
         canvas_path: str,
@@ -676,7 +677,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("remove_canvas_nodes", "Remove nodes by ID. Auto-removes dangling edges.", remove_canvas_nodes)
+    _reg("remove_canvas_nodes", "Supply node_ids as a JSON array string of node IDs. Auto-removes dangling edges.", remove_canvas_nodes)
 
     async def add_canvas_edge(
         canvas_path: str,
@@ -748,7 +749,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("remove_canvas_edges", "Remove edges from a canvas by ID.", remove_canvas_edges)
+    _reg("remove_canvas_edges", "Supply edge_ids as a JSON array string of edge IDs.", remove_canvas_edges)
 
     # ── MCP resources ─────────────────────────────────────────────────────
     @mcp.resource("obsidian://tags")
