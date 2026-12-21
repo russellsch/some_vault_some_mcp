@@ -17,7 +17,8 @@ async def test_validate_ids_before_removal(tmp_path, kind):
     tool = f"remove_canvas_{kind}s"
     key = f"{kind}_ids"
     async with Client(build_server(VaultMcpConfig(vault_path=str(tmp_path)), None)) as client:
-        for value in ("[", json.dumps(target), json.dumps({target: True}), "null",
+        for value in ([target, chr(28)], json.dumps([target, chr(28)]),
+                      [], "[]", "[", json.dumps(target), json.dumps({target: True}), "null",
                       json.dumps([target, chr(0xd800)]),
                       json.dumps([target, 1]), json.dumps([target, ""]), json.dumps([target, " "])):
             result = await client.call_tool(tool, {"canvas_path": "board", key: value}, raise_on_error=False)

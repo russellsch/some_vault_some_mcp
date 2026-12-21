@@ -318,7 +318,7 @@ Create a new note. Fails if it already exists.
 |---|---|---|---|
 | `path` | string | (required) | Vault-relative path for the new note |
 | `content` | string | (required) | Note body text |
-| `frontmatter` | string | `null` | JSON string of frontmatter fields, e.g. `'{"title":"My Note","tags":["idea"]}'` |
+| `frontmatter` | object or string | `null` | `{"title":"My Note","tags":["idea"]}` or its JSON-encoded string |
 
 #### `append_to_note`
 
@@ -345,7 +345,7 @@ Merge key-value pairs into YAML frontmatter. Unlisted keys are preserved. Invali
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `path` | string | (required) | Vault-relative path |
-| `properties` | string | (required) | JSON string of key-value pairs, e.g. `'{"status":"done","tags":["review"]}'` |
+| `properties` | object or string | (required) | `{"status":"done"}` or its JSON-encoded string |
 
 #### `move_note`
 
@@ -475,8 +475,10 @@ Create a new .canvas file with optional initial nodes/edges. Fails if it already
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `path` | string | (required) | Vault-relative path for the new canvas |
-| `nodes` | string | `null` | JSON array of node objects, e.g. `'[{"type":"text","text":"Hello"}]'` |
-| `edges` | string | `null` | JSON array of edge objects |
+| `nodes` | array of objects or string | `null` | `[{"type":"text","text":"Hello"}]` or its JSON-encoded string |
+| `edges` | array of objects or string | `null` | `[{"fromNode":"a","toNode":"b"}]` or its JSON-encoded string |
+
+Omit IDs to generate them, or supply non-blank strings. Repair existing blank IDs and their references in the canvas file before using removal tools.
 
 #### `add_canvas_node`
 
@@ -521,7 +523,7 @@ Remove nodes by ID. Auto-removes dangling edges.
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `canvas_path` | string | (required) | Path to the canvas |
-| `node_ids` | string | (required) | JSON array of node ID strings, e.g. `'["id1","id2"]'` |
+| `node_ids` | non-empty array of non-blank strings or string | (required) | `["id1","id2"]` or its JSON-encoded string |
 
 #### `add_canvas_edge`
 
@@ -561,7 +563,7 @@ Remove edges from a canvas by ID.
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `canvas_path` | string | (required) | Path to the canvas |
-| `edge_ids` | string | (required) | JSON array of edge ID strings |
+| `edge_ids` | non-empty array of non-blank strings or string | (required) | `["edge1"]` or its JSON-encoded string |
 
 ### Index management
 

@@ -68,6 +68,11 @@ async def create_canvas(
 
     canvas = CanvasData()
 
+    for items in (nodes, edges):
+        for item in items or ():
+            if "id" in item and (not isinstance(item["id"], str) or not item["id"].strip()):
+                raise ValueError("Canvas IDs must be non-blank strings.")
+
     if nodes:
         for nd in nodes:
             nd.setdefault("id", generate_canvas_id())
