@@ -201,15 +201,19 @@ async def delete_note(vault_path: str, path: str, permanent: bool = False) -> No
 class _ScannedNote:
     path: str
     raw: bytes
-    identity: tuple[int, int, int, int]
+    identity: tuple[int, ...]
 
     @property
     def file_key(self):
         return self.identity[:2] if self.identity[1] else _lock_key(self.path)
 
 
-def _identity(info: os.stat_result, generation: int) -> tuple[int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_ctime_ns, generation
+def _identity(info: os.stat_result, generation: int) -> tuple[int, ...]:
+    # On Windows stat can report creation time and fstat change time as ctime.
+    stamp = info.st_ctime_ns
+    if os.name == "nt":
+        stamp = getattr(info, "st_birthtime_ns", stamp)
+    return info.st_dev, info.st_ino, stamp, info.st_mtime_ns, info.st_size, generation
 
 
 def _scan_note(vault_path: str, rel: str) -> _ScannedNote:
