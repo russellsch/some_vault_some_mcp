@@ -78,3 +78,16 @@ async def test_lookup_continues_with_resolved_path(tmp_path, monkeypatch):
         result = await client.call_tool("find_in_note", args)
         assert json.loads(result.content[0].text)["matches"]
         await client.call_tool("get_note", {"path": "project/task"})
+
+
+async def test_read_and_graph_include_mixed_case_markdown(tmp_path):
+    for folder, name in (("a", "task.md"), ("b", "task.MD")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / name).write_text("nested")
+    async with Client(build_server(VaultMcpConfig(vault_path=str(tmp_path)), None)) as client:
+        for tool in ("get_note", "get_outlinks"):
+            result = await client.call_tool_mcp(tool, {"path": "task"})
+            assert result.is_error and "Ambiguous" in result.content[0].text
+        (tmp_path / "Task.MD").write_text("root")
+        result = await client.call_tool_mcp("get_note", {"path": "task"})
+        assert not result.is_error and "root" in result.content[0].text

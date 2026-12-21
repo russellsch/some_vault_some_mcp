@@ -70,7 +70,7 @@ def is_index_excluded(rel: str) -> bool:
 
 
 def discoverable_note_path(rel: str) -> bool:
-    """Whether a Markdown path matches the vault walk's glob and exclusions."""
+    """Whether a Markdown path participates in move-time link rewriting."""
     return Path(rel).match("*.md") and not is_index_excluded(rel)
 
 
@@ -170,7 +170,7 @@ def walk_vault(vault_path: str) -> list[str]:
     vault = Path(vault_path)
     vault_root = vault.resolve()
     results: list[str] = []
-    for path in vault.rglob("*.md"):
+    for path in vault.rglob("*.[mM][dD]"):
         rel = str(path.relative_to(vault)).replace("\\", "/")
         if is_index_excluded(rel):
             continue
