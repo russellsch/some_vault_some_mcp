@@ -8,6 +8,7 @@ from functools import wraps
 
 from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
+from pydantic import StrictBool
 
 from .core.note_source import NoteLimits
 from .editing_tools import register_notes
@@ -301,22 +302,28 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return f"Error moving note: {e}"
 
-    _reg("move_note", "Move or rename a note. Referencing wikilinks are updated by default. Check the result for any skipped files — do not create redirect stubs at the old path. The .md extension is added automatically. Do not use this to create backups; use delete_note instead (it moves to .trash).", move_note)
+    _reg("move_note", "Move or rename a note. Referencing wikilinks are updated by default. Check the result for any skipped files — do not create redirect stubs at the old path. The .md extension is added automatically.", move_note)
 
-    async def delete_note(path: str, permanent: bool = False):
-        """Delete a note. Default: move to .trash. permanent=True: hard delete."""
+    async def delete_note(path: str, permanent: StrictBool = False):
+        """Delete a note according to the server trash policy."""
         from some_vault_some_mcp.tools.write import delete_note as _delete
+        if config.soft_delete_is_permanent and not permanent:
+            return ToolResult(content="Trash is disabled. Irreversible deletion requires permanent=true.", is_error=True)
         try:
-            effective = permanent or config.soft_delete_is_permanent
-            await _delete(vault_path, path, effective)
-            method = "permanently deleted" if effective else "moved to trash"
+            await _delete(vault_path, path, permanent)
+            method = "permanently deleted" if permanent else "moved to trash"
             return f"Note '{path}' {method}."
         except FileNotFoundError:
             return f"Error: Note not found: {path}"
         except Exception as e:
             return f"Error deleting note: {e}"
 
-    _reg("delete_note", "Delete a note. Moves to .trash by default (restore or empty trashed notes from within Obsidian or the filesystem — no tool lists/restores .trash); set permanent=true for an irreversible hard delete.", delete_note)
+    delete_desc = (
+        "Trash is disabled. Delete a note irreversibly only with permanent=true."
+        if config.soft_delete_is_permanent else
+        "Delete a note. Moves to .trash by default (restore or empty trashed notes from within Obsidian or the filesystem — no tool lists/restores .trash); set permanent=true for an irreversible hard delete."
+    )
+    _reg("delete_note", delete_desc, delete_note)
 
     # ── daily ─────────────────────────────────────────────────────────────
     async def create_daily_note(

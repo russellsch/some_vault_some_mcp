@@ -163,22 +163,6 @@ async def test_delete_note_permanent(vault):
 
 
 @pytest.mark.asyncio
-async def test_delete_note_soft_delete_is_permanent(vault, monkeypatch):
-    """When config forces permanent, soft delete hard-deletes instead of trashing."""
-    monkeypatch.setenv("VAULT_SOFT_DELETE_IS_PERMANENT", "true")
-    from some_vault_some_mcp.config import load_config
-    cfg = load_config()
-    assert cfg.soft_delete_is_permanent is True
-
-    await create_note(vault, "cfg-delete.md", "should be hard deleted")
-    # Simulate what server.py does: override permanent based on config
-    effective = False or cfg.soft_delete_is_permanent
-    await delete_note(vault, "cfg-delete.md", permanent=effective)
-    assert not (Path(vault) / "cfg-delete.md").exists()
-    assert not (Path(vault) / ".trash" / "cfg-delete.md").exists()
-
-
-@pytest.mark.asyncio
 async def test_delete_note_missing_fails(vault):
     with pytest.raises(FileNotFoundError):
         await delete_note(vault, "phantom.md")
