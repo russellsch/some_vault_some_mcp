@@ -1,3 +1,5 @@
+from fastmcp import Client
+
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.tools.links import find_broken_links, get_backlinks
@@ -25,5 +27,6 @@ async def test_one_file_cap_and_exact_total(tmp_path):
     assert "Truncated" in text and "Total:" not in text and "[[C]]" not in text
     complete = await server.call_tool("find_broken_links", {"max_results": 3})
     assert "Total: 3" in complete.content[0].text
-    invalid = await server.call_tool("find_broken_links", {"max_results": 0})
+    async with Client(server) as client:
+        invalid = await client.call_tool_mcp("find_broken_links", {"max_results": 0})
     assert invalid.is_error
