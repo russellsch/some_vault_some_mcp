@@ -300,8 +300,9 @@ def read_page(vault_path, limits, names, *, mode="note", path=None, date=None, c
         mode, formatted, clock = "note", None, None
     reader = "get_daily_note" if mode == "daily" else "get_note"
     tools = [names[key] for key in (reader, "find_in_note") if key in names]
-    if uri and reader not in names:
-        raise EditError("NAVIGATION_DISABLED", "No enabled tool can continue this resource.")
-    return page(note, mode=mode, parsed=parsed, start_byte=start_byte, expected_revision=expected_revision,
+    result = page(note, mode=mode, parsed=parsed, start_byte=start_byte, expected_revision=expected_revision,
                 max_bytes=max_bytes, section_id=section_id, descendants=include_descendants,
                 clock=clock, date=formatted, read_tools=tools, uri=uri)
+    if uri and reader not in names and result["next_cursor"]:
+        raise EditError("NAVIGATION_DISABLED", "No enabled tool can continue this resource.")
+    return result
