@@ -3,6 +3,7 @@
 import errno
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -338,6 +339,45 @@ def test_platform_dispatch_uses_only_native_adapter(monkeypatch, tmp_path, platf
     moves._native_exclusive_move(tmp_path / "a", tmp_path / "b")
 
     assert calls == [(tmp_path / "a", tmp_path / "b")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_move_windows_handle_and_path_timestamps(tmp_path, monkeypatch, changed):
+    source = tmp_path / "source.md"
+    source.write_bytes(b"[[source]]")
+    ref = tmp_path / "ref.md"
+    ref.write_bytes(b"[[source]]")
+
+    def handle_stat(fd):
+        info = os.fstat(fd)
+        # On Windows fstat can report change time where stat reports creation time.
+        return SimpleNamespace(
+            st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
+            st_birthtime_ns=getattr(info, "st_birthtime_ns", info.st_ctime_ns),
+            st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns + 100,
+        )
+
+    monkeypatch.setattr(write, "os", SimpleNamespace(**{**vars(os), "name": "nt", "fstat": handle_stat}))
+    if changed:
+        plan = write._plan_links
+
+        def edit_after_scan(*args):
+            rewrites = plan(*args)
+            stamp = ref.stat().st_mtime_ns + 2_000_000_000
+            ref.write_bytes(b"[[edited]]")
+            os.utime(ref, ns=(stamp, stamp))
+            return rewrites
+
+        monkeypatch.setattr(write, "_plan_links", edit_after_scan)
+        with pytest.raises(ValueError, match="changed during link scan"):
+            await write.move_note(str(tmp_path), "source", "destination")
+        assert source.exists() and not (tmp_path / "destination.md").exists()
+        assert ref.read_bytes() == b"[[edited]]"
+    else:
+        result = await write.move_note(str(tmp_path), "source", "destination")
+        assert not result["failed_referrers"]
+        assert ref.read_bytes() == (tmp_path / "destination.md").read_bytes() == b"[[destination]]"
 
 
 @pytest.mark.asyncio
