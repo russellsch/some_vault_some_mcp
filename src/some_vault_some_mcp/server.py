@@ -117,6 +117,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 f"to the same name."
             )
         names[default_name] = name
+        if getattr(fn, "paged", False):
+            arguments.paged.add(name)
         if default_name not in _READ_ONLY and default_name not in {"vault_reindex", "list_notes"}:
             fn = gated(fn)
         annotations = {

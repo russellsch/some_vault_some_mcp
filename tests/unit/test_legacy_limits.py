@@ -2,6 +2,7 @@ import json
 
 import pytest
 from fastmcp import Client
+from mcp.shared.exceptions import MCPError
 
 from some_vault_some_mcp.config import ToolOverride, VaultMcpConfig
 from some_vault_some_mcp.server import build_server
@@ -34,12 +35,15 @@ async def test_report_pages_on_wire(tmp_path, mode):
         (tmp_path / f"{stem}.md").write_text(f"[[root]] [[missing{i}]] #tag-with-long-name-{i}")
         (tmp_path / f"{stem}.canvas").write_text("{}")
     (tmp_path / "root.md").write_text("[[missing]] " * 50)
-    overrides = {"get_tags": ToolOverride(name="labels")}
+    overrides = {"get_tags": ToolOverride(name="labels"), "list_notes": ToolOverride(name="notes")}
     config = VaultMcpConfig(vault_path=str(tmp_path), max_read_response_bytes=512, tool_overrides=overrides)
     app = build_server(config, None)
     large = build_server(VaultMcpConfig(vault_path=str(tmp_path), tool_overrides=overrides), None)
     async with Client(app, mode=mode) as client:
-        for name in ("list_notes", "labels", "get_backlinks", "get_outlinks", "find_orphans",
+        invalid = await client.call_tool_mcp("notes", {"tags": [4] * 25})
+        assert invalid.is_error
+        assert len(invalid.model_dump_json(by_alias=True, exclude_none=True, exclude_unset=True).encode()) <= 512
+        for name in ("notes", "labels", "get_backlinks", "get_outlinks", "find_orphans",
                      "find_broken_links", "get_graph_neighbors", "list_canvases"):
             args = {"path": "root"} if name.startswith("get_") else {}
             expected = (await large.call_tool(name, args)).content[0].text
@@ -66,5 +70,9 @@ async def test_report_pages_on_wire(tmp_path, mode):
             pieces.append(page["text"])
             if page["next_cursor"] is None:
                 break
+            if len(pieces) == 1:
+                encoded = "".join(f"%{ord(char):02X}" for char in page["next_cursor"])
+                with pytest.raises(MCPError, match="exactly as returned"):
+                    await client.read_resource_mcp(f"obsidian://tags/{encoded}")
             uri = f"obsidian://tags/{page['next_cursor']}"
         assert len(json.loads("".join(pieces))) == 24
