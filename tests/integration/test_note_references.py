@@ -45,7 +45,7 @@ async def test_reference_resolution(tmp_path):
 
 def test_targeted_reindex_handles_missing_notes(tmp_path, monkeypatch):
     (tmp_path / "project").mkdir()
-    (tmp_path / "project/task.md").write_text("body")
+    (tmp_path / "project/task.MD").write_text("body")
     calls = []
 
     def incremental(**kwargs):
@@ -53,6 +53,28 @@ def test_targeted_reindex_handles_missing_notes(tmp_path, monkeypatch):
         return dict(files_indexed=1, chunks_created=1, files_removed=0, files_skipped=0, duration_seconds=0)
 
     monkeypatch.setattr(index, "incremental_index", incremental)
-    for path in ("task", "project/task", "deleted/task", "task.md"):
+    for path in ("task", "project/task", "PROJECT/Task", "deleted/task", "task.md"):
         index.vault_reindex(str(tmp_path), "db", None, path)
-    assert calls == ["project/task.md", "project/task.md", "deleted/task.md", "task.md"]
+    assert calls == ["project/task.MD"] * 3 + ["deleted/task.md", "task.md"]
+    (tmp_path / "Task.MD").write_text("root")
+    index.vault_reindex(str(tmp_path), "db", None, "task")
+    assert calls[-1] == "Task.MD"
+
+
+async def test_lookup_continues_with_resolved_path(tmp_path, monkeypatch):
+    (tmp_path / "project").mkdir()
+    (tmp_path / "project/task.md").write_text("word\n" * 50)
+    async with Client(build_server(VaultMcpConfig(vault_path=str(tmp_path)), None)) as client:
+        args = dict(path="task", query="word", max_bytes=1200)
+        result = await client.call_tool("find_in_note", args)
+        page = json.loads(result.content[0].text)
+        assert page["next_cursor"]
+
+        def fail(*args):
+            raise AssertionError("Literal reads should not walk the vault")
+
+        monkeypatch.setattr("some_vault_some_mcp.core.paths.walk_vault", fail)
+        args.update(path=page["resolved_path"], cursor=page["next_cursor"])
+        result = await client.call_tool("find_in_note", args)
+        assert json.loads(result.content[0].text)["matches"]
+        await client.call_tool("get_note", {"path": "project/task"})

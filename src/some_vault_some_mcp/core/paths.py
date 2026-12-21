@@ -218,8 +218,9 @@ def resolve_note_path(target: str, all_notes: list[str]) -> str | None:
     if candidate in all_notes:
         return candidate
     key = candidate.lower()
-    matches = [note for note in all_notes if note.lower() == key
-               or ("/" not in key and note.rsplit("/", 1)[-1].lower() == key)]
+    matches = [note for note in all_notes if note.lower() == key]
+    if not matches and "/" not in key:
+        matches = [note for note in all_notes if note.rsplit("/", 1)[-1].lower() == key]
     if len(matches) > 1:
         examples = ", ".join(sorted(matches)[:3])[:160]
         raise AmbiguousNoteError(f"Ambiguous note. Supply a vault-relative path. Matches include {examples}")
