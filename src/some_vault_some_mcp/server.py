@@ -10,7 +10,7 @@ from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 
 from .core.note_source import EditError, NoteLimits
-from .editing_tools import register_notes
+from .editing_tools import _OptionalText, register_notes
 
 from some_vault_some_mcp.config import VaultMcpConfig, apply_override
 from some_vault_some_mcp.core.embeddings import EmbeddingProvider
@@ -541,8 +541,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("list_canvases", "List all .canvas files in the vault.", list_canvases)
 
-    def read_canvas(path: str, node_id: str | None = None, edge_id: str | None = None,
-                    cursor: str | None = None):
+    def read_canvas(path: str, node_id: _OptionalText = None, edge_id: _OptionalText = None,
+                    cursor: _OptionalText = None):
         from .core.text_pages import text_page
 
         try:

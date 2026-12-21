@@ -36,3 +36,28 @@ async def test_complete_canvas_details(tmp_path):
     assert "stale" in await read(error=True, edge_id="e", cursor=first)
     path.write_text(json.dumps(dict(nodes=[dict(node, text="changed")])))
     assert "stale" in await read(error=True, node_id="n", cursor=first)
+
+
+async def test_canvas_summary_pages_and_schema(tmp_path):
+    nodes = [dict(id=str(i), type="text", x=i, y=2, width=3, height=4, text="中" * 80) for i in range(8)]
+    (tmp_path / "a.canvas").write_text(json.dumps(dict(nodes=nodes)))
+    server = build_server(VaultMcpConfig(vault_path=str(tmp_path), max_read_response_bytes=512), None)
+    tool = await server.get_tool("read_canvas")
+    for key in ("node_id", "edge_id", "cursor"):
+        assert tool.parameters["properties"][key]["type"] == "string"
+        assert key not in tool.parameters["required"]
+        assert (await server.call_tool("read_canvas", {"path": "a", key: None})).is_error
+    args = {"path": "a"}
+    parts = []
+    for _ in range(30):
+        result = await server.call_tool("read_canvas", args)
+        text = result.content[0].text
+        assert not result.is_error and wire_size(text) <= 512
+        page = json.loads(text)
+        parts.append(page["text"])
+        if page["next_cursor"] is None:
+            break
+        args["cursor"] = page["next_cursor"]
+    lines = ["Canvas: a", "Nodes: 8 | Edges: 0\n", "Nodes:"]
+    lines.extend(f"  [{i}] text ({i},2 3x4) " + "中" * 80 for i in range(8))
+    assert len(parts) > 1 and "".join(parts) == "\n".join(lines)
