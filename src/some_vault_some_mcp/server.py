@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 _Fields = dict | Json[dict]
 _CanvasItems = list[dict] | Json[list[dict]]
-_Ids = list[Annotated[str, Field(pattern=r"\S")]]
+_Ids = Annotated[list[Annotated[str, Field(pattern=r"\S")]], Field(min_length=1)]
 _CanvasIds = _Ids | Json[_Ids]
 
 
@@ -641,7 +641,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("remove_canvas_nodes", "Remove nodes by ID (array of non-blank strings or JSON string). Auto-removes dangling edges.", remove_canvas_nodes)
+    _reg("remove_canvas_nodes", "Remove nodes by ID (non-empty array of non-blank strings or JSON string). Auto-removes dangling edges.", remove_canvas_nodes)
 
     async def add_canvas_edge(
         canvas_path: str,
@@ -705,7 +705,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("remove_canvas_edges", "Remove edges by ID (array of non-blank strings or JSON string).", remove_canvas_edges)
+    _reg("remove_canvas_edges", "Remove edges by ID (non-empty array of non-blank strings or JSON string).", remove_canvas_edges)
 
     # ── MCP resources ─────────────────────────────────────────────────────
     @mcp.resource("obsidian://tags")
