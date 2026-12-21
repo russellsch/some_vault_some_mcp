@@ -471,18 +471,6 @@ def _arrow_schema(dimensions: int):
     ])
 
 
-def _rebuild_fts_index(table, *, strict: bool = False) -> None:
-    if table.count_rows() == 0:
-        return
-    try:
-        table.create_fts_index("content", replace=True)
-        table.search("index-validation", query_type="fts").limit(1).to_pandas()
-    except Exception as exc:
-        if strict:
-            raise RuntimeError(f"FTS index validation failed: {exc}") from exc
-        logger.warning("FTS index rebuild failed: %s", exc)
-
-
 def _scan_vault_complete(vault_path: str) -> VaultScan:
     from some_vault_some_mcp.core.paths import _within_vault, is_index_excluded
 
@@ -601,7 +589,11 @@ def _validate_candidate(table, provider_dims: int) -> None:
                 raise RuntimeError("candidate contains an invalid path or content hash")
             if len(vector) != provider_dims or any(not math.isfinite(float(v)) for v in vector):
                 raise RuntimeError("candidate contains an invalid vector")
-    _rebuild_fts_index(table, strict=True)
+        try:
+            table.create_fts_index("content", replace=True)
+            table.search("index-validation", query_type="fts").limit(1).to_pandas()
+        except Exception as exc:
+            raise RuntimeError(f"FTS index validation failed: {exc}") from exc
 
 
 def _drop_unpublished(db, table_name: str) -> None:
@@ -692,7 +684,7 @@ def full_index(vault_path: str, db_path: str, provider=None, batch_size: int = B
                 final_scan = _scan_vault_complete(vault_path)
                 if not final_scan.complete:
                     raise RuntimeError("Final vault scan incomplete: " + "; ".join(final_scan.errors))
-                _sync_table_to_scan(table, vault_path, final_scan, provider, batch_size, strict=True)
+                _sync_table_to_scan(table, vault_path, final_scan, provider, batch_size)
                 _validate_candidate(table, provider.dimensions)
                 old_paths = set(_indexed_hashes(old_table)) if old_table is not None else set()
                 chunk_count = table.count_rows()
@@ -747,7 +739,7 @@ def _delete_paths(table, paths: set[str]) -> set[str]:
 
 
 def _sync_table_to_scan(table, vault_path: str, scan: VaultScan, provider, batch_size: int,
-                        *, only_files: set[str] | None = None, strict: bool = False) -> dict:
+                        *, only_files: set[str] | None = None) -> dict:
     from some_vault_some_mcp.core.chunker import chunk_markdown
 
     if not scan.complete:
@@ -784,7 +776,6 @@ def _sync_table_to_scan(table, vault_path: str, scan: VaultScan, provider, batch
         records = [record for record in records if record["file_path"] not in failed_delete]
     if records:
         table.add(records)
-    _rebuild_fts_index(table, strict=strict)
     return {"files_indexed": len(processed - failed_delete), "chunks_created": len(records),
             "files_removed": len(deleted - failed_delete),
             "files_skipped": len(skipped) + len(failed_delete)}
@@ -845,7 +836,6 @@ def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: 
                 provider,
                 batch_size,
                 only_files=only_files,
-                strict=True,
             )
             _validate_candidate(table, provider.dimensions)
             publication_attempted = True
