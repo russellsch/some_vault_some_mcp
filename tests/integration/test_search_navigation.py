@@ -245,7 +245,9 @@ async def test_minimum_budget_disabled_advice_and_line_cap(settings):
             if mode == "exact":
                 assert "Line 2: needle" in text or "\\needle" in text
         for invalid in (0, -1, 101):
-            assert "top_k" in await _search(client, "exact", top_k=invalid, budget=512)
+            result = await client.call_tool_mcp("search", dict(query="needle", mode="exact", top_k=invalid))
+            assert result.is_error and "top_k" in result.content[0].text
+            assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
     config.max_read_response_bytes = 12288
     config.disabled_tools.clear()
     note.write_bytes(b"needle\n" * 21)

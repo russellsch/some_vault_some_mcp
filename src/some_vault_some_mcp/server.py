@@ -5,13 +5,11 @@ import json
 import logging
 import threading
 from functools import wraps
-from typing import Annotated
-
-from pydantic import Field, StrictInt
+from typing import Annotated, Literal
 
 from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
-from pydantic import StrictBool
+from pydantic import Field, StrictBool, StrictInt
 
 from .core.note_source import EditError, NoteLimits
 from .editing_tools import _OptionalText, register_notes
@@ -20,6 +18,11 @@ from some_vault_some_mcp.config import VaultMcpConfig, apply_override
 from some_vault_some_mcp.core.embeddings import EmbeddingProvider
 
 logger = logging.getLogger(__name__)
+
+
+_PositiveLimit = Annotated[StrictInt, Field(ge=1)]
+_EdgeSide = Literal["top", "bottom", "left", "right"]
+_EdgeEnd = Literal["none", "arrow"]
 
 
 class IndexGate:
@@ -139,8 +142,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     # ── search ──────────────────────────────────────────────────────────
     def search(
         query: str,
-        mode: str = "hybrid",
-        top_k: int = 10,
+        mode: Literal["hybrid", "semantic", "exact"] = "hybrid",
+        top_k: Annotated[StrictInt, Field(ge=1, le=100)] = 10,
         tags: list[str] | None = None,
         folder: str | None = None,
         case_sensitive: bool = False,
@@ -355,7 +358,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     _reg("create_daily_note", "Create a daily note for today or a given date. Supply at most one of content and template_path. Fails if one exists.", create_daily_note)
 
     # ── tags ──────────────────────────────────────────────────────────────
-    def get_tags(sort_by: str = "count"):
+    def get_tags(sort_by: Literal["count", "name"] = "count"):
         """Enumerate all unique tags with usage counts."""
         from some_vault_some_mcp.tools.tags import get_tags as _get_tags
         tag_list = _get_tags(vault_path, sort_by)
@@ -414,7 +417,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("get_outlinks", "List all outgoing wikilinks from a note. Shows valid and broken links.", get_outlinks)
 
-    def find_orphans(include_outlinks_check: bool = True, max_results: int = 200):
+    def find_orphans(include_outlinks_check: bool = True, max_results: _PositiveLimit = 200):
         """Find notes with no connections."""
         from some_vault_some_mcp.tools.links import find_orphans as _orphans
         result = _orphans(vault_path, include_outlinks_check, max_results)
@@ -433,7 +436,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("find_orphans", "Find disconnected notes — no inbound links, no outbound links, or both.", find_orphans)
 
-    def find_broken_links(folder: str | None = None, max_results: int = 200):
+    def find_broken_links(folder: str | None = None, max_results: _PositiveLimit = 200):
         """Find wikilinks pointing at non-existent notes."""
         from some_vault_some_mcp.tools.links import find_broken_links as _broken
         if max_results <= 0:
@@ -460,10 +463,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("find_broken_links", "Find wikilinks pointing at notes that don't exist.", find_broken_links)
 
-    def get_graph_neighbors(path: str, depth: int = 1, direction: str = "both"):
+    def get_graph_neighbors(path: str, depth: Annotated[StrictInt, Field(ge=1, le=5)] = 1,
+                            direction: Literal["inbound", "outbound", "both"] = "both"):
         """BFS traversal of the wikilink graph."""
         from some_vault_some_mcp.tools.links import get_graph_neighbors as _neighbors
-        depth = max(1, min(depth, 5))  # advertised range is 1–5
         try:
             results = _neighbors(vault_path, path, depth, direction)
         except FileNotFoundError:
@@ -649,7 +652,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     async def add_canvas_node(
         canvas_path: str,
-        node_type: str,
+        node_type: Literal["text", "file", "link", "group"],
         text: str | None = None,
         file: str | None = None,
         url: str | None = None,
@@ -740,10 +743,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         canvas_path: str,
         from_node: str,
         to_node: str,
-        from_side: str | None = None,
-        to_side: str | None = None,
-        from_end: str | None = None,
-        to_end: str | None = None,
+        from_side: _EdgeSide | None = None,
+        to_side: _EdgeSide | None = None,
+        from_end: _EdgeEnd | None = None,
+        to_end: _EdgeEnd | None = None,
         color: str | None = None,
         label: str | None = None,
     ):
@@ -765,10 +768,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     async def update_canvas_edge(
         canvas_path: str,
         edge_id: str,
-        from_side: str | None = None,
-        to_side: str | None = None,
-        from_end: str | None = None,
-        to_end: str | None = None,
+        from_side: _EdgeSide | None = None,
+        to_side: _EdgeSide | None = None,
+        from_end: _EdgeEnd | None = None,
+        to_end: _EdgeEnd | None = None,
         color: str | None = None,
         label: str | None = None,
     ):
