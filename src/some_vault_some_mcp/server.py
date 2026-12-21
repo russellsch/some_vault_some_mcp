@@ -11,6 +11,8 @@ from fastmcp.tools import ToolResult
 
 from .core.note_source import EditError, NoteLimits
 from .editing_tools import _OptionalText, register_notes
+from .core.text_pages import text_page
+from .tools.write import NoteSizeError
 
 from some_vault_some_mcp.config import VaultMcpConfig, apply_override
 from some_vault_some_mcp.core.embeddings import EmbeddingProvider
@@ -106,6 +108,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         if default_name in disabled:
             logger.info(f"Tool '{default_name}' disabled by override file")
             return
+        if getattr(fn, "paged", False):
+            default_desc += " For paged replies, repeat the same call with cursor=next_cursor and join text until null."
         name, desc = apply_override(default_name, default_desc, overrides)
         if name in names.values():
             raise ValueError(
@@ -113,6 +117,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 f"to the same name."
             )
         names[default_name] = name
+        if getattr(fn, "paged", False):
+            arguments.paged.add(name)
         if default_name not in _READ_ONLY and default_name not in {"vault_reindex", "list_notes"}:
             fn = gated(fn)
         annotations = {
@@ -156,6 +162,21 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                     output_schema=None):
         arguments.add(name, search)
 
+    def paged(fn):
+        @wraps(fn)
+        def run(cursor=None, **kwargs):
+            try:
+                report = fn(**kwargs)
+                if isinstance(report, ToolResult):
+                    return report
+                scope = [fn.__name__, sorted(kwargs.items())]
+                return ToolResult(content=text_page(report, cursor, limits.response, scope))
+            except EditError as exc:
+                return ToolResult(content=str(exc), is_error=True)
+        run.paged = True
+        return run
+
+    @paged
     def list_notes(
         folder: str | None = None,
         tags: list[str] | None = None,
@@ -166,6 +187,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         frontmatter_value: str | None = None,
         include_content: bool = False,
         limit: int = 50,
+        cursor: str | None = None,
     ):
         """Enumerate vault notes with optional metadata filters."""
         if tags or projects or status or area:
@@ -207,8 +229,11 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             resolved = await _create_note(
                 vault_path, path, content, fm,
                 config.blocked_path_suffixes, config.blocked_suffix_message,
+                max_source_bytes=limits.source,
             )
             return f"Created note at '{resolved}'."
+        except NoteSizeError as exc:
+            return ToolResult(content=str(exc), is_error=True)
         except ValueError as e:
             return f"Error: {e}"
         except FileExistsError as e:
@@ -222,8 +247,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         """Append text to end of an existing note."""
         from some_vault_some_mcp.tools.write import append_to_note as _append
         try:
-            await _append(vault_path, path, content)
+            await _append(vault_path, path, content, max_source_bytes=limits.source)
             return f"Appended content to '{path}'."
+        except NoteSizeError as exc:
+            return ToolResult(content=str(exc), is_error=True)
         except FileNotFoundError:
             return f"Error: Note not found: {path}"
         except Exception as e:
@@ -235,8 +262,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         """Insert content after frontmatter, before body."""
         from some_vault_some_mcp.tools.write import prepend_to_note as _prepend
         try:
-            await _prepend(vault_path, path, content)
+            await _prepend(vault_path, path, content, max_source_bytes=limits.source)
             return f"Prepended content to '{path}'."
+        except NoteSizeError as exc:
+            return ToolResult(content=str(exc), is_error=True)
         except FileNotFoundError:
             return f"Error: Note not found: {path}"
         except Exception as e:
@@ -255,8 +284,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except json.JSONDecodeError:
             return "Error: Invalid JSON in properties parameter."
         try:
-            count = await update_note_frontmatter(vault_path, path, parsed)
+            count = await update_note_frontmatter(vault_path, path, parsed, max_source_bytes=limits.source)
             return f"Updated frontmatter of '{path}' with {count} properties."
+        except NoteSizeError as exc:
+            return ToolResult(content=str(exc), is_error=True)
         except FileNotFoundError:
             return f"Error: Note not found: {path}"
         except Exception as e:
@@ -274,7 +305,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             except ValueError as e:
                 return f"Error: {e}"
         try:
-            result = await _move(vault_path, old_path, new_path, update_links)
+            result = await _move(vault_path, old_path, new_path, update_links, max_source_bytes=limits.source)
             lines = [f"Moved '{old_path}' to '{new_path}'."]
             if update_links:
                 n_updated = len(result["updated_referrers"])
@@ -296,6 +327,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                         f"left as-is (the alias still resolves): {', '.join(skipped)}"
                     )
             return "\n".join(lines)
+        except NoteSizeError as exc:
+            return ToolResult(content=str(exc), is_error=True)
         except (FileNotFoundError, FileExistsError, ValueError) as e:
             return f"Error: {e}"
         except Exception as e:
@@ -327,8 +360,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         """Create a daily note from optional template."""
         from some_vault_some_mcp.tools.daily import create_daily_note as _create_daily
         try:
-            path = await _create_daily(vault_path, date, content, template_path)
+            path = await _create_daily(vault_path, date, content, template_path, max_source_bytes=limits.source)
             return f"Created daily note at '{path}'."
+        except NoteSizeError as exc:
+            return ToolResult(content=str(exc), is_error=True)
         except FileExistsError as e:
             return f"Error: {e}"
         except Exception as e:
@@ -337,7 +372,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     _reg("create_daily_note", "Create a daily note for today or a given date. Fails if one exists.", create_daily_note)
 
     # ── tags ──────────────────────────────────────────────────────────────
-    def get_tags(sort_by: str = "count"):
+    @paged
+    def get_tags(sort_by: str = "count", cursor: str | None = None):
         """Enumerate all unique tags with usage counts."""
         from some_vault_some_mcp.tools.tags import get_tags as _get_tags
         tag_list = _get_tags(vault_path, sort_by)
@@ -350,7 +386,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     _reg("get_tags", "List all unique tags in the vault with usage counts.", get_tags)
 
     # ── links ─────────────────────────────────────────────────────────────
-    def get_backlinks(path: str):
+    @paged
+    def get_backlinks(path: str, cursor: str | None = None):
         """List notes that link to a given note."""
         from some_vault_some_mcp.tools.links import get_backlinks as _backlinks
         results = _backlinks(vault_path, path)
@@ -365,7 +402,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("get_backlinks", "Find notes that link to a given note.", get_backlinks)
 
-    def get_outlinks(path: str):
+    @paged
+    def get_outlinks(path: str, cursor: str | None = None):
         """List all outgoing wikilinks from a note."""
         from some_vault_some_mcp.tools.links import get_outlinks as _outlinks
         try:
@@ -396,7 +434,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("get_outlinks", "List all outgoing wikilinks from a note. Shows valid and broken links.", get_outlinks)
 
-    def find_orphans(include_outlinks_check: bool = True, max_results: int = 200):
+    @paged
+    def find_orphans(include_outlinks_check: bool = True, max_results: int = 200, cursor: str | None = None):
         """Find notes with no connections."""
         from some_vault_some_mcp.tools.links import find_orphans as _orphans
         result = _orphans(vault_path, include_outlinks_check, max_results)
@@ -415,7 +454,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("find_orphans", "Find disconnected notes — no inbound links, no outbound links, or both.", find_orphans)
 
-    def find_broken_links(folder: str | None = None, max_results: int = 200):
+    @paged
+    def find_broken_links(folder: str | None = None, max_results: int = 200, cursor: str | None = None):
         """Find wikilinks pointing at non-existent notes."""
         from some_vault_some_mcp.tools.links import find_broken_links as _broken
         results = _broken(vault_path, folder, max_results)
@@ -437,7 +477,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("find_broken_links", "Find wikilinks pointing at notes that don't exist.", find_broken_links)
 
-    def get_graph_neighbors(path: str, depth: int = 1, direction: str = "both"):
+    @paged
+    def get_graph_neighbors(path: str, depth: int = 1, direction: str = "both", cursor: str | None = None):
         """BFS traversal of the wikilink graph."""
         from some_vault_some_mcp.tools.links import get_graph_neighbors as _neighbors
         depth = max(1, min(depth, 5))  # advertised range is 1–5
@@ -527,7 +568,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     # ── canvas ────────────────────────────────────────────────────────────
 
-    def list_canvases(folder: str | None = None):
+    @paged
+    def list_canvases(folder: str | None = None, cursor: str | None = None):
         """List all .canvas files in the vault."""
         from some_vault_some_mcp.tools.canvas import list_canvases as _list
         paths = _list(vault_path, folder)
@@ -541,18 +583,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("list_canvases", "List all .canvas files in the vault.", list_canvases)
 
+    @paged
     def read_canvas(path: str, node_id: _OptionalText = None, edge_id: _OptionalText = None,
                     cursor: _OptionalText = None):
-        from .core.text_pages import text_page
-
-        try:
-            report = _canvas_report(path, node_id, edge_id)
-            scope = ["read_canvas", path, node_id, edge_id]
-            return ToolResult(content=text_page(report, cursor, limits.response, scope))
-        except EditError as exc:
-            return ToolResult(content=str(exc), is_error=True)
-
-    def _canvas_report(path, node_id, edge_id):
         """Read the structure of a canvas file."""
         from some_vault_some_mcp.tools.canvas import read_canvas as _read
         from .core.canvas import find_edge, find_node
@@ -587,8 +620,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 lines.append(f"  [{e.id}] {e.fromNode} -> {e.toNode}{lbl}")
         return "\n".join(lines)
 
-    if name := _reg("read_canvas", "Read canvas summary or complete JSON for one node_id or edge_id. "
-                    "Join text pages by repeating with cursor=next_cursor until null.", read_canvas,
+    if name := _reg("read_canvas", "Read canvas summary or complete JSON for one node_id or edge_id.", read_canvas,
                     output_schema=None):
         arguments.add(name, read_canvas)
 
@@ -780,9 +812,17 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     # ── MCP resources ─────────────────────────────────────────────────────
     @mcp.resource("obsidian://tags")
     def resource_tags() -> str:
+        return tag_page(None)
+
+    @mcp.resource("obsidian://tags/{cursor}")
+    def more_tags(cursor: str) -> str:
+        return tag_page(cursor)
+
+    def tag_page(cursor):
         """Tag index with usage counts as JSON."""
         from some_vault_some_mcp.tools.tags import get_tags as _get_tags
         tags = _get_tags(vault_path)
-        return json.dumps(tags)
+        uri = "obsidian://tags" if cursor is None else f"obsidian://tags/{cursor}"
+        return text_page(json.dumps(tags), cursor, limits.response, "tags", uri=uri)
 
     return mcp

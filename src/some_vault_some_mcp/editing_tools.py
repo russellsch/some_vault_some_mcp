@@ -51,6 +51,7 @@ class NoteArguments(Middleware):
         self.budget = budget
         self.schemas = {}
         self.mixed = set()
+        self.paged = set()
 
     def add(self, name, fn):
         if fn.__name__ in ("get_note", "get_daily_note"):
@@ -225,7 +226,7 @@ def _bound_sdk(mcp, middleware, current_uri):
                 return await read(ctx, call_next, params.get("uri"))
             result = await call_next(ctx)
             name = params.get("name")
-            if (name in middleware.schemas and result.get("isError")
+            if ((name in middleware.schemas or name in middleware.paged) and result.get("isError")
                     and len(json_text(result).encode()) > middleware.budget):
                 error = dict(kind="error", code="INVALID_ARGUMENT", message="Check argument names and types.")
                 return wire_result(json_text(error), "error" if name in middleware.mixed else None, is_error=True)
@@ -234,9 +235,16 @@ def _bound_sdk(mcp, middleware, current_uri):
             server_meta.reset(token)
 
     async def read(ctx, call_next, uri):
-        if not isinstance(uri, str) or not (uri.startswith("obsidian://note/") or uri == "obsidian://daily"):
+        if not isinstance(uri, str):
             return await call_next(ctx)
-        error = MCPError(code=-32602, message="Invalid or oversized note resource.")
+        if uri.startswith("obsidian://tags/"):
+            error = MCPError(code=-32602, message="Use the tag cursor exactly as returned.")
+            if any(c in uri for c in "%?#"):
+                raise error
+        elif uri.startswith("obsidian://note/") or uri == "obsidian://daily":
+            error = MCPError(code=-32602, message="Invalid or oversized note resource.")
+        else:
+            return await call_next(ctx)
         nested = uri.startswith("obsidian://note/") and "/" in uri.removeprefix("obsidian://note/")
         if wire_size("", uri=uri) > middleware.budget or nested:
             raise error

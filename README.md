@@ -124,7 +124,7 @@ CLI flags override env vars.
 | `VAULT_API_KEY` | | Enables Bearer token auth on SSE transport (constant-time compare; covers `/sse` and websocket connections) |
 | `VAULT_ALLOW_UNAUTH_SSE` | `false` | `true` exempts the `/sse` GET from auth — only for clients that cannot send an `Authorization` header on the SSE stream (Cursor/Claude Code/Claude Desktop all can, so leave `false`) |
 | `VAULT_ENABLE_NOTE_EDITING` | `false` | Enable `edit_note` and `patch_note`. Lookup is enabled independently. |
-| `VAULT_MAX_READ_RESPONSE_BYTES` | `12288` | UTF-8 byte limit for note pages and resources, lookup, search, targeted edits and split replies. Minimum 512. |
+| `VAULT_MAX_READ_RESPONSE_BYTES` | `12288` | UTF-8 byte limit for note pages, resources, listings, tag and graph reports, canvas reads, lookup, search, targeted edits and split replies. Minimum 512. |
 | `VAULT_MAX_SOURCE_BYTES` | `8388608` | Maximum raw input and output note size. Minimum 1 byte. |
 | `VAULT_ENABLE_NOTE_SPLIT_APPLY` | `false` | Enable split publication only with the grammar setting below. |
 | `VAULT_NOTE_SPLIT_GRAMMAR` | unset | Set `basic-v1` only for a vault that uses the supported syntax. |
@@ -150,6 +150,11 @@ Runs as non-root user (vault:vault, UID 1000). Index data persists in `/opt/data
 To use Ollama instead: `docker run ... -e EMBEDDING_PROVIDER=ollama -e OLLAMA_URL=http://ollama:11434 some-vault-some-mcp`
 
 ## Tools
+
+`list_notes`, `get_tags`, `get_backlinks`, `get_outlinks`, `find_orphans`, `find_broken_links`, `get_graph_neighbors`, `list_canvases` and `read_canvas` accept an optional `cursor`.
+Short reports keep their usual format. Longer reports return JSON with `text` and `next_cursor`.
+Repeat the same call with `cursor` set to `next_cursor` until it is null. Join the text fragments without separators.
+If the report changes, restart without a cursor. Pages respect the original `limit` or `max_results` where applicable.
 
 ### Search
 
@@ -307,6 +312,10 @@ Split writes require a writable Linux x86-64 or ARM64 host with Landlock ABI 3+,
 Pause other editors, sync services and writers with open handles during publication and recovery. The server coordinates its own writers only. For `RECOVERY_BLOCKED_READ_ONLY`, restart with the original writable mount. For `NEEDS_ATTENTION`, stop writers and preserve the vault and `.vault-mcp-transactions/<split_id>/` together. Inspect the journal, independent `backup`, moved original and any quarantined files. Compare them with live files and your external backup before restoring anything manually. Keep divergent copies. Never delete a pending journal to clear an error.
 
 ### Write
+
+`VAULT_MAX_SOURCE_BYTES` applies to the final UTF-8 note, including serialized properties, expanded daily templates and line endings.
+Create, daily create, append, prepend and property updates refuse oversized output before publishing it.
+Append, prepend and property updates also refuse oversized input notes. Moves check the input and output sizes of notes requiring link rewrites before renaming.
 
 Append, prepend and frontmatter updates require valid UTF-8. They preserve the leading byte order mark and unchanged body bytes. New text uses the first line ending in the note, or LF if none exists. Prepend and frontmatter updates refuse unclear YAML boundaries.
 
@@ -587,7 +596,7 @@ when the path is omitted.
 ## MCP resources
 
 - `obsidian://note/{path}` - read a note by path, encoding nested paths as one segment such as `folder%2Fnote.md`
-- `obsidian://tags` - all tags
+- `obsidian://tags` - all tags. For paged results, read `obsidian://tags/{next_cursor}` until the cursor is null and join the text fragments before parsing JSON.
 - `obsidian://daily` - today's daily note
 
 Large resources return the first page. Continue through the first tool in `read_tools` with the returned cursor. A whole-note continuation also requires `resolved_path` as `path`.
