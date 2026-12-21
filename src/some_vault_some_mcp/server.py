@@ -419,7 +419,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         """Find wikilinks pointing at non-existent notes."""
         from some_vault_some_mcp.tools.links import find_broken_links as _broken
         if max_results <= 0:
-            return "max_results must be positive"
+            return ToolResult(content="max_results must be positive", is_error=True)
         results = _broken(vault_path, folder, max_results + 1)
         if not results:
             scope = f" in folder: {folder}" if folder else ""

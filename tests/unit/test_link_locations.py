@@ -25,3 +25,5 @@ async def test_one_file_cap_and_exact_total(tmp_path):
     assert "Truncated" in text and "Total:" not in text and "[[C]]" not in text
     complete = await server.call_tool("find_broken_links", {"max_results": 3})
     assert "Total: 3" in complete.content[0].text
+    invalid = await server.call_tool("find_broken_links", {"max_results": 0})
+    assert invalid.is_error
