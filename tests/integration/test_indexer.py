@@ -31,6 +31,36 @@ def test_full_index_creates_table(tmp_path):
     assert result["files_indexed"] > 0
 
 
+def test_one_fts_build_per_nonempty_generation(tmp_path, monkeypatch):
+    from lancedb.table import LanceTable
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    db_path = str(tmp_path / "db.lance")
+    provider = MockProvider()
+    builds = []
+    create = LanceTable.create_fts_index
+
+    def record_build(table, *args, **kwargs):
+        builds.append(table.name)
+        return create(table, *args, **kwargs)
+
+    monkeypatch.setattr(LanceTable, "create_fts_index", record_build)
+    full_index(str(vault), db_path, provider)
+    assert builds == []
+
+    note = vault / "note.md"
+    note.write_text("original", encoding="utf-8")
+    full_index(str(vault), db_path, provider)
+    note.write_text("revised", encoding="utf-8")
+    incremental_index(str(vault), db_path, provider, single_file=note.name)
+    full_index(str(vault), db_path, Mock3072Provider())
+
+    assert len(builds) == len(set(builds)) == 3
+    table = _get_table(_get_db(db_path))
+    assert table.search("revised", query_type="fts").to_list()[0]["file_path"] == note.name
+
+
 def test_schema_parity_with_fixture(tmp_path):
     """Check that indexed table schema matches the captured schema fixture."""
     db_path = str(tmp_path / "vault.lance")
