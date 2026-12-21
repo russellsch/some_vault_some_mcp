@@ -659,6 +659,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         ids = json.loads(value)
         if not isinstance(ids, list) or not all(isinstance(item, str) and item.strip() for item in ids):
             raise ValueError
+        for item in ids:
+            item.encode("utf-8")  # Reject unpaired surrogates before removing anything.
         return ids
 
     async def remove_canvas_nodes(canvas_path: str, node_ids: str):
