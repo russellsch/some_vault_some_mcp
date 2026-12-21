@@ -9,7 +9,7 @@ from functools import wraps
 from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 
-from .core.note_source import NoteLimits
+from .core.note_source import EditError, NoteLimits
 from .editing_tools import register_notes
 
 from some_vault_some_mcp.config import VaultMcpConfig, apply_override
@@ -545,8 +545,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                     cursor: str | None = None):
         from .core.text_pages import text_page
 
-        report = _canvas_report(path, node_id, edge_id)
-        return ToolResult(content=text_page(report, cursor, limits.response, ["read_canvas", path, node_id, edge_id]))
+        try:
+            report = _canvas_report(path, node_id, edge_id)
+            scope = ["read_canvas", path, node_id, edge_id]
+            return ToolResult(content=text_page(report, cursor, limits.response, scope))
+        except EditError as exc:
+            return ToolResult(content=str(exc), is_error=True)
 
     def _canvas_report(path, node_id, edge_id):
         """Read the structure of a canvas file."""
@@ -555,17 +559,17 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         from .core.note_source import json_text
 
         if node_id is not None and edge_id is not None:
-            return "Specify only one of node_id and edge_id."
+            raise EditError("INVALID_ARGUMENT", "Specify only one of node_id and edge_id.")
         canvas = _read(vault_path, path)
         if canvas is None:
-            return f"Canvas not found: {path}"
+            raise EditError("NOT_FOUND", "Canvas not found.")
         if node_id is not None or edge_id is not None:
             if node_id is not None:
                 kind, item = "node", find_node(canvas, node_id)
             else:
                 kind, item = "edge", find_edge(canvas, edge_id)
             if item is None:
-                return f"Canvas {kind} not found."
+                raise EditError("NOT_FOUND", f"Canvas {kind} not found.")
             return json_text({kind: item.model_dump(exclude_unset=True)})
         lines = [f"Canvas: {path}"]
         lines.append(f"Nodes: {len(canvas.nodes)} | Edges: {len(canvas.edges)}\n")

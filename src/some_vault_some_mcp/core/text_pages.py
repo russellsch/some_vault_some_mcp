@@ -3,7 +3,7 @@
 import hashlib
 import re
 
-from .note_source import fits, json_text, wire_size
+from .note_source import EditError, fits, json_text, wire_size
 
 
 def text_page(text, cursor, budget, scope):
@@ -17,7 +17,7 @@ def text_page(text, cursor, budget, scope):
     if cursor is not None:
         match = re.fullmatch(r"([0-9a-f]{32})\.([1-9][0-9]{0,18})", cursor)
         if not match or match[1] != key or int(match[2]) >= len(text):
-            return "Invalid or stale cursor. Restart without cursor."
+            raise EditError("INVALID_CURSOR", "Invalid or stale cursor. Restart without cursor.")
         start = int(match[2])
 
     def page(end):
@@ -34,5 +34,5 @@ def text_page(text, cursor, budget, scope):
         else:
             high = mid
     if low == start:
-        return "Response budget too small to return a page."
+        raise EditError("LIMIT_EXCEEDED", "Response budget too small to return a page.")
     return json_text(page(low))

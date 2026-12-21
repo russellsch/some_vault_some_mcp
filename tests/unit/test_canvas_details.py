@@ -13,16 +13,17 @@ async def test_complete_canvas_details(tmp_path):
     path.write_text(json.dumps(dict(nodes=[node], edges=[edge])))
     server = build_server(VaultMcpConfig(vault_path=str(tmp_path), max_read_response_bytes=512), None)
 
-    async def read(**args):
+    async def read(error=False, **args):
         result = await server.call_tool("read_canvas", {"path": "a", **args})
+        assert bool(result.is_error) == error
         text = result.content[0].text
         assert wire_size(text) <= 512
         return text
 
     assert "[n] text" in await read()
     assert json.loads(await read(edge_id="e")) == {"edge": edge}
-    assert "only one" in await read(node_id="n", edge_id="e")
-    assert "not found" in await read(node_id="missing")
+    assert "only one" in await read(error=True, node_id="n", edge_id="e")
+    assert "not found" in await read(error=True, node_id="missing")
     page = json.loads(await read(node_id="n"))
     first = page["next_cursor"]
     assert first
@@ -32,6 +33,6 @@ async def test_complete_canvas_details(tmp_path):
         assert page["text"]
         parts.append(page["text"])
     assert json.loads("".join(parts)) == {"node": node}
-    assert "stale" in await read(edge_id="e", cursor=first)
+    assert "stale" in await read(error=True, edge_id="e", cursor=first)
     path.write_text(json.dumps(dict(nodes=[dict(node, text="changed")])))
-    assert "stale" in await read(node_id="n", cursor=first)
+    assert "stale" in await read(error=True, node_id="n", cursor=first)
