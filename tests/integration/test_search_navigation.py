@@ -26,7 +26,7 @@ def settings(tmp_path):
 
 async def _search(client, mode, query="needle", budget=12288, **kwargs):
     result = await client.call_tool_mcp("search", dict(mode=mode, query=query, **kwargs))
-    assert not result.isError and result.structuredContent is None
+    assert not result.is_error and result.structured_content is None
     assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= budget
     return result.content[0].text
 
@@ -310,17 +310,18 @@ async def test_partial_exact_search_warns_without_disclosing_rejected_paths(sett
             assert ("ok.md" in text) == hit
 
 
-async def test_small_budget_prioritizes_hit_and_omits_unusable_line_locator(settings):
+@pytest.mark.parametrize(("mode", "budget"), [("legacy", 512), ("auto", 632)])
+async def test_small_budget_prioritizes_hit_and_omits_unusable_line_locator(settings, mode, budget):
     vault, config = settings
-    config.max_read_response_bytes = 512
+    config.max_read_response_bytes = budget
     note = vault / "test.md"
-    async with Client(build_server(config, None, IndexGate())) as client:
+    async with Client(build_server(config, None, IndexGate()), mode=mode) as client:
         query = "😃" * 64
         note.write_text(query + "word", encoding="utf8")
-        text = await _search(client, "exact", query, 512)
+        text = await _search(client, "exact", query, budget)
         assert "test.md" in text and "😃" in text
         note.write_bytes(b"x" * 400_000 + b"needle")
-        loc, = _locators(await _search(client, "exact", budget=512))
+        loc, = _locators(await _search(client, "exact", budget=budget))
         assert "page_start_byte" not in loc
         assert await _open(client, loc, "match") == b"needle"
 

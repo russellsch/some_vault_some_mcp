@@ -627,16 +627,16 @@ async def test_targeted_edit_over_sse(fixture, request):
     url = request.getfixturevalue(fixture)
     args = {"path": "simple", "old_string": "This is a simple note", "new_string": "Edited note"}
     preview = await _mcp_result(url, "edit_note", {**args, "dry_run": True})
-    assert not preview.isError and preview.structuredContent is None and len(preview.content) == 1
+    assert not preview.is_error and preview.structured_content is None and len(preview.content) == 1
     assert len(preview.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 12288
     plan = json.loads(preview.content[0].text)
     assert plan["kind"] == "preview"
     result = await _mcp_result(url, "edit_note", {**args, "expected_revision": plan["source_revision"]})
     data = json.loads(result.content[0].text)
     if fixture == "mcp_url":
-        assert result.isError and data["code"] == "WRITE_FAILED"
+        assert result.is_error and data["code"] == "WRITE_FAILED"
     else:
-        assert not result.isError and data["result_revision"] == plan["result_revision"]
+        assert not result.is_error and data["result_revision"] == plan["result_revision"]
 
 
 async def test_paged_read_and_lookup_on_writable_mount(mcp_rw_url):
