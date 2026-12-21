@@ -201,7 +201,7 @@ For the next page, copy the returned `resolved_path` and `next_cursor`.
 
 Call `get_note_outline(path)` for `note_outline` pages of `sections`. A section has a revision-local `section_id`, `level`, `own_range`, `hierarchy_end_byte` and line numbers. Very long heading labels can be omitted with `clipped=true`. The optional `preamble` is read-only.
 
-Use the outline’s `resolved_path`, `section_id` and `revision` as the path, ID and `expected_revision` for `get_note_section`. A `note_section` page contains the exact heading and its own content. Set `include_descendants=true` to inspect the full scope of a section edit. For continuation, repeat the path, ID and subtree choice with `cursor` and omit the revision. Use whole-note pages if heading structure is ambiguous.
+Use the outline’s `resolved_path`, `section_id` and `revision` as the path, ID and `expected_revision` for `get_note_section`. A `note_section` page contains the exact heading and its own content. Set `include_descendants=true` to inspect the full scope of a section edit. For continuation, repeat the path, ID and subtree choice with `cursor` and omit the revision. Use whole-note pages if heading structure is ambiguous. Potential HTML blocks outside code fences disable section operations and section hints for that note. Literal lookup and unscoped edits still work. Run a full `vault_reindex` to refresh old search hints after upgrading.
 
 #### `list_notes`
 
@@ -308,6 +308,8 @@ Pause other editors, sync services and writers with open handles during publicat
 
 ### Write
 
+Append, prepend and frontmatter updates require valid UTF-8. They preserve the leading byte order mark and unchanged body bytes. New text uses the first line ending in the note, or LF if none exists. Prepend and frontmatter updates refuse unclear YAML boundaries.
+
 #### `create_note`
 
 Create a new note. Fails if it already exists.
@@ -353,7 +355,7 @@ Filesystems without the platform's native exclusive-rename capability are
 rejected rather than falling back to an overwriting rename. A separately named
 hard-link destination also fails closed because it cannot be removed safely
 under a concurrent destination replacement.
-With link updates enabled, the server rejects destinations that the link resolver cannot identify reliably, such as `new#draft` or a path in an excluded folder. Use `update_links=false` to move without rewriting links. If a destination needs special YAML quoting, the server leaves affected frontmatter referrers unchanged and reports them for manual repair. Check the result for failed rewrites. A changed referrer or reused move destination can leave links that need manual repair.
+With link updates enabled, the server checks existing link targets before moving, including outgoing links in the moved note. It refuses moves that would redirect another note’s links, require a shared path rewrite or depend on an incomplete scan. It rewrites explicit self-links last. The server rejects destinations that the link resolver cannot identify reliably, such as `new#draft` or a path in an excluded folder. Use `update_links=false` to move without rewriting links. Quote wikilinks in YAML, for example `ref: '[[Work]]'`. The server leaves a referrer unchanged and reports it for manual repair if a link could be a YAML list or the destination needs special quoting. Check the result for failed rewrites. A changed referrer or reused move destination can leave links that need manual repair.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
@@ -363,7 +365,7 @@ With link updates enabled, the server rejects destinations that the link resolve
 
 #### `delete_note`
 
-Delete a note. Moves to .trash by default; use permanent for hard delete.
+Delete a note. By default the server moves it to `.trash` and uses a unique name on collision. If the filesystem cannot guarantee an exclusive move, the delete fails. Use `permanent=true` for hard deletion.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|

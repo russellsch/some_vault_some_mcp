@@ -122,6 +122,8 @@ def frontmatter_boundary(content: str) -> tuple[str, int] | None:
     """Return the raw YAML and untrimmed body start, in characters."""
     if not content.startswith("---"):
         return None
+    # Recognize legacy bare CR without moving any character or byte offsets.
+    content = re.sub(r"\r(?!\n)", "\n", content)
     first_newline = content.find("\n")
     if first_newline == -1:
         return None
@@ -147,18 +149,16 @@ def frontmatter_boundary(content: str) -> tuple[str, int] | None:
 
 
 def _scan_frontmatter(content: str) -> tuple[str | None, str]:
-    boundary = frontmatter_boundary(content)
+    text = content.removeprefix("\ufeff")
+    boundary = frontmatter_boundary(text)
     if boundary is None:
         return None, content
     raw, start = boundary
-    return raw, content[start:].lstrip("\n")
+    return raw, text[start:].lstrip("\n")
 
 
 def split_frontmatter(content: str) -> tuple[str | None, str]:
-    """Public accessor for the raw frontmatter text + body (no YAML parsing).
-
-    Used by prepend_to_note to keep the existing frontmatter block byte-for-byte.
-    """
+    """Return the raw frontmatter and display body without parsing YAML."""
     return _scan_frontmatter(content)
 
 
@@ -208,10 +208,13 @@ def update_frontmatter(content: str, updates: dict[str, Any]) -> str:
     and flow/quote style survive. Keys in updates overwrite existing values; all
     other keys and their comments are preserved. Body content is unchanged.
     """
-    raw, body = _scan_frontmatter(content)
-    if raw is None:
-        # No existing frontmatter — create a fresh block from updates.
-        return f"---\n{_rt_dump(dict(updates))}---\n{body}"
+    bom = "\ufeff" if content.startswith("\ufeff") else ""
+    text = content[len(bom):]
+    boundary = frontmatter_boundary(text)
+    if boundary is None:
+        return bom + serialize_frontmatter(updates, text)
+    raw, start = boundary
+    body = text[start:]
     try:
         data = _rt_yaml.load(raw)
     except Exception:
@@ -222,7 +225,7 @@ def update_frontmatter(content: str, updates: dict[str, Any]) -> str:
         raise ValueError("Frontmatter must be a YAML mapping.")
     for key, value in updates.items():
         data[key] = value
-    return f"---\n{_rt_dump(data)}---\n{body}"
+    return f"{bom}---\n{_rt_dump(data)}---\n{body}"
 
 
 def extract_inline_tags(content: str) -> list[str]:

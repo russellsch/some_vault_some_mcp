@@ -82,10 +82,11 @@ def body_offset(raw: bytes) -> int:
     if not raw.startswith(b"---", bom):
         return bom
     text = raw[bom:].decode()
-    if text.partition("\n")[0].rstrip(" \t\r") != "---":
+    if not re.match(r"---[ \t]*(?:[\r\n]|$)", text):
         return bom
     boundary = frontmatter_boundary(text)
-    if boundary is not None:
+    # A YAML document marker before a later thematic break makes writes ambiguous.
+    if boundary is not None and not re.search(r"(?m)^(?:---|\.\.\.)(?=\s|$)", boundary[0]):
         end = len(text[:boundary[1]].encode())
         if end <= MAX_FRONTMATTER_BYTES:
             return bom + end
