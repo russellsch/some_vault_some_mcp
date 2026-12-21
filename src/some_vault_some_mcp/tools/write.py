@@ -249,6 +249,7 @@ async def move_note(
     old_path: str,
     new_path: str,
     update_links: bool = True,
+    *, max_source_bytes: int = MAX_SOURCE,
 ) -> dict:
     """Move/rename a note. Optionally rewrites all referencing wikilinks."""
     resolved_old = ensure_md_extension(old_path)
@@ -301,7 +302,7 @@ async def move_note(
         full_old, full_new, *(resolve_vault_path(vault_path, rel) for rel in fallback)
     )
     async with guard:
-        return await _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback)
+        return await _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback, max_source_bytes)
 
 
 def _move_paths(vault_path):
@@ -413,7 +414,7 @@ def _plan_links(vault_path, scanned, old, new, failed, skipped):
     return rewrites
 
 
-async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback):
+async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback, max_source_bytes):
     scanned = {}
     rewrites = {}
     failed_referrers = []
@@ -443,6 +444,10 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
                     scanned[rel] = _scan_note(vault_path, rel)
                 rewrites.update(_plan_links(vault_path, scanned, resolved_old, resolved_new,
                                             failed_referrers, skipped_alias_referrers))
+
+                for rel, output in rewrites.items():
+                    _check_size(len(scanned[rel].raw), max_source_bytes)
+                    _check_size(len(output), max_source_bytes)
 
             await anyio.to_thread.run_sync(plan)
 

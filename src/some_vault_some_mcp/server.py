@@ -305,7 +305,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             except ValueError as e:
                 return f"Error: {e}"
         try:
-            result = await _move(vault_path, old_path, new_path, update_links)
+            result = await _move(vault_path, old_path, new_path, update_links, max_source_bytes=limits.source)
             lines = [f"Moved '{old_path}' to '{new_path}'."]
             if update_links:
                 n_updated = len(result["updated_referrers"])
@@ -327,6 +327,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                         f"left as-is (the alias still resolves): {', '.join(skipped)}"
                     )
             return "\n".join(lines)
+        except NoteSizeError as exc:
+            return ToolResult(content=str(exc), is_error=True)
         except (FileNotFoundError, FileExistsError, ValueError) as e:
             return f"Error: {e}"
         except Exception as e:

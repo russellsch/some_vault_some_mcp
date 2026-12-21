@@ -315,7 +315,7 @@ Pause other editors, sync services and writers with open handles during publicat
 
 `VAULT_MAX_SOURCE_BYTES` applies to the final UTF-8 note, including serialized properties, expanded daily templates and line endings.
 Create, daily create, append, prepend and property updates refuse oversized output before publishing it.
-Append, prepend and property updates also refuse oversized input notes.
+Append, prepend and property updates also refuse oversized input notes. Moves check the input and output sizes of notes requiring link rewrites before renaming.
 
 Append, prepend and frontmatter updates require valid UTF-8. They preserve the leading byte order mark and unchanged body bytes. New text uses the first line ending in the note, or LF if none exists. Prepend and frontmatter updates refuse unclear YAML boundaries.
 

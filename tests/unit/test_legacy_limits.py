@@ -77,3 +77,14 @@ async def test_report_pages_on_wire(tmp_path, mode):
                         await client.read_resource_mcp(f"obsidian://tags/{suffix}")
             uri = f"obsidian://tags/{page['next_cursor']}"
         assert len(json.loads("".join(pieces))) == 24
+
+
+async def test_move_checks_rewritten_links_before_rename(tmp_path):
+    (tmp_path / "a.md").write_text("body")
+    (tmp_path / "ref.md").write_text("[[a]]")
+    app = build_server(VaultMcpConfig(vault_path=str(tmp_path), max_source_bytes=8), None)
+    result = await app.call_tool("move_note", {"old_path": "a", "new_path": "long-name"})
+    assert result.is_error and "8 bytes" in result.content[0].text
+    assert (tmp_path / "a.md").read_text() == "body"
+    assert not (tmp_path / "long-name.md").exists()
+    assert (tmp_path / "ref.md").read_text() == "[[a]]"
