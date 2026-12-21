@@ -257,7 +257,8 @@ async def remove_canvas_nodes(
         canvas.nodes = [n for n in canvas.nodes if n.id not in actual_remove]
         removed_edges = remove_dangling_edges(canvas, actual_remove)
 
-        await atomic_write(full_path, serialize_canvas(canvas))
+        if actual_remove:
+            await atomic_write(full_path, serialize_canvas(canvas))
         result = {
             "removed_nodes": sorted(actual_remove),
             "removed_edges": removed_edges,
@@ -390,7 +391,8 @@ async def remove_canvas_edges(
 
         canvas.edges = [e for e in canvas.edges if e.id not in actual_remove]
 
-        await atomic_write(full_path, serialize_canvas(canvas))
+        if actual_remove:
+            await atomic_write(full_path, serialize_canvas(canvas))
         result = {
             "removed": sorted(actual_remove),
             "not_found": not_found,

@@ -151,6 +151,8 @@ To use Ollama instead: `docker run ... -e EMBEDDING_PROVIDER=ollama -e OLLAMA_UR
 
 ## Tools
 
+Check MCP `isError` before using a result. Server-reported tool failures return a JSON text item with `kind: "error"`, a stable `code`, and a human-readable `message`. Empty searches and link lists succeed. Canvas removals report missing IDs alongside successful removals and fail if none of the requested IDs exist.
+
 ### Search
 
 #### `search`

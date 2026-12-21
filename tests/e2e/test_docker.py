@@ -244,7 +244,9 @@ class TestCanvasReadOnly:
         assert "edge1aaa00000000" in text
 
     async def test_read_canvas_not_found(self, mcp_url):
-        text = await _mcp_call(mcp_url, "read_canvas", {"path": "nope.canvas"})
+        result = await _mcp_result(mcp_url, "read_canvas", {"path": "nope.canvas"})
+        assert result.is_error
+        text = result.content[0].text
         assert "not found" in text.lower()
 
 
@@ -293,10 +295,12 @@ class TestWriteTools:
             "path": "dup-note.md",
             "content": "first",
         })
-        text = await _mcp_call(mcp_rw_url, "create_note", {
+        result = await _mcp_result(mcp_rw_url, "create_note", {
             "path": "dup-note.md",
             "content": "second",
         })
+        assert result.is_error
+        text = result.content[0].text
         assert "error" in text.lower() or "exists" in text.lower()
 
     async def test_append_to_note(self, mcp_rw_url):
@@ -387,10 +391,12 @@ class TestWriteTools:
         assert "Moving this" in text
 
     async def test_append_to_missing_note_fails(self, mcp_rw_url):
-        text = await _mcp_call(mcp_rw_url, "append_to_note", {
+        result = await _mcp_result(mcp_rw_url, "append_to_note", {
             "path": "no-such-note.md",
             "content": "whatever",
         })
+        assert result.is_error
+        text = result.content[0].text
         assert "error" in text.lower() or "not found" in text.lower()
 
 
@@ -414,7 +420,9 @@ class TestCanvasWrite:
 
     async def test_create_canvas_duplicate_fails(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_canvas", {"path": "dup.canvas"})
-        text = await _mcp_call(mcp_rw_url, "create_canvas", {"path": "dup.canvas"})
+        result = await _mcp_result(mcp_rw_url, "create_canvas", {"path": "dup.canvas"})
+        assert result.is_error
+        text = result.content[0].text
         assert "error" in text.lower() or "exists" in text.lower()
 
     async def test_add_and_update_canvas_node(self, mcp_rw_url):
@@ -528,10 +536,12 @@ class TestDailyWrite:
             "date": "2099-01-01",
             "content": "First.",
         })
-        text = await _mcp_call(mcp_rw_url, "create_daily_note", {
+        result = await _mcp_result(mcp_rw_url, "create_daily_note", {
             "date": "2099-01-01",
             "content": "Second.",
         })
+        assert result.is_error
+        text = result.content[0].text
         assert "error" in text.lower() or "exists" in text.lower()
 
 

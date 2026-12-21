@@ -48,7 +48,7 @@ def get_backlinks(vault_path: str, path: str) -> list[dict]:
     alias_map = _build_alias_map(all_notes, contents)
     target = resolve_note_path(path, all_notes)
     if target is None:
-        return []
+        raise FileNotFoundError(f"Note not found: {path}")
 
     results = []
     for note in all_notes:

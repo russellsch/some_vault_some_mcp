@@ -24,9 +24,9 @@ def settings(tmp_path):
     return vault, VaultMcpConfig(vault_path=str(vault), db_path=str(tmp_path / "db"))
 
 
-async def _search(client, mode, query="needle", budget=12288, **kwargs):
+async def _search(client, mode, query="needle", budget=12288, *, error=False, **kwargs):
     result = await client.call_tool_mcp("search", dict(mode=mode, query=query, **kwargs))
-    assert not result.is_error and result.structured_content is None
+    assert result.is_error == error and result.structured_content is None
     assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= budget
     return result.content[0].text
 
@@ -151,7 +151,7 @@ async def test_legacy_active_during_failed_migration_and_previous_fallback(setti
                 assert await asyncio.to_thread(entered.wait, 10)
                 await check(client)
                 result = await client.call_tool_mcp("vault_reindex", {})
-                assert "already being built" in result.content[0].text
+                assert result.is_error and "already being built" in result.content[0].text
             finally:
                 resume.set()
                 with pytest.raises(RuntimeError, match="injected"):
@@ -183,7 +183,7 @@ async def test_missing_or_changed_identity_requires_fresh_vectors(settings, monk
             patch.setattr(provider, "embed_query", lambda *_: pytest.fail("incompatible vectors"))
             async with Client(build_server(config, provider)) as client:
                 for mode in ("semantic", "hybrid"):
-                    assert "compatible" in await _search(client, mode)
+                    assert "compatible" in await _search(client, mode, error=True)
                 assert "live.md" in await _search(client, "exact")
         result = indexer.incremental_index(str(vault), db, provider, single_file="unrelated.md")
         assert result["files_indexed"] == 1
@@ -245,7 +245,7 @@ async def test_minimum_budget_disabled_advice_and_line_cap(settings):
             if mode == "exact":
                 assert "Line 2: needle" in text or "\\needle" in text
         for invalid in (0, -1, 101):
-            assert "top_k" in await _search(client, "exact", top_k=invalid, budget=512)
+            assert "top_k" in await _search(client, "exact", top_k=invalid, budget=512, error=True)
     config.max_read_response_bytes = 12288
     config.disabled_tools.clear()
     note.write_bytes(b"needle\n" * 21)
@@ -361,4 +361,4 @@ async def test_index_identity_changes_during_query(settings, monkeypatch, mode):
 
     monkeypatch.setattr(provider, "embed_query", publish_during_query)
     async with Client(build_server(config, provider)) as client:
-        assert "No compatible search index" in await _search(client, mode)
+        assert "No compatible search index" in await _search(client, mode, error=True)

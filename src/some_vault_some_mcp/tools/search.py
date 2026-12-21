@@ -318,14 +318,14 @@ def _format_results(results, mode, top_k, limits, lookup_name, skipped):
 
 
 def search_text(query, mode, top_k, tags, folder, case_sensitive, *, vault_path, db_path,
-                provider, limits, reader_name, lookup_name, gate_message=None):
-    """Return one bounded text item, including on provider and index failures."""
+                provider, limits, reader_name, lookup_name, indexing=False):
+    """Return bounded search text or raise a coded error for the MCP handler."""
     if mode not in ("hybrid", "semantic", "exact"):
-        return "Unknown mode. Use 'hybrid', 'semantic', or 'exact'."
+        raise EditError("INVALID_ARGUMENT", "Unknown mode. Use 'hybrid', 'semantic', or 'exact'.")
     if type(top_k) is not int or not 1 <= top_k <= 100:
-        return "top_k must be an integer from 1 to 100."
+        raise EditError("INVALID_ARGUMENT", "top_k must be an integer from 1 to 100.")
     if not query:
-        return "Supply a nonempty search query."
+        raise EditError("INVALID_ARGUMENT", "Supply a nonempty search query.")
     try:
         if mode == "exact":
             results, skipped = _exact_search(query, vault_path, top_k + 1, folder, case_sensitive,
@@ -336,12 +336,14 @@ def search_text(query, mode, top_k, tags, folder, case_sensitive, *, vault_path,
                 results, skipped = _ranked(query, db_path, provider, top_k + 1, tags, folder, vault_path,
                                            limits, bool(reader_name), mode == "hybrid")
             if results is None:
-                if gate_message and "being built" in gate_message:
-                    return "The search index is being built. Use mode='exact' while waiting."
-                return "No compatible search index is available. Use mode='exact' or rebuild the index."
+                if indexing:
+                    raise EditError("INDEX_UNAVAILABLE", "The search index is being built. Use mode='exact' while waiting.")
+                raise EditError("INDEX_UNAVAILABLE", "No compatible search index is available. Use mode='exact' or rebuild the index.")
         return _format_results(results, mode, top_k, limits, lookup_name, skipped)
+    except EditError:
+        raise
     except EmbeddingError:
-        return "Embedding provider error. Use mode='exact' or retry later."
+        raise EditError("EMBEDDING_FAILED", "Embedding provider error. Use mode='exact' or retry later.")
     except Exception:
         logger.exception("Search failed")
-        return "Search failed. Check the vault and index configuration."
+        raise EditError("SEARCH_FAILED", "Search failed. Check the vault and index configuration.")
