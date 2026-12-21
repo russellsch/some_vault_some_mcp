@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -483,8 +484,8 @@ def _rebuild_fts_index(table, *, strict: bool = False) -> None:
         logger.warning("FTS index rebuild failed: %s", exc)
 
 
-def _scan_vault_complete(vault_path: str) -> VaultScan:
-    from some_vault_some_mcp.core.paths import _within_vault, is_index_excluded
+def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False) -> VaultScan:
+    from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded
 
     vault = Path(vault_path)
     vault_root = vault.resolve()
@@ -507,11 +508,14 @@ def _scan_vault_complete(vault_path: str) -> VaultScan:
                     continue
                 if not entry.name.lower().endswith(".md"):
                     continue
-                if is_index_excluded(rel) or not _within_vault(path, vault_root):
+                if discoverable_only and not discoverable_note_path(rel):
                     continue
-                stat = entry.stat(follow_symlinks=True)
-                result.files[rel] = ScannedFile(rel, stat.st_mtime)
-            except OSError as exc:
+                if is_index_excluded(rel) or not path.resolve().is_relative_to(vault_root):
+                    continue
+                info = entry.stat(follow_symlinks=True)
+                if stat.S_ISREG(info.st_mode):
+                    result.files[rel] = ScannedFile(rel, info.st_mtime)
+            except (OSError, RuntimeError) as exc:
                 result.skipped.add(rel)
                 result.errors.append(f"{rel}: {exc}")
 

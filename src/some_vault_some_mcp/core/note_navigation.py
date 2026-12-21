@@ -8,6 +8,8 @@ from bisect import bisect_right
 from collections.abc import Iterator
 from typing import NamedTuple
 
+from markdown_it.rules_block.html_block import HTML_SEQUENCES
+
 from .note_source import MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, NoteLimits, Snapshot, fits, json_text, read_snapshot, wire_size
 
 
@@ -27,7 +29,7 @@ class _Heading(NamedTuple):
 _BREAK = re.compile(rb"\r\n?|\n")
 _ATX = re.compile(rb" {0,3}(#{1,6})(?=[ \t]|$)")
 _FENCE = re.compile(rb"([ \t]*)(`{3,}|~{3,})")
-_CONTAINER = re.compile(rb"(?:[ \t]*(?:>|[-+*][ \t]|[0-9]+[.)][ \t]))+[ \t]*(?:`{3}|~{3})")
+_CONTAINER = re.compile(rb"(?:[ \t]*(?:>|[-+*][ \t]|[0-9]+[.)][ \t]))+[ \t]*")
 _LIST = re.compile(rb" {0,3}(?:[-+*]|[0-9]+[.)])(?:[ \t]|$)")
 
 
@@ -65,8 +67,15 @@ def _headings(snapshot: Snapshot) -> Iterator[_Heading]:
             continue
         if fence:
             continue
-        if _CONTAINER.match(text):
+        container = _CONTAINER.match(text)
+        candidate = text[container.end():] if container else text.lstrip(b" \t")
+        if container and candidate.startswith((b"```", b"~~~")):
             raise _unsupported()
+        # A block can hide apparent headings and fences. Never assign it section IDs.
+        if candidate.startswith(b"<"):
+            line_text = candidate.decode().replace("\0", "\ufffd")  # MarkdownIt normalizes NUL.
+            if any(opener.match(line_text) for opener, _, _ in HTML_SEQUENCES):
+                raise _unsupported()
         if paragraph and re.fullmatch(rb" {0,3}(?:=+|-+)[ \t]*", text):
             raise _unsupported()
         if _LIST.match(text):

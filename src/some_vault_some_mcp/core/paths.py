@@ -174,9 +174,11 @@ def walk_vault(vault_path: str) -> list[str]:
         rel = str(path.relative_to(vault)).replace("\\", "/")
         if is_index_excluded(rel):
             continue
-        if not _within_vault(path, vault_root):
+        try:
+            if _within_vault(path, vault_root) and path.is_file():
+                results.append(rel)
+        except OSError:
             continue
-        results.append(rel)
     return sorted(results)
 
 
