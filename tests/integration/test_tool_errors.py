@@ -81,6 +81,10 @@ async def test_provider_and_reindex_failures(tmp_path, monkeypatch):
             assert result.is_error and json.loads(result.content[0].text)["code"] == code
             assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
         assert not gate.is_ready
+        result = await client.call_tool_mcp("list_notes", {"tags": ["test"]})
+        assert result.is_error and "initial indexing failed" in result.content[0].text
+        result = await client.call_tool_mcp("vault_reindex", {})
+        assert result.is_error and json.loads(result.content[0].text)["code"] == "REINDEX_FAILED"
 
 
 async def test_canvas_io_errors(tmp_path, monkeypatch):

@@ -75,7 +75,7 @@ def _check_index_gate(gate: "IndexGate | None", tool_name: str) -> str | None:
     """Return an error message if the index is unavailable, else None."""
     if gate is None or gate.is_ready:
         return None
-    if gate.error:
+    if gate.error is not None:
         return (
             f"Tool '{tool_name}' is unavailable: initial indexing failed.\n"
             f"Error: {gate.error}\n"
@@ -477,7 +477,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         status = _status(vault_path, db_path, provider.dimensions)
         index_state = "READY"
         if gate is not None and not gate.is_ready:
-            index_state = "FAILED: " + (gate.error or "unknown error") if gate.error else "INDEXING"
+            index_state = "FAILED: " + (gate.error or "unknown error") if gate.error is not None else "INDEXING"
         return (
             f"Vault Index Status:\n"
             f"  Status: {index_state}\n"
