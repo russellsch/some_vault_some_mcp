@@ -635,3 +635,18 @@ async def test_move_respects_root_note_with_uppercase_extension(tmp_path):
     assert links.get_outlinks(str(tmp_path), "ref")["valid"][0]["resolved_path"] == "old.MD"
     await write.move_note(str(tmp_path), "project/old.md", "new.md")
     assert referrer.read_text() == "[[old]]"
+
+
+async def test_move_refuses_case_colliding_source_before_rewriting(tmp_path):
+    (tmp_path / "Task.MD").write_text("upper")
+    if (tmp_path / "Task.md").exists():
+        pytest.skip("requires case-sensitive filenames")
+    (tmp_path / "Task.md").write_text("lower")
+    referrer = tmp_path / "ref.md"
+    referrer.write_text("[[Task.md]]")
+    with pytest.raises(ValueError, match="source"):
+        await write.move_note(str(tmp_path), "Task.MD", "Archive.md")
+    assert referrer.read_text() == "[[Task.md]]"
+    assert (tmp_path / "Task.MD").read_text() == "upper"
+    assert not (tmp_path / "Archive.md").exists()
+    assert links.get_outlinks(str(tmp_path), "ref")["valid"][0]["resolved_path"] == "Task.md"

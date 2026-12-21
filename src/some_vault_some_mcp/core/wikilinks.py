@@ -98,6 +98,10 @@ def resolve_wikilink(
     if not clean:
         return None
 
+    literal = clean if clean.lower().endswith(".md") else clean + ".md"
+    if literal in all_note_paths:
+        return literal
+
     # Strip .md extension for comparison
     norm = clean
     if norm.lower().endswith(".md"):
