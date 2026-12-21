@@ -566,7 +566,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except FileExistsError as e:
             return f"Error: {e}"
         except (ValueError, FileNotFoundError) as e:
-            return f"Error: {e}"
+            return ToolResult(content=f"Error: {e}", is_error=True)
 
     _reg("create_canvas", "Create a new .canvas file with optional nodes and edges (arrays of objects or JSON strings).", create_canvas)
 
