@@ -28,6 +28,7 @@ async def test_failures_and_empty_results_over_mcp(tmp_path):
         ):
             result = await client.call_tool_mcp(name, args)
             assert result.is_error, name
+            assert len(result.model_dump_json(by_alias=True, exclude_none=True, exclude_unset=True).encode()) <= 512, name
             data = json.loads(result.content[0].text)
             assert data["kind"] == "error" and data["code"] == code and data["message"], name
 

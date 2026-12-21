@@ -197,7 +197,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         if tags or projects or status or area:
             gate_msg = _check_index_gate(gate, "list_notes")
             if gate_msg:
-                return _error("INDEX_UNAVAILABLE", gate_msg + "\nFiltering by tags/projects/status/area requires the index. Use list_notes with a folder filter or get_tags instead.")
+                return _error("INDEX_UNAVAILABLE", gate_msg)
         from some_vault_some_mcp.tools.read import list_notes as _list_notes
         results, total = _list_notes(
             vault_path, db_path, folder, tags, projects, status, area,
