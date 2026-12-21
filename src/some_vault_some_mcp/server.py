@@ -5,6 +5,9 @@ import json
 import logging
 import threading
 from functools import wraps
+from typing import Annotated
+
+from pydantic import Field, StrictInt
 
 from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
@@ -165,18 +168,21 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         frontmatter_property: str | None = None,
         frontmatter_value: str | None = None,
         include_content: bool = False,
-        limit: int = 50,
+        limit: Annotated[StrictInt, Field(ge=1)] = 50,
     ):
         """Enumerate vault notes with optional metadata filters."""
         if tags or projects or status or area:
             gate_msg = _check_index_gate(gate, "list_notes")
             if gate_msg:
-                return gate_msg + "\nFiltering by tags/projects/status/area requires the index. Use list_notes with a folder filter or get_tags instead."
+                return ToolResult(content=gate_msg, is_error=True)
         from some_vault_some_mcp.tools.read import list_notes as _list_notes
-        results, total = _list_notes(
-            vault_path, db_path, folder, tags, projects, status, area,
-            frontmatter_property, frontmatter_value, include_content, limit,
-        )
+        try:
+            results, total = _list_notes(
+                vault_path, db_path, folder, tags, projects, status, area,
+                frontmatter_property, frontmatter_value, include_content, limit,
+            )
+        except (ValueError, RuntimeError) as exc:
+            return ToolResult(content=str(exc), is_error=True)
         lines = [f"Found {total} note(s){f' (showing first {limit})' if total > limit else ''}:\n"]
         for r in results:
             tags_str = f" [{', '.join(r.tags)}]" if r.tags else ""
@@ -186,7 +192,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg(
         "list_notes",
-        "List and filter vault notes by folder, tags, projects, status, area, or frontmatter.",
+        "List note metadata by folder, tags, projects, status, area, or frontmatter. "
+        "Supply frontmatter_property and frontmatter_value together. An empty value matches an empty string. "
+        "include_content is accepted for compatibility and has no effect.",
         list_notes,
     )
 
