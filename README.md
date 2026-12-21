@@ -131,7 +131,7 @@ CLI flags override env vars.
 | `VAULT_SPLIT_SCAN_MAX_FILE_BYTES` | `16777216` | Maximum individual Markdown or Canvas scan size, from 1 to 67108864 bytes. |
 | `VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES` | `536870912` | Aggregate scan limit, from the per-file limit to 4294967296 bytes. |
 | `VAULT_SPLIT_SCAN_MAX_FILES` | `50000` | Scan at most this many Markdown and Canvas files, from 1 to 1000000. |
-| `VAULT_SOFT_DELETE_IS_PERMANENT` | `false` | `true` makes delete_note do hard deletes |
+| `VAULT_SOFT_DELETE_IS_PERMANENT` | `false` | `true` disables trash and requires explicit `permanent=true` |
 | `some_vault_some_mcp_OVERRIDES` | | Path to YAML override file |
 
 ## Docker
@@ -365,7 +365,7 @@ With link updates enabled, the server checks existing link targets before moving
 
 #### `delete_note`
 
-Delete a note. By default the server moves it to `.trash` and uses a unique name on collision. If the filesystem cannot guarantee an exclusive move, the delete fails. Use `permanent=true` for hard deletion.
+Delete a note. By default the server moves it to `.trash` and uses a unique name on collision. If the filesystem cannot guarantee an exclusive move, the delete fails. Use `permanent=true` for irreversible deletion. When `VAULT_SOFT_DELETE_IS_PERMANENT=true`, omitting `permanent` or passing `false` returns an error and leaves the note unchanged.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
