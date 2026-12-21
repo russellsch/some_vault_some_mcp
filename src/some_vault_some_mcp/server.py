@@ -10,6 +10,7 @@ from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 
 from .core.note_source import NoteLimits
+from .core.paths import AmbiguousNoteError
 from .editing_tools import register_notes
 
 from some_vault_some_mcp.config import VaultMcpConfig, apply_override
@@ -505,6 +506,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         from some_vault_some_mcp.tools.index import vault_reindex as _reindex
         try:
             result = _reindex(vault_path, db_path, provider, single_file=path)
+        except AmbiguousNoteError as exc:
+            return ToolResult(content=str(exc), is_error=True)
         except Exception as e:
             # A failed compatible generation rebuild leaves the prior active
             # table queryable. Only fail the gate when no active table remains.

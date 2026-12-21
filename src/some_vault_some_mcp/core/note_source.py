@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .frontmatter import MAX_FRONTMATTER_BYTES, frontmatter_boundary
-from .paths import VaultPathError, ensure_md_extension, resolve_vault_path
+from .paths import AmbiguousNoteError, VaultPathError, ensure_md_extension, resolve_note_reference, resolve_vault_path
 
 MAX_SOURCE = 8 * 1024 * 1024
 MAX_ARGUMENT_BYTES = 8 * 1024 * 1024
@@ -102,6 +102,22 @@ class Snapshot:
     editable: bool
     identity: tuple[int, int, int]
     limits: NoteLimits = NoteLimits()
+
+
+def resolve_read_path(vault_path: str, path: str) -> str:
+    """Resolve an initial read only. Bound reads and edits use exact paths."""
+    if (not path or len(path) > 4096 or path.startswith(("/", "\\"))
+            or ".." in path.replace("\\", "/").split("/") or path[1:2] == ":"):
+        raise EditError("INVALID_PATH", "Use a vault-relative note path.")
+    try:
+        resolved = resolve_note_reference(vault_path, path)
+    except AmbiguousNoteError as exc:
+        raise EditError("AMBIGUOUS_PATH", str(exc)) from None
+    except (OSError, ValueError):
+        raise EditError("INVALID_PATH", "Cannot resolve the note path.") from None
+    if resolved is None:
+        raise EditError("NOT_FOUND", "Note not found.")
+    return resolved
 
 
 def resolve_note(vault_path: str, path: str) -> tuple[Path, bool]:

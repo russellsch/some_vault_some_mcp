@@ -3,6 +3,7 @@
 import logging
 
 from some_vault_some_mcp.core.indexer import full_index, get_index_status, incremental_index
+from some_vault_some_mcp.core.paths import ensure_md_extension, resolve_note_reference
 from some_vault_some_mcp.models import IndexStatus, ReindexResult
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,9 @@ def vault_reindex(
     """Rebuild the vault generation, or incrementally update one file."""
     from some_vault_some_mcp.core.watcher import get_watcher
 
+    if single_file is not None and not single_file.lower().endswith(".md"):
+        # Missing targets must still reach the index to remove deleted files.
+        single_file = resolve_note_reference(vault_path, single_file) or ensure_md_extension(single_file)
     watcher = get_watcher(db_path)
     # A failed watcher incremental journals every later event and stays in
     # buffering mode.  A targeted update cannot reconcile that journal, so it

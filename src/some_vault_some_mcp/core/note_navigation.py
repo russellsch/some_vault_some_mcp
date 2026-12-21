@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from markdown_it.rules_block.html_block import HTML_SEQUENCES
 
-from .note_source import MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, NoteLimits, Snapshot, fits, json_text, read_snapshot, wire_size
+from .note_source import MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, NoteLimits, Snapshot, fits, json_text, read_snapshot, resolve_read_path, wire_size
 
 
 class _Heading(NamedTuple):
@@ -220,6 +220,8 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
         digest = hashlib.sha256(query.encode()).hexdigest()
     except UnicodeError:
         raise EditError("INVALID_ARGUMENT", "Use a UTF-8 query.") from None
+    if cursor is None:
+        path = resolve_read_path(vault_path, path)
     snapshot = read_snapshot(vault_path, path, limits=limits)
     raw = snapshot.raw
     key = base64.urlsafe_b64encode(snapshot.path.encode()).decode().rstrip("=")

@@ -178,9 +178,9 @@ Read a single note with parsed frontmatter and tags.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
-| `path` | string | (required) | Vault-relative path to the note. Extension-agnostic — `todo` and `todo.md` both resolve to `todo.md`. A bare basename resolves Obsidian-style to a matching note anywhere in the vault. |
+| `path` | string | (required) | Vault-relative path to the note. Extension-agnostic — `todo` and `todo.md` both resolve to `todo.md`. A literal path wins. A bare name can also match a unique basename anywhere in the vault. A supplied folder must match. |
 
-Fitting reads retain the original display text. Large reads immediately return a `note_page`. To request the raw file from the beginning, even for short notes, pass `max_bytes` between 512 and the server limit. A smaller budget applies to the whole reply. If it cannot hold a character and the required fields, increase it. No request bypasses the source ceiling.
+Fitting literal reads retain the original display text. Large reads and basename or case fallbacks return a `note_page` with the exact `resolved_path`. To request the raw file from the beginning, even for short notes, pass `max_bytes` between 512 and the server limit. A smaller budget applies to the whole reply. If it cannot hold a character and the required fields, increase it. No request bypasses the source ceiling.
 
 ```json
 {"path":"Projects/Website.md","max_bytes":4096}
@@ -577,7 +577,7 @@ when the path is omitted.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
-| `path` | string | `null` | Vault-relative path to reindex a single note. Omit for full vault |
+| `path` | string | `null` | Vault-relative path to reindex a single note. Extensionless paths accept a unique basename. Use an exact `.md` path for a deletion. Omit for full vault |
 
 ## MCP resources
 

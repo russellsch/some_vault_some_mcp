@@ -208,32 +208,34 @@ def strip_md_suffix(path: str) -> str:
     return path[:-3] if path.lower().endswith(".md") else path
 
 
+class AmbiguousNoteError(ValueError):
+    """A user reference needs a more specific vault-relative path."""
+
+
 def resolve_note_path(target: str, all_notes: list[str]) -> str | None:
-    """Resolve a user-supplied note reference to a vault-relative .md path.
+    """Prefer a literal path. Only bare names may match across directories."""
+    candidate = ensure_md_extension(target.replace("\\", "/"))
+    if candidate in all_notes:
+        return candidate
+    key = candidate.lower()
+    matches = [note for note in all_notes if note.lower() == key
+               or ("/" not in key and note.rsplit("/", 1)[-1].lower() == key)]
+    if len(matches) > 1:
+        examples = ", ".join(sorted(matches)[:3])[:160]
+        raise AmbiguousNoteError(f"Ambiguous note. Supply a vault-relative path. Matches include {examples}")
+    return matches[0] if matches else None
 
-    Extension-agnostic ("todo" and "todo.md" both match todo.md) and
-    Obsidian-style: a bare name resolves by basename anywhere in the vault.
 
-    Resolution order:
-      1. exact relative-path match (case-insensitive, .md optional)
-      2. basename match (case-insensitive), first by sorted vault order
-
-    all_notes must be vault-relative .md paths (e.g. from walk_vault).
-    Returns None if nothing matches.
-    """
-    target_norm = strip_md_suffix(target).replace("\\", "/").lower()
-    target_basename = target_norm.split("/")[-1]
-
-    for note in all_notes:
-        if strip_md_suffix(note).lower() == target_norm:
-            return note
-
-    for note in all_notes:
-        note_basename = strip_md_suffix(note).split("/")[-1].lower()
-        if note_basename == target_basename:
-            return note
-
-    return None
+def resolve_note_reference(vault_path: str, path: str) -> str | None:
+    """Allow literal reads even in folders excluded from the index."""
+    candidate = ensure_md_extension(path)
+    try:
+        full_path = resolve_vault_path(vault_path, candidate)
+    except VaultPathError:
+        return None
+    if Path(full_path).is_file():
+        return Path(candidate).as_posix()
+    return resolve_note_path(candidate, walk_vault(vault_path))
 
 
 def ensure_canvas_extension(path: str) -> str:
