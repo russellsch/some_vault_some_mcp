@@ -10,11 +10,13 @@ from fastmcp.server.middleware import Middleware
 from fastmcp.tools import ToolResult
 from fastmcp.resources import ResourceContent, ResourceResult
 from mcp import types
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from pydantic import ConfigDict, StrictBool, StrictInt, ValidationError, create_model
 from pydantic.json_schema import SkipJsonSchema
 
-from .core.note_source import FORMAT, MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, json_text, wire_size
+from .core.note_source import (
+    FORMAT, MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, json_text, server_meta, wire_result, wire_size,
+)
 from .tools.read import read_page
 from .core.note_navigation import find_in_note as lookup
 from .tools.edit import edit_note as edit, patch_note as apply_patch
@@ -208,38 +210,40 @@ def register_notes(mcp, register, config, limits, names, navigation_only):
 
 
 def _bound_sdk(mcp, middleware, current_uri):
-    """The SDK validates strict calls and dispatches resource templates before middleware."""
-    handlers = mcp._mcp_server.request_handlers
-    original_call = handlers[types.CallToolRequest]
-    original_read = handlers[types.ReadResourceRequest]
+    """Bound converted results and capture resource URIs before FastMCP canonicalizes them."""
+    server = mcp._mcp_server
 
-    async def call(request):
-        name = request.params.name
-        if name in middleware.schemas and mcp.strict_input_validation:
-            try:
-                middleware.validate(name, request.params.arguments or {})
-            except (ValidationError, EditError):
+    async def bound(ctx, call_next):
+        if ctx.request_id is None or ctx.method not in ("tools/call", "resources/read"):
+            return await call_next(ctx)
+        params = ctx.params or {}
+        meta = ({types.SERVER_INFO_META_KEY: server.server_info_stamp}
+                if ctx.protocol_version in types.version.MODERN_PROTOCOL_VERSIONS else None)
+        token = server_meta.set(meta)
+        try:
+            if ctx.method == "resources/read":
+                return await read(ctx, call_next, params.get("uri"))
+            result = await call_next(ctx)
+            name = params.get("name")
+            if (name in middleware.schemas and result.get("isError")
+                    and len(json_text(result).encode()) > middleware.budget):
                 error = dict(kind="error", code="INVALID_ARGUMENT", message="Check argument names and types.")
-                return types.ServerResult(_result(error, middleware.budget, name in middleware.mixed).to_mcp_result())
-        result = await original_call(request)
-        if name in middleware.schemas and isinstance(result.root, types.CallToolResult) and result.root.isError:
-            if len(result.root.model_dump_json(by_alias=True, exclude_none=True).encode()) > middleware.budget:
-                error = dict(kind="error", code="INVALID_ARGUMENT", message="Check argument names and types.")
-                return types.ServerResult(_result(error, middleware.budget, name in middleware.mixed).to_mcp_result())
-        return result
+                return wire_result(json_text(error), "error" if name in middleware.mixed else None, is_error=True)
+            return result
+        finally:
+            server_meta.reset(token)
 
-    async def read(request):
-        uri = str(request.params.uri)
-        if not uri.startswith("obsidian://note/") and uri != "obsidian://daily":
-            return await original_read(request)
-        error = McpError(types.ErrorData(code=-32602, message="Invalid or oversized note resource."))
+    async def read(ctx, call_next, uri):
+        if not isinstance(uri, str) or not (uri.startswith("obsidian://note/") or uri == "obsidian://daily"):
+            return await call_next(ctx)
+        error = MCPError(code=-32602, message="Invalid or oversized note resource.")
         nested = uri.startswith("obsidian://note/") and "/" in uri.removeprefix("obsidian://note/")
         if wire_size("", uri=uri) > middleware.budget or nested:
             raise error
         token = current_uri.set(uri)
         try:
-            result = await original_read(request)
-            if len(result.root.model_dump_json(by_alias=True, exclude_none=True).encode()) > middleware.budget:
+            result = await call_next(ctx)
+            if len(json_text(result).encode()) > middleware.budget:
                 raise error
             return result
         except Exception:
@@ -247,8 +251,7 @@ def _bound_sdk(mcp, middleware, current_uri):
         finally:
             current_uri.reset(token)
 
-    handlers[types.CallToolRequest] = call
-    handlers[types.ReadResourceRequest] = read
+    server.middleware.append(bound)
 
 
 def _register_splits(expose, config):

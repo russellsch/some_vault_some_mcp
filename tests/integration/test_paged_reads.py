@@ -7,7 +7,7 @@ from urllib.parse import quote
 import fastmcp
 import pytest
 from fastmcp import Client
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 
 from some_vault_some_mcp.config import ToolOverride, VaultMcpConfig
 from some_vault_some_mcp.core.note_source import FORMAT
@@ -19,14 +19,15 @@ def server(path, **opts):
 
 
 def check_size(result, budget):
-    assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= budget
+    # SDK 2 fills in defaults such as resultType when parsing a legacy reply.
+    assert len(result.model_dump_json(by_alias=True, exclude_none=True, exclude_unset=True).encode()) <= budget
 
 
 async def call(client, name, budget=12288, *, error=None, **kwargs):
     result = await client.call_tool_mcp(name, kwargs)
     check_size(result, budget)
-    assert result.isError == bool(error), result
-    assert len(result.content) == 1 and result.structuredContent is None
+    assert result.is_error == bool(error), result
+    assert len(result.content) == 1 and result.structured_content is None
     data = json.loads(result.content[0].text)
     if error:
         assert data["code"] == error, data
@@ -34,32 +35,37 @@ async def call(client, name, budget=12288, *, error=None, **kwargs):
 
 
 @pytest.mark.parametrize("strict", [True, False])
-async def test_strict_errors_renames_and_legacy(tmp_path, monkeypatch, strict):
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+async def test_strict_errors_renames_and_legacy(tmp_path, monkeypatch, strict, mode):
     monkeypatch.setattr(fastmcp.settings, "strict_input_validation", strict)
     note = tmp_path / "a.md"
     literal = '{"kind":"note_page","content":"a","next_cursor":"guess"}'
     note.write_text(literal)
     app = server(tmp_path, max_read_response_bytes=512,
                  tool_overrides={"get_note": ToolOverride(name="recall")})
-    async with Client(app) as client:
+    async with Client(app, mode=mode) as client:
         result = await client.call_tool_mcp("recall", {"path": "./a"})
-        assert not result.meta and result.content[0].text == literal
+        assert FORMAT not in (result.meta or {}) and result.content[0].text == literal
         resource, = await client.read_resource("obsidian://note/a.md")
         assert not resource.meta and resource.text == literal
-        raw = await client.call_tool_mcp("recall", {"path": "a", "max_bytes": 512})
-        assert raw.meta[FORMAT] == "note_page"
-        pieces = []
-        while True:
-            check_size(raw, 512)
-            data = json.loads(raw.content[0].text)
-            pieces.append(data["content"])
-            if not data["next_cursor"]:
-                break
-            raw = await client.call_tool_mcp("recall", dict(path="a.md", cursor=data["next_cursor"]))
-        assert "".join(pieces) == literal
+        if mode == "auto":
+            # The modern serverInfo stamp leaves too little room for this page.
+            await call(client, "recall", 512, path="a", max_bytes=512, error="INVALID_PAGE_BUDGET")
+        else:
+            raw = await client.call_tool_mcp("recall", {"path": "a", "max_bytes": 512})
+            assert raw.meta[FORMAT] == "note_page"
+            pieces = []
+            while True:
+                check_size(raw, 512)
+                data = json.loads(raw.content[0].text)
+                pieces.append(data["content"])
+                if not data["next_cursor"]:
+                    break
+                raw = await client.call_tool_mcp("recall", dict(path="a.md", cursor=data["next_cursor"]))
+            assert "".join(pieces) == literal
         invalid = await client.call_tool_mcp("recall", {"path": "a", "cursor": None})
         check_size(invalid, 512)
-        assert invalid.isError and invalid.meta == {FORMAT: "error"}
+        assert invalid.is_error and invalid.meta[FORMAT] == "error"
         assert json.loads(invalid.content[0].text)["code"] == "INVALID_ARGUMENT"
         await call(client, "find_in_note", 512, error="INVALID_ARGUMENT", path="a", query="a", max_bytes=None)
         for name, args in [("recall", {"path": "a", "start_byte": "x"*15000}),
@@ -68,7 +74,7 @@ async def test_strict_errors_renames_and_legacy(tmp_path, monkeypatch, strict):
                            ("search", {"query": "hi", "top_k": "x"*15000})]:
             await call(client, name, 512, error="INVALID_ARGUMENT", **args)
         for path in ("中"*60+".md", "folder/" + "z"*10000):
-            with pytest.raises(McpError) as exc:
+            with pytest.raises(MCPError) as exc:
                 await client.read_resource("obsidian://note/" + quote(path))
             assert len(str(exc.value).encode()) < 512
 
@@ -222,11 +228,12 @@ async def test_fitting_legacy_and_disabled_reader(tmp_path):
         assert json.loads(response.text)["code"] == "NAVIGATION_DISABLED"
 
 
-async def test_outline_cursor_preserves_smaller_budget_after_restart(tmp_path):
+@pytest.mark.parametrize(("mode", "budget"), [("legacy", 600), ("auto", 720)])
+async def test_outline_cursor_preserves_smaller_budget_after_restart(tmp_path, mode, budget):
     (tmp_path / "a.md").write_text("# Heading\n" * 100)
-    async with Client(server(tmp_path, max_read_response_bytes=600)) as client:
-        page = await call(client, "get_note_outline", 600, path="a.md")
+    async with Client(server(tmp_path, max_read_response_bytes=budget), mode=mode) as client:
+        page = await call(client, "get_note_outline", budget, path="a.md")
         assert page["next_cursor"]
-    async with Client(server(tmp_path)) as client:
-        next_page = await call(client, "get_note_outline", 600, path="a.md", cursor=page["next_cursor"])
+    async with Client(server(tmp_path), mode=mode) as client:
+        next_page = await call(client, "get_note_outline", budget, path="a.md", cursor=page["next_cursor"])
         assert next_page["next_cursor"] and next_page["next_cursor"] != page["next_cursor"]

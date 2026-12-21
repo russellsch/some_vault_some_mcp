@@ -6,7 +6,7 @@ import os
 import socket
 import sys
 
-import httpx
+import httpx2
 import pytest
 import uvicorn
 from mcp import ClientSession, StdioServerParameters
@@ -33,7 +33,7 @@ async def test_sse_framing_and_guarded_retry(tmp_path):
         server = uvicorn.Server(config)
         task = asyncio.create_task(server.serve(sockets=[sock]))
         try:
-            async with asyncio.timeout(30), httpx.AsyncClient(base_url=url, timeout=10, trust_env=False) as http:
+            async with asyncio.timeout(30), httpx2.AsyncClient(base_url=url, timeout=10, trust_env=False) as http:
                 while not server.started:
                     if task.done():
                         await task
@@ -109,4 +109,4 @@ async def test_stdio_plain_and_escaped_preview_beyond_http_limit(tmp_path):
         for text in ("x"*HTTP_LIMIT, '"' * (HTTP_LIMIT // 2)):
             result = await client.call_tool("edit_note", dict(path="a", old_string="a", new_string=text, dry_run=True))
             assert json.loads(result.content[0].text)["kind"] == "preview"
-            assert not result.structuredContent and path.read_bytes() == b"a"
+            assert not result.structured_content and path.read_bytes() == b"a"

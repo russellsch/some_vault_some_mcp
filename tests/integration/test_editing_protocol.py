@@ -38,7 +38,7 @@ async def test_renamed_disabled_and_legacy(tmp_path):
     server = build_server(cfg, None, IndexGate())
     tools = {t.name: t for t in await server.list_tools()}
     assert "edit_note" not in tools and "find_in_note" not in tools
-    assert tools["replace"].annotations.destructiveHint and not tools["replace"].annotations.idempotentHint
+    assert tools["replace"].annotations.destructive_hint and not tools["replace"].annotations.idempotent_hint
     assert tools["replace"].output_schema is None
     result = await server.call_tool("replace", dict(path="note", old_string="o", new_string="n", line=True))
     assert result.is_error and json.loads(result.content[0].text)["code"] == "INVALID_ARGUMENT"
@@ -62,8 +62,8 @@ async def test_wire_lookup_preview_apply_patch_and_stale_retry(tmp_path):
 
         async def call(name, error=False, **kwargs):
             result = await client.call_tool(name, {"path":"goals", **kwargs})
-            assert result.isError == error
-            assert len(result.content) == 1 and result.structuredContent is None
+            assert result.is_error == error
+            assert len(result.content) == 1 and result.structured_content is None
             assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 12288
             return json.loads(result.content[0].text)
 
@@ -113,7 +113,7 @@ async def test_per_server_note_limits(tmp_path, monkeypatch):
         limit = 512 if mcp is small else 32768
         assert size <= min(limit, args.get("max_bytes", limit))
         payload = json.loads(converted.content[0].text)
-        assert converted.isError == (payload["kind"] == "error")
+        assert converted.is_error == (payload["kind"] == "error")
         return payload
 
     note.write_bytes(b"x" * 8388608 + b"needle")
@@ -164,7 +164,7 @@ async def test_small_errors_keep_recovery_coordinates(tmp_path):
         for name, args in [("patch_note", dict(patch=f"@@\n-{body}\n+y")),
                            ("edit_note", dict(section=title, old_string=body, new_string="y"))]:
             result = await client.call_tool_mcp(name, dict(path="a", **args))
-            assert result.isError and len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+            assert result.is_error and len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
             data = json.loads(result.content[0].text)
             assert data["code"] == "AMBIGUOUS_MATCH"
             if name == "patch_note":

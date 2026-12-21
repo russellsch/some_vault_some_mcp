@@ -28,10 +28,10 @@ async def test_apply_registration(tmp_path, enabled, grammar):
     tools = {tool.name: tool for tool in await build_server(config, None).list_tools()}
     assert ("apply_note_split" in tools) == (enabled and grammar == "basic-v1")
     for name in ("get_note_split_status", "plan_note_split"):
-        assert tools[name].annotations.readOnlyHint
+        assert tools[name].annotations.read_only_hint
     for name in ("undo_note_split", "finalize_note_split", "apply_note_split"):
         if name in tools:
-            assert tools[name].annotations.destructiveHint
+            assert tools[name].annotations.destructive_hint
 
 
 async def test_gate_covers_all_writer_classes(tmp_path, monkeypatch):
