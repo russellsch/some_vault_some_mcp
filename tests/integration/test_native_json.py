@@ -54,3 +54,12 @@ async def test_json_arguments(tmp_path, legacy):
         assert not json.loads(board.read_bytes())["edges"]
         await client.call_tool("remove_canvas_nodes", dict(canvas_path="board", node_ids=encode(["a"])))
         assert [n["id"] for n in json.loads(board.read_bytes())["nodes"]] == ["b"]
+
+
+@pytest.mark.parametrize("kind", ["nodes", "edges"])
+async def test_create_rejects_blank_ids(tmp_path, kind):
+    from some_vault_some_mcp.tools.canvas import create_canvas
+
+    with pytest.raises(ValueError, match="non-blank"):
+        await create_canvas(str(tmp_path), "blank", **{kind: [{"id": " "}]})
+    assert not (tmp_path / "blank.canvas").exists()

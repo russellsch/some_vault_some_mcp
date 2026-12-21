@@ -478,6 +478,8 @@ Create a new .canvas file with optional initial nodes/edges. Fails if it already
 | `nodes` | array of objects or string | `null` | `[{"type":"text","text":"Hello"}]` or its JSON-encoded string |
 | `edges` | array of objects or string | `null` | `[{"fromNode":"a","toNode":"b"}]` or its JSON-encoded string |
 
+Omit IDs to generate them, or supply non-blank strings. Repair existing blank IDs and their references in the canvas file before using removal tools.
+
 #### `add_canvas_node`
 
 Add a node (text/file/link/group) to a canvas. Position auto-computed via grid layout if omitted.
@@ -521,7 +523,7 @@ Remove nodes by ID. Auto-removes dangling edges.
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `canvas_path` | string | (required) | Path to the canvas |
-| `node_ids` | array of non-blank strings or string | (required) | `["id1","id2"]` or its JSON-encoded string |
+| `node_ids` | non-empty array of non-blank strings or string | (required) | `["id1","id2"]` or its JSON-encoded string |
 
 #### `add_canvas_edge`
 
@@ -561,7 +563,7 @@ Remove edges from a canvas by ID.
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `canvas_path` | string | (required) | Path to the canvas |
-| `edge_ids` | array of non-blank strings or string | (required) | `["edge1"]` or its JSON-encoded string |
+| `edge_ids` | non-empty array of non-blank strings or string | (required) | `["edge1"]` or its JSON-encoded string |
 
 ### Index management
 
