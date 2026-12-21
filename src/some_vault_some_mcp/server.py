@@ -80,11 +80,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _READ_ONLY = {
         "plan_note_split", "get_note_split_status", "get_note_outline", "get_note_section",
-        "search", "get_note", "get_daily_note", "get_tags", "get_backlinks",
+        "search", "list_notes", "get_note", "get_daily_note", "get_tags", "get_backlinks",
         "get_outlinks", "find_orphans", "find_broken_links", "get_graph_neighbors",
         "vault_index_status", "list_canvases", "read_canvas", "find_in_note",
     }
-    _DESTRUCTIVE = {"apply_note_split", "undo_note_split", "finalize_note_split",
+    _DESTRUCTIVE = {"update_frontmatter", "update_canvas_node", "update_canvas_edge",
+                    "apply_note_split", "undo_note_split", "finalize_note_split",
                     "edit_note", "patch_note", "delete_note", "move_note", "remove_canvas_nodes", "remove_canvas_edges"}
     _IDEMPOTENT = {"update_frontmatter", "update_canvas_node", "update_canvas_edge"}
     names = {}
@@ -114,7 +115,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 f"to the same name."
             )
         names[default_name] = name
-        if default_name not in _READ_ONLY and default_name not in {"vault_reindex", "list_notes"}:
+        if default_name not in _READ_ONLY and default_name != "vault_reindex":
             fn = gated(fn)
         annotations = {
             "readOnlyHint": default_name in _READ_ONLY,
@@ -506,7 +507,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             reindex_lock.release()
 
     def run_reindex(path):
-        """Trigger incremental reindex (single file or full vault).
+        """Rebuild the vault or request a targeted update.
 
         Sync def on purpose: the body is entirely blocking (embedding can take
         minutes), so FastMCP runs it in a threadpool instead of on the event
@@ -537,7 +538,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             f"  Duration: {result.duration_seconds}s"
         )
 
-    _reg("vault_reindex", "Trigger incremental reindex for one note or the entire vault.", vault_reindex)
+    _reg("vault_reindex", "Omit path for a full vault rebuild. Supply a vault-relative note path for an incremental update that may upgrade to a full rebuild during recovery or index migration.", vault_reindex)
 
     # ── canvas ────────────────────────────────────────────────────────────
 
