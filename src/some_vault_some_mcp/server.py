@@ -338,10 +338,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             return f"Created daily note at '{path}'."
         except FileExistsError as e:
             return f"Error: {e}"
+        except ValueError as e:
+            return ToolResult(content=f"Error creating daily note: {e}", is_error=True)
         except Exception as e:
             return f"Error creating daily note: {e}"
 
-    _reg("create_daily_note", "Create a daily note for today or a given date. Fails if one exists.", create_daily_note)
+    _reg("create_daily_note", "Create a daily note for today or a given date. Supply at most one of content and template_path. Fails if one exists.", create_daily_note)
 
     # ── tags ──────────────────────────────────────────────────────────────
     def get_tags(sort_by: str = "count"):
