@@ -325,7 +325,7 @@ def _plan_links(vault_path, scanned, old, new, failed, skipped):
     after_aliases = build_alias_map(projected, contents)
     # Like the resolver, strip .md before lowercasing (Greek final sigma).
     target_name = new[:-3]
-    if any(rel != old and rel[:-3].lower() == old[:-3].lower() for rel in paths):
+    if any(rel != old and rel[:-3] == old[:-3] for rel in paths):
         raise ValueError("Ambiguous move source. Disable link updates or resolve the filename collision.")
     if (any(rel != old and rel[:-3].lower() == target_name.lower() for rel in paths)
             or resolve_wikilink(target_name, new, projected, after_aliases) != new):
