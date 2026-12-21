@@ -235,12 +235,16 @@ def _bound_sdk(mcp, middleware, current_uri):
             server_meta.reset(token)
 
     async def read(ctx, call_next, uri):
-        if isinstance(uri, str) and uri.startswith("obsidian://tags/") and any(c in uri for c in "%?#"):
-            # FastMCP matches the decoded path but echoes the longer raw URI on the wire.
-            raise MCPError(code=-32602, message="Use the tag cursor exactly as returned.")
-        if not isinstance(uri, str) or not (uri.startswith("obsidian://note/") or uri == "obsidian://daily"):
+        if not isinstance(uri, str):
             return await call_next(ctx)
-        error = MCPError(code=-32602, message="Invalid or oversized note resource.")
+        if uri.startswith("obsidian://tags/"):
+            error = MCPError(code=-32602, message="Use the tag cursor exactly as returned.")
+            if any(c in uri for c in "%?#"):
+                raise error
+        elif uri.startswith("obsidian://note/") or uri == "obsidian://daily":
+            error = MCPError(code=-32602, message="Invalid or oversized note resource.")
+        else:
+            return await call_next(ctx)
         nested = uri.startswith("obsidian://note/") and "/" in uri.removeprefix("obsidian://note/")
         if wire_size("", uri=uri) > middleware.budget or nested:
             raise error

@@ -72,7 +72,7 @@ async def test_report_pages_on_wire(tmp_path, mode):
                 break
             if len(pieces) == 1:
                 encoded = "".join(f"%{ord(char):02X}" for char in page["next_cursor"])
-                for suffix in (encoded, page["next_cursor"] + "?filter=abc", page["next_cursor"] + "#fragment"):
+                for suffix in (encoded, "x" * 1000, page["next_cursor"] + "?filter=abc", page["next_cursor"] + "#fragment"):
                     with pytest.raises(MCPError, match="exactly as returned"):
                         await client.read_resource_mcp(f"obsidian://tags/{suffix}")
             uri = f"obsidian://tags/{page['next_cursor']}"
