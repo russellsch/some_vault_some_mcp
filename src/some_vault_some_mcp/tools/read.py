@@ -82,7 +82,7 @@ def list_notes(
     Returns (results, total_count).
 
     Filtering strategy:
-    - index-backed fields (tags/projects/status/area): query LanceDB if db_path given
+    - index-backed fields (tags/projects/status/area): require a configured LanceDB path
     - frontmatter_property: scan files (or filtered candidate set from index)
     - no filters: filesystem walk
     """
@@ -93,11 +93,13 @@ def list_notes(
     if frontmatter_property is not None and not frontmatter_property.strip():
         raise ValueError("frontmatter_property must be a non-empty key.")
 
-    use_index = db_path and (tags or projects or status or area)
+    use_index = tags or projects or status or area
 
     candidate_paths: list[str] | None = None
 
     if use_index:
+        if not db_path:
+            raise RuntimeError("Filtering by tags, projects, status or area requires a configured index path.")
         candidate_paths = _list_from_index(db_path, tags, projects, status, area)
         # Database values are untrusted.  Require an exact match in a fresh
         # vault walk before any caller-supplied filter, count, or limit.
