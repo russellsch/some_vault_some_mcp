@@ -214,10 +214,10 @@ Enumerate vault notes with optional metadata filters. Index-backed fields (tags,
 | `projects` | string[] | `null` | Filter by projects (index-backed) |
 | `status` | string | `null` | Filter by status field (index-backed) |
 | `area` | string | `null` | Filter by area field (index-backed) |
-| `frontmatter_property` | string | `null` | Arbitrary frontmatter key to filter on |
-| `frontmatter_value` | string | `null` | Value to match for `frontmatter_property` (case-insensitive) |
+| `frontmatter_property` | string | `null` | Nonempty key, supplied together with `frontmatter_value` |
+| `frontmatter_value` | string | `null` | Case-insensitive match. An empty string matches an empty string |
 | `include_content` | bool | `false` | Accepted for compatibility. The MCP listing still displays metadata only. |
-| `limit` | int | `50` | Max results to return |
+| `limit` | int | `50` | Positive maximum number of results |
 
 ### Literal lookup and targeted editing
 

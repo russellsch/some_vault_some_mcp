@@ -82,21 +82,30 @@ def list_notes(
     Returns (results, total_count).
 
     Filtering strategy:
-    - index-backed fields (tags/projects/status/area): query LanceDB if db_path given
+    - index-backed fields (tags/projects/status/area): require a configured LanceDB path
     - frontmatter_property: scan files (or filtered candidate set from index)
     - no filters: filesystem walk
     """
-    use_index = db_path and (tags or projects or status or area)
+    if type(limit) is not int or limit < 1:
+        raise ValueError("limit must be a positive integer.")
+    if (frontmatter_property is None) != (frontmatter_value is None):
+        raise ValueError("Supply frontmatter_property and frontmatter_value together.")
+    if frontmatter_property is not None and not frontmatter_property.strip():
+        raise ValueError("frontmatter_property must be a non-empty key.")
+
+    use_index = tags or projects or status or area
 
     candidate_paths: list[str] | None = None
 
     if use_index:
+        if not db_path:
+            raise RuntimeError("Filtering by tags, projects, status or area requires a configured index path.")
         candidate_paths = _list_from_index(db_path, tags, projects, status, area)
         # Database values are untrusted.  Require an exact match in a fresh
         # vault walk before any caller-supplied filter, count, or limit.
         candidate_paths = _safe_index_candidates(vault_path, candidate_paths)
 
-    if frontmatter_property and frontmatter_value:
+    if frontmatter_property is not None and frontmatter_value is not None:
         candidate_paths = _filter_by_frontmatter(
             vault_path, candidate_paths, frontmatter_property, frontmatter_value
         )
@@ -155,7 +164,9 @@ def _list_from_index(
         from some_vault_some_mcp.core.indexer import active_table_reader
 
         with active_table_reader(db_path) as (_, table, _, _):
-            if table is None or table.count_rows() == 0:
+            if table is None:
+                raise RuntimeError("No active index.")
+            if table.count_rows() == 0:
                 return []
 
             conditions = []
@@ -173,7 +184,7 @@ def _list_from_index(
             return list(df["file_path"].unique())
     except Exception as e:
         logger.warning(f"Index filter failed: {e}")
-        return []
+        raise RuntimeError("Index filter failed. Check vault_index_status or reindex.") from e
 
 
 def _filter_by_frontmatter(
