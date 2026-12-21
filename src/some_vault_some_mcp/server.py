@@ -10,7 +10,7 @@ from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 
 from .core.note_source import EditError, NoteLimits
-from .editing_tools import register_notes
+from .editing_tools import _OptionalText, register_notes
 from .core.text_pages import text_page
 from .tools.write import NoteSizeError
 
@@ -580,8 +580,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     _reg("list_canvases", "List all .canvas files in the vault.", list_canvases)
 
     @paged
-    def read_canvas(path: str, node_id: str | None = None, edge_id: str | None = None,
-                    cursor: str | None = None):
+    def read_canvas(path: str, node_id: _OptionalText = None, edge_id: _OptionalText = None,
+                    cursor: _OptionalText = None):
         """Read the structure of a canvas file."""
         from some_vault_some_mcp.tools.canvas import read_canvas as _read
         from .core.canvas import find_edge, find_node
