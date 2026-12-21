@@ -10,8 +10,8 @@ from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 from pydantic import StrictBool
 
-from .core.note_source import NoteLimits
-from .editing_tools import register_notes
+from .core.note_source import EditError, NoteLimits
+from .editing_tools import _OptionalText, register_notes
 
 from some_vault_some_mcp.config import VaultMcpConfig, apply_override
 from some_vault_some_mcp.core.embeddings import EmbeddingProvider
@@ -556,12 +556,36 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("list_canvases", "List all .canvas files in the vault.", list_canvases)
 
-    def read_canvas(path: str):
+    def read_canvas(path: str, node_id: _OptionalText = None, edge_id: _OptionalText = None,
+                    cursor: _OptionalText = None):
+        from .core.text_pages import text_page
+
+        try:
+            report = _canvas_report(path, node_id, edge_id)
+            scope = ["read_canvas", path, node_id, edge_id]
+            return ToolResult(content=text_page(report, cursor, limits.response, scope))
+        except EditError as exc:
+            return ToolResult(content=str(exc), is_error=True)
+
+    def _canvas_report(path, node_id, edge_id):
         """Read the structure of a canvas file."""
         from some_vault_some_mcp.tools.canvas import read_canvas as _read
+        from .core.canvas import find_edge, find_node
+        from .core.note_source import json_text
+
+        if node_id is not None and edge_id is not None:
+            raise EditError("INVALID_ARGUMENT", "Specify only one of node_id and edge_id.")
         canvas = _read(vault_path, path)
         if canvas is None:
-            return f"Canvas not found: {path}"
+            raise EditError("NOT_FOUND", "Canvas not found.")
+        if node_id is not None or edge_id is not None:
+            if node_id is not None:
+                kind, item = "node", find_node(canvas, node_id)
+            else:
+                kind, item = "edge", find_edge(canvas, edge_id)
+            if item is None:
+                raise EditError("NOT_FOUND", f"Canvas {kind} not found.")
+            return json_text({kind: item.model_dump(exclude_unset=True)})
         lines = [f"Canvas: {path}"]
         lines.append(f"Nodes: {len(canvas.nodes)} | Edges: {len(canvas.edges)}\n")
         if canvas.nodes:
@@ -578,7 +602,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 lines.append(f"  [{e.id}] {e.fromNode} -> {e.toNode}{lbl}")
         return "\n".join(lines)
 
-    _reg("read_canvas", "Read canvas structure (nodes + edges).", read_canvas)
+    if name := _reg("read_canvas", "Read canvas summary or complete JSON for one node_id or edge_id. "
+                    "Join text pages by repeating with cursor=next_cursor until null.", read_canvas,
+                    output_schema=None):
+        arguments.add(name, read_canvas)
 
     async def create_canvas(path: str, nodes: str | None = None, edges: str | None = None):
         """Create a new canvas file. Fails if it already exists.

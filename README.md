@@ -462,11 +462,16 @@ List all .canvas files in the vault.
 
 #### `read_canvas`
 
-Read canvas structure (nodes + edges).
+Read a summary, or supply one ID to get a JSON object under `node` or `edge` with full text, styles and custom fields.
+If the response contains `next_cursor`, repeat with the same arguments and that cursor until it is null.
+Join the `text` fields without separators before parsing detail JSON. Restart if the report changes.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `path` | string | (required) | Vault-relative path to .canvas file |
+| `node_id` | string | omitted | Node ID from the summary |
+| `edge_id` | string | omitted | Edge ID from the summary |
+| `cursor` | string | omitted | Continuation from the previous page |
 
 #### `create_canvas`
 
