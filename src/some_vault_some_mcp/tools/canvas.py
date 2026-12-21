@@ -75,16 +75,18 @@ async def create_canvas(
 
     if nodes:
         for nd in nodes:
-            nd.setdefault("id", generate_canvas_id())
-            nd.setdefault("width", 250)
-            nd.setdefault("height", 60)
+            node = CanvasNode.model_validate({
+                "id": generate_canvas_id(), "width": 250, "height": 60, "x": 0, "y": 0, **nd,
+            })
             if "x" not in nd or "y" not in nd:
-                x, y = auto_position(canvas, nd["width"], nd["height"])
-                nd.setdefault("x", x)
-                nd.setdefault("y", y)
-            if nd.get("type") == "file" and nd.get("file"):
-                nd["file"] = _resolve_file_node_target(vault_path, nd["file"])
-            canvas.nodes.append(CanvasNode(**nd))
+                x, y = auto_position(canvas, node.width, node.height)
+                if "x" not in nd:
+                    node.x = x
+                if "y" not in nd:
+                    node.y = y
+            if node.type == "file" and node.file:
+                node.file = _resolve_file_node_target(vault_path, node.file)
+            canvas.nodes.append(node)
 
     if edges:
         for ed in edges:

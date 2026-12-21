@@ -21,6 +21,9 @@ async def test_failures_and_empty_results_over_mcp(tmp_path):
             ("read_canvas", dict(path="missing"), "NOT_FOUND"),
             ("add_canvas_node", dict(canvas_path="missing", node_type="text"), "NOT_FOUND"),
             ("create_canvas", dict(path="../bad"), "INVALID_ARGUMENT"),
+            ("create_canvas", dict(path="bad", nodes=[{"type": "text"}, {"type": "text", "width": "wide"}]),
+             "INVALID_ARGUMENT"),
+            ("create_canvas", dict(path="bad", nodes=[{"type": "file", "file": 1}]), "INVALID_ARGUMENT"),
             ("search", dict(query="needle", mode="unknown"), "INVALID_ARGUMENT"),
             ("search", dict(query="needle"), "INDEX_UNAVAILABLE"),
             ("list_notes", dict(tags=["test"]), "INDEX_UNAVAILABLE"),
@@ -45,6 +48,7 @@ async def test_failures_and_empty_results_over_mcp(tmp_path):
             ("list_canvases", {}),
         ):
             assert not (await client.call_tool_mcp(name, args)).is_error
+        assert not (tmp_path / "bad.canvas").exists()
         assert (tmp_path / "exists.md").read_text() == "Error: this is real note content"
 
 
