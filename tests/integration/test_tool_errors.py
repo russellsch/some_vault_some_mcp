@@ -66,12 +66,16 @@ async def test_provider_and_reindex_failures(tmp_path, monkeypatch):
     monkeypatch.setattr(search, "_ranked", fail)
     monkeypatch.setattr(index, "vault_reindex", fail)
     config = VaultMcpConfig(vault_path=str(tmp_path), db_path=str(tmp_path / "db"), max_read_response_bytes=512)
-    async with Client(build_server(config, object())) as client:
+    monkeypatch.setattr("some_vault_some_mcp.core.indexer.has_compatible_index", fail)
+    gate = IndexGate()
+    gate.set_ready()
+    async with Client(build_server(config, object(), gate)) as client:
         for name, args, code in (("search", {"query": "abc"}, "EMBEDDING_FAILED"),
                                  ("vault_reindex", {}, "REINDEX_FAILED")):
             result = await client.call_tool_mcp(name, args)
             assert result.is_error and json.loads(result.content[0].text)["code"] == code
             assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+        assert not gate.is_ready
 
 
 async def test_canvas_io_errors(tmp_path, monkeypatch):
@@ -87,3 +91,7 @@ async def test_canvas_io_errors(tmp_path, monkeypatch):
         for name, code in (("read_canvas", "READ_FAILED"), ("create_canvas", "WRITE_FAILED")):
             result = await client.call_tool_mcp(name, {"path": "bad"})
             assert result.is_error and json.loads(result.content[0].text)["code"] == code
+        for malformed in ('{"nodes":null}', '{"edges":[null]}'):
+            (tmp_path / "bad.canvas").write_text(malformed)
+            result = await client.call_tool_mcp("read_canvas", {"path": "bad"})
+            assert result.is_error and json.loads(result.content[0].text)["code"] == "READ_FAILED"

@@ -520,8 +520,14 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             # A failed compatible generation rebuild leaves the prior active
             # table queryable. Only fail the gate when no active table remains.
             from some_vault_some_mcp.core.indexer import has_compatible_index
-            if gate is not None and not has_compatible_index(db_path, provider):
-                gate.set_failed(str(e))
+            if gate is not None:
+                try:
+                    compatible = has_compatible_index(db_path, provider)
+                except Exception:
+                    logger.exception("Unable to check the index after reindex failure")
+                    compatible = False
+                if not compatible:
+                    gate.set_failed(str(e))
             return _error("REINDEX_FAILED", f"Reindex failed: {e}")
         if gate is not None and not gate.is_ready:
             gate.reset_to_ready()
