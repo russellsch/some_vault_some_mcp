@@ -149,6 +149,8 @@ def _same_parent(source: Path, destination: Path) -> bool:
         destination_stat = destination.parent.stat()
     except OSError:
         return False
+    if not source_stat.st_ino or not destination_stat.st_ino:
+        return str(source.parent) == str(destination.parent)
     return (source_stat.st_dev, source_stat.st_ino) == (
         destination_stat.st_dev,
         destination_stat.st_ino,
