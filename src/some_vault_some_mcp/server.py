@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 _Fields = dict | Json[dict]
 _CanvasItems = list[dict] | Json[list[dict]]
-_Ids = Annotated[list[Annotated[str, Field(pattern=r"\S")]], Field(min_length=1)]
+_Ids = Annotated[list[Annotated[str, Field(pattern=r"[^\s\x1c-\x1f]")]], Field(min_length=1)]
 _CanvasIds = _Ids | Json[_Ids]
 
 
