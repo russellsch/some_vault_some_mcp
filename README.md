@@ -408,7 +408,7 @@ List all unique tags in the vault with per-note usage counts.
 
 #### `get_backlinks`
 
-Find notes that link to a given note.
+Find notes that link to a given note, with one entry per matching source line.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
@@ -438,7 +438,7 @@ Find wikilinks pointing at notes that don't exist.
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `folder` | string | `null` | Limit scan to a folder |
-| `max_results` | int | `200` | Max broken links to return |
+| `max_results` | int | `200` | Positive occurrence limit. Truncated reports omit totals. Increase this limit for more results. |
 
 #### `get_graph_neighbors`
 

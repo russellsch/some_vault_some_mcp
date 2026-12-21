@@ -418,13 +418,15 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     def find_broken_links(folder: str | None = None, max_results: int = 200):
         """Find wikilinks pointing at non-existent notes."""
         from some_vault_some_mcp.tools.links import find_broken_links as _broken
-        results = _broken(vault_path, folder, max_results)
+        if max_results <= 0:
+            return "max_results must be positive"
+        results = _broken(vault_path, folder, max_results + 1)
         if not results:
             scope = f" in folder: {folder}" if folder else ""
             return f"No broken links found{scope}"
         lines = [f"Broken links report{f' (folder: {folder})' if folder else ''}\n"]
         by_source: dict[str, list] = {}
-        for r in results:
+        for r in results[:max_results]:
             by_source.setdefault(r["source_path"], []).append(r)
         for src, items in by_source.items():
             lines.append(f"{src}:")
@@ -432,7 +434,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 line_str = f" (line {item['line']})" if item["line"] > 0 else ""
                 lines.append(f"  - [[{item['target_link']}]]{line_str}")
             lines.append("")
-        lines.append(f"Total: {len(results)} broken link(s) across {len(by_source)} file(s)")
+        if len(results) > max_results:
+            lines.append(f"Truncated: showing the first {max_results} broken link(s). Increase max_results for more.")
+        else:
+            lines.append(f"Total: {len(results)} broken link(s) across {len(by_source)} file(s)")
         return "\n".join(lines)
 
     _reg("find_broken_links", "Find wikilinks pointing at notes that don't exist.", find_broken_links)
