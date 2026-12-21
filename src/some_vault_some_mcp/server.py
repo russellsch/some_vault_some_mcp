@@ -11,7 +11,7 @@ from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
 from pydantic import Field, Json
 
-from .core.note_source import NoteLimits
+from .core.note_source import EditError, NoteLimits, json_text
 from .editing_tools import register_notes
 
 from some_vault_some_mcp.config import VaultMcpConfig, apply_override
@@ -24,6 +24,20 @@ _Fields = dict | Json[dict]
 _CanvasItems = list[dict] | Json[list[dict]]
 _Ids = Annotated[list[Annotated[str, Field(pattern=r"[^\s\x1c-\x1f]")]], Field(min_length=1)]
 _CanvasIds = _Ids | Json[_Ids]
+
+
+def _error(code: str, message: str) -> ToolResult:
+    return ToolResult(content=json_text(dict(kind="error", code=code, message=message)), is_error=True)
+
+
+def _write_error(exc: Exception, message: str) -> ToolResult:
+    if isinstance(exc, FileNotFoundError):
+        return _error("NOT_FOUND", message)
+    if isinstance(exc, FileExistsError):
+        return _error("ALREADY_EXISTS", message)
+    if isinstance(exc, ValueError):
+        return _error("INVALID_ARGUMENT", message)
+    return _error("WRITE_FAILED", message)
 
 
 class IndexGate:
@@ -61,7 +75,7 @@ def _check_index_gate(gate: "IndexGate | None", tool_name: str) -> str | None:
     """Return an error message if the index is unavailable, else None."""
     if gate is None or gate.is_ready:
         return None
-    if gate.error:
+    if gate.error is not None:
         return (
             f"Tool '{tool_name}' is unavailable: initial indexing failed.\n"
             f"Error: {gate.error}\n"
@@ -153,11 +167,15 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         mode: hybrid (default), semantic, or exact.
         """
         from .tools.search import search_text
-        return ToolResult(content=search_text(
-            query, mode, top_k, tags, folder, case_sensitive, vault_path=vault_path, db_path=db_path,
-            provider=provider, limits=limits, reader_name=names.get("get_note"),
-            lookup_name=names.get("find_in_note"), gate_message=_check_index_gate(gate, "search"),
-        ))
+        try:
+            text = search_text(
+                query, mode, top_k, tags, folder, case_sensitive, vault_path=vault_path, db_path=db_path,
+                provider=provider, limits=limits, reader_name=names.get("get_note"),
+                lookup_name=names.get("find_in_note"), indexing=gate is not None and not gate.is_ready and gate.error is None,
+            )
+        except EditError as e:
+            return _error(e.code, str(e))
+        return ToolResult(content=text)
 
     if name := _reg("search", "Search by meaning, hybrid ranking (default), or exact text. "
                     "Narrow truncated results. Open live byte locators with their revision.", search,
@@ -179,7 +197,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         if tags or projects or status or area:
             gate_msg = _check_index_gate(gate, "list_notes")
             if gate_msg:
-                return gate_msg + "\nFiltering by tags/projects/status/area requires the index. Use list_notes with a folder filter or get_tags instead."
+                return _error("INDEX_UNAVAILABLE", gate_msg)
         from some_vault_some_mcp.tools.read import list_notes as _list_notes
         results, total = _list_notes(
             vault_path, db_path, folder, tags, projects, status, area,
@@ -208,11 +226,11 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             )
             return f"Created note at '{resolved}'."
         except ValueError as e:
-            return f"Error: {e}"
+            return _write_error(e, f"Error: {e}")
         except FileExistsError as e:
-            return f"Error: {e} Use append or update tools instead."
+            return _write_error(e, f"Error: {e} Use append or update tools instead.")
         except Exception as e:
-            return f"Error creating note: {e}"
+            return _write_error(e, f"Error creating note: {e}")
 
     _reg("create_note", "Create a new note with optional frontmatter (object or JSON string). Fails if it already exists. The .md extension is added automatically — do not add .md or other extensions to the path. Never create redirect stubs, backups, or temporary files.", create_note)
 
@@ -223,9 +241,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             await _append(vault_path, path, content)
             return f"Appended content to '{path}'."
         except FileNotFoundError:
-            return f"Error: Note not found: {path}"
+            return _error("NOT_FOUND", f"Error: Note not found: {path}")
         except Exception as e:
-            return f"Error appending: {e}"
+            return _write_error(e, f"Error appending: {e}")
 
     _reg("append_to_note", "Append text to the end of an existing note. The .md extension is added automatically.", append_to_note)
 
@@ -236,9 +254,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             await _prepend(vault_path, path, content)
             return f"Prepended content to '{path}'."
         except FileNotFoundError:
-            return f"Error: Note not found: {path}"
+            return _error("NOT_FOUND", f"Error: Note not found: {path}")
         except Exception as e:
-            return f"Error prepending: {e}"
+            return _write_error(e, f"Error prepending: {e}")
 
     _reg("prepend_to_note", "Insert text after frontmatter, before the note body. The .md extension is added automatically.", prepend_to_note)
 
@@ -248,9 +266,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             count = await update_note_frontmatter(vault_path, path, properties)
             return f"Updated frontmatter of '{path}' with {count} properties."
         except FileNotFoundError:
-            return f"Error: Note not found: {path}"
+            return _error("NOT_FOUND", f"Error: Note not found: {path}")
         except Exception as e:
-            return f"Error updating frontmatter: {e}"
+            return _write_error(e, f"Error updating frontmatter: {e}")
 
     _reg("update_frontmatter", "Merge properties (object or JSON string) into YAML frontmatter. Unlisted keys preserved. The .md extension is added automatically.", update_frontmatter)
 
@@ -262,7 +280,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             try:
                 check_blocked_suffixes(new_path, config.blocked_path_suffixes, config.blocked_suffix_message)
             except ValueError as e:
-                return f"Error: {e}"
+                return _write_error(e, f"Error: {e}")
         try:
             result = await _move(vault_path, old_path, new_path, update_links)
             lines = [f"Moved '{old_path}' to '{new_path}'."]
@@ -287,9 +305,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                     )
             return "\n".join(lines)
         except (FileNotFoundError, FileExistsError, ValueError) as e:
-            return f"Error: {e}"
+            return _write_error(e, f"Error: {e}")
         except Exception as e:
-            return f"Error moving note: {e}"
+            return _write_error(e, f"Error moving note: {e}")
 
     _reg("move_note", "Move or rename a note. Referencing wikilinks are updated by default. Check the result for any skipped files — do not create redirect stubs at the old path. The .md extension is added automatically. Do not use this to create backups; use delete_note instead (it moves to .trash).", move_note)
 
@@ -302,9 +320,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             method = "permanently deleted" if effective else "moved to trash"
             return f"Note '{path}' {method}."
         except FileNotFoundError:
-            return f"Error: Note not found: {path}"
+            return _error("NOT_FOUND", f"Error: Note not found: {path}")
         except Exception as e:
-            return f"Error deleting note: {e}"
+            return _write_error(e, f"Error deleting note: {e}")
 
     _reg("delete_note", "Delete a note. Moves to .trash by default (restore or empty trashed notes from within Obsidian or the filesystem — no tool lists/restores .trash); set permanent=true for an irreversible hard delete.", delete_note)
 
@@ -320,9 +338,9 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             path = await _create_daily(vault_path, date, content, template_path)
             return f"Created daily note at '{path}'."
         except FileExistsError as e:
-            return f"Error: {e}"
+            return _write_error(e, f"Error: {e}")
         except Exception as e:
-            return f"Error creating daily note: {e}"
+            return _write_error(e, f"Error creating daily note: {e}")
 
     _reg("create_daily_note", "Create a daily note for today or a given date. Fails if one exists.", create_daily_note)
 
@@ -343,7 +361,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     def get_backlinks(path: str):
         """List notes that link to a given note."""
         from some_vault_some_mcp.tools.links import get_backlinks as _backlinks
-        results = _backlinks(vault_path, path)
+        try:
+            results = _backlinks(vault_path, path)
+        except FileNotFoundError:
+            return _error("NOT_FOUND", f"Note not found: {path}")
         if not results:
             return f"No backlinks found for: {path}"
         lines = [f"Backlinks to: {path}", f"Found: {len(results)} backlink(s)\n"]
@@ -361,7 +382,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         try:
             result = _outlinks(vault_path, path)
         except FileNotFoundError:
-            return f"Note not found: {path}"
+            return _error("NOT_FOUND", f"Note not found: {path}")
         valid = result["valid"]
         broken = result["broken"]
         embeds = result["embeds"]
@@ -434,7 +455,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         try:
             results = _neighbors(vault_path, path, depth, direction)
         except FileNotFoundError:
-            return f"Note not found: {path}"
+            return _error("NOT_FOUND", f"Note not found: {path}")
         if not results:
             return f"No neighbors found for: {path} (depth: {depth}, direction: {direction})"
         lines = [
@@ -456,7 +477,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         status = _status(vault_path, db_path, provider.dimensions)
         index_state = "READY"
         if gate is not None and not gate.is_ready:
-            index_state = "FAILED: " + (gate.error or "unknown error") if gate.error else "INDEXING"
+            index_state = "FAILED: " + (gate.error or "unknown error") if gate.error is not None else "INDEXING"
         return (
             f"Vault Index Status:\n"
             f"  Status: {index_state}\n"
@@ -475,7 +496,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     def vault_reindex(path: str | None = None):
         if not reindex_lock.acquire(blocking=False):
-            return "A reindex is already running."
+            return _error("REINDEX_BUSY", "A reindex is already running.")
         try:
             return run_reindex(path)
         finally:
@@ -490,7 +511,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         """
         if gate is not None and not gate.is_ready:
             if gate.error is None:
-                return "vault_reindex is unavailable: the initial index is already being built."
+                return _error("INDEX_UNAVAILABLE", "vault_reindex is unavailable: the initial index is already being built.")
             # Prior failure — fall through and retry, recovering on success.
         from some_vault_some_mcp.tools.index import vault_reindex as _reindex
         try:
@@ -499,9 +520,15 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             # A failed compatible generation rebuild leaves the prior active
             # table queryable. Only fail the gate when no active table remains.
             from some_vault_some_mcp.core.indexer import has_compatible_index
-            if gate is not None and not has_compatible_index(db_path, provider):
-                gate.set_failed(str(e))
-            return f"Reindex failed: {e}"
+            if gate is not None:
+                try:
+                    compatible = has_compatible_index(db_path, provider)
+                except Exception:
+                    logger.exception("Unable to check the index after reindex failure")
+                    compatible = False
+                if not compatible:
+                    gate.set_failed(str(e))
+            return _error("REINDEX_FAILED", f"Reindex failed: {e}")
         if gate is not None and not gate.is_ready:
             gate.reset_to_ready()
         return (
@@ -534,9 +561,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     def read_canvas(path: str):
         """Read the structure of a canvas file."""
         from some_vault_some_mcp.tools.canvas import read_canvas as _read
-        canvas = _read(vault_path, path)
+        try:
+            canvas = _read(vault_path, path)
+        except (ValueError, OSError) as exc:
+            return _error("READ_FAILED", str(exc))
         if canvas is None:
-            return f"Canvas not found: {path}"
+            return _error("NOT_FOUND", f"Canvas not found: {path}")
         lines = [f"Canvas: {path}"]
         lines.append(f"Nodes: {len(canvas.nodes)} | Edges: {len(canvas.edges)}\n")
         if canvas.nodes:
@@ -563,10 +593,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 config.blocked_path_suffixes, config.blocked_suffix_message,
             )
             return f"Created canvas at '{resolved}'."
-        except FileExistsError as e:
-            return f"Error: {e}"
-        except (ValueError, FileNotFoundError) as e:
-            return ToolResult(content=f"Error: {e}", is_error=True)
+        except (ValueError, OSError) as e:
+            return _write_error(e, f"Error: {e}")
 
     _reg("create_canvas", "Create a new .canvas file with optional nodes and edges (arrays of objects or JSON strings).", create_canvas)
 
@@ -596,8 +624,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 x=x, y=y, width=width, height=height, color=color,
             )
             return f"Added {node_type} node [{result['id']}] at ({result['x']}, {result['y']})."
-        except (ValueError, FileNotFoundError) as e:
-            return f"Error: {e}"
+        except (ValueError, OSError) as e:
+            return _write_error(e, f"Error: {e}")
 
     _reg("add_canvas_node", "Add a node (text/file/link/group) to a canvas. Auto-layout when position omitted.", add_canvas_node)
 
@@ -623,8 +651,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 color=color, text=text, file=file, url=url, label=label,
             )
             return f"Updated node [{node_id}]."
-        except (ValueError, FileNotFoundError) as e:
-            return f"Error: {e}"
+        except (ValueError, OSError) as e:
+            return _write_error(e, f"Error: {e}")
 
     _reg("update_canvas_node", "Update any property of an existing canvas node by ID.", update_canvas_node)
 
@@ -637,9 +665,11 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 lines.append(f"Cleaned up {len(result['removed_edges'])} dangling edge(s).")
             if result["not_found"]:
                 lines.append(f"Not found: {', '.join(result['not_found'])}")
+                if not result["removed_nodes"]:
+                    return _error("NOT_FOUND", "\n".join(lines))
             return "\n".join(lines)
-        except (ValueError, FileNotFoundError) as e:
-            return f"Error: {e}"
+        except (ValueError, OSError) as e:
+            return _write_error(e, f"Error: {e}")
 
     _reg("remove_canvas_nodes", "Remove nodes by ID (non-empty array of non-blank strings or JSON string). Auto-removes dangling edges.", remove_canvas_nodes)
 
@@ -664,8 +694,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 color=color, label=label,
             )
             return f"Added edge [{edge_id}] from {from_node} to {to_node}."
-        except (ValueError, FileNotFoundError) as e:
-            return f"Error: {e}"
+        except (ValueError, OSError) as e:
+            return _write_error(e, f"Error: {e}")
 
     _reg("add_canvas_edge", "Add an edge between two canvas nodes with full property support.", add_canvas_edge)
 
@@ -689,8 +719,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 color=color, label=label,
             )
             return f"Updated edge [{edge_id}]."
-        except (ValueError, FileNotFoundError) as e:
-            return f"Error: {e}"
+        except (ValueError, OSError) as e:
+            return _write_error(e, f"Error: {e}")
 
     _reg("update_canvas_edge", "Update properties of an existing canvas edge by ID.", update_canvas_edge)
 
@@ -701,9 +731,11 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             lines = [f"Removed {len(result['removed'])} edge(s)."]
             if result["not_found"]:
                 lines.append(f"Not found: {', '.join(result['not_found'])}")
+                if not result["removed"]:
+                    return _error("NOT_FOUND", "\n".join(lines))
             return "\n".join(lines)
-        except (ValueError, FileNotFoundError) as e:
-            return f"Error: {e}"
+        except (ValueError, OSError) as e:
+            return _write_error(e, f"Error: {e}")
 
     _reg("remove_canvas_edges", "Remove edges by ID (non-empty array of non-blank strings or JSON string).", remove_canvas_edges)
 

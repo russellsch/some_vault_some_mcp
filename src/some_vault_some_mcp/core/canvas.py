@@ -26,10 +26,7 @@ def parse_canvas(raw: str) -> CanvasData:
     nodes_raw = data.pop("nodes", [])
     edges_raw = data.pop("edges", [])
 
-    nodes = [CanvasNode(**n) for n in nodes_raw]
-    edges = [CanvasEdge(**e) for e in edges_raw]
-
-    return CanvasData(nodes=nodes, edges=edges, extra=data)
+    return CanvasData(nodes=nodes_raw, edges=edges_raw, extra=data)
 
 
 def serialize_canvas(canvas: CanvasData) -> str:
