@@ -235,8 +235,8 @@ def _bound_sdk(mcp, middleware, current_uri):
             server_meta.reset(token)
 
     async def read(ctx, call_next, uri):
-        if isinstance(uri, str) and uri.startswith("obsidian://tags/") and "%" in uri:
-            # FastMCP decodes the cursor but echoes the longer raw URI on the wire.
+        if isinstance(uri, str) and uri.startswith("obsidian://tags/") and any(c in uri for c in "%?#"):
+            # FastMCP matches the decoded path but echoes the longer raw URI on the wire.
             raise MCPError(code=-32602, message="Use the tag cursor exactly as returned.")
         if not isinstance(uri, str) or not (uri.startswith("obsidian://note/") or uri == "obsidian://daily"):
             return await call_next(ctx)
