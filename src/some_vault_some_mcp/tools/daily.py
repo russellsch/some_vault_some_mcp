@@ -8,6 +8,7 @@ from pathlib import Path
 
 from some_vault_some_mcp.core.dates import format_moment_date, parse_date_str
 from some_vault_some_mcp.core.frontmatter import parse_frontmatter
+from some_vault_some_mcp.core.note_source import MAX_SOURCE
 from some_vault_some_mcp.core.paths import resolve_internal, resolve_vault_path, VaultPathError, ensure_md_extension
 from some_vault_some_mcp.tools.write import create_note
 
@@ -127,6 +128,7 @@ async def create_daily_note(
     date: str | None = None,
     content: str | None = None,
     template_path: str | None = None,
+    *, max_source_bytes: int = MAX_SOURCE,
 ) -> str:
     """Create a daily note. Returns the vault-relative path created.
 
@@ -153,5 +155,5 @@ async def create_daily_note(
         except Exception as e:
             raise ValueError(f"Error reading template: {e}")
 
-    await create_note(vault_path, rel_path, final_content)
+    await create_note(vault_path, rel_path, final_content, max_source_bytes=max_source_bytes)
     return rel_path

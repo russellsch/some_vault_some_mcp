@@ -27,7 +27,7 @@ from some_vault_some_mcp.core.frontmatter import (
     serialize_frontmatter,
     update_frontmatter,
 )
-from some_vault_some_mcp.core.note_source import EditError, body_offset
+from some_vault_some_mcp.core.note_source import MAX_SOURCE, EditError, body_offset
 from some_vault_some_mcp.core.paths import (
     check_blocked_suffixes,
     discoverable_note_path,
@@ -40,6 +40,15 @@ from some_vault_some_mcp.core.wikilinks import iter_wikilinks, resolve_wikilink,
 logger = logging.getLogger(__name__)
 
 
+class NoteSizeError(ValueError):
+    pass
+
+
+def _check_size(size, limit):
+    if size > limit:
+        raise NoteSizeError(f"The note exceeds {limit} bytes.")
+
+
 async def create_note(
     vault_path: str,
     path: str,
@@ -47,6 +56,7 @@ async def create_note(
     frontmatter: dict | None = None,
     blocked_suffixes: list[str] | None = None,
     blocked_message: str = "",
+    *, max_source_bytes: int = MAX_SOURCE,
 ) -> str:
     """Create a new note. Raises FileExistsError if note already exists.
 
@@ -65,6 +75,9 @@ async def create_note(
     if frontmatter:
         final_content = serialize_frontmatter(frontmatter, content)
 
+    # atomic_create writes UTF-8 with platform newline translation.
+    _check_size(len(final_content.replace("\n", os.linesep).encode()), max_source_bytes)
+
     async def _create():
         p = Path(full_path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -80,21 +93,22 @@ async def create_note(
     return resolved_path
 
 
-async def _rewrite_note(vault_path, path, transform):
+async def _rewrite_note(vault_path, path, transform, max_source_bytes):
     rel = ensure_md_extension(path)
     try:
         target = resolve_vault_path(vault_path, rel)
         async with file_locks(target):
-            note = _scan_note(vault_path, rel)
+            note = _scan_note(vault_path, rel, max_source_bytes)
             if note.path != target:
                 raise ValueError("Note path changed. Retry the write.")
             note.raw.decode()  # Never replace malformed bytes during a write.
             match = re.search(rb"\r\n?|\n", note.raw)
             newline = match[0] if match else b"\n"
             output = transform(note.raw, newline)
+            _check_size(len(output), max_source_bytes)
 
             def verify():
-                if _scan_note(vault_path, rel) != note:
+                if _scan_note(vault_path, rel, max_source_bytes) != note:
                     raise ValueError("Note changed. Retry the write.")
 
             await atomic_replace_bytes(target, output, verify)
@@ -108,7 +122,8 @@ def _inserted(content, newline):
     return re.sub(rb"\r\n?|\n", newline, content.encode())
 
 
-async def append_to_note(vault_path: str, path: str, content: str) -> None:
+async def append_to_note(vault_path: str, path: str, content: str,
+                         *, max_source_bytes: int = MAX_SOURCE) -> None:
     """Append content to end of existing note."""
     def append(raw, newline):
         separator = b"" if raw.endswith((b"\n", b"\r")) else newline
@@ -116,7 +131,7 @@ async def append_to_note(vault_path: str, path: str, content: str) -> None:
             body_offset(raw + separator)
         return _join_body(raw + separator, _inserted(content, newline))
 
-    await _rewrite_note(vault_path, path, append)
+    await _rewrite_note(vault_path, path, append, max_source_bytes)
 
 
 def _join_body(prefix, body):
@@ -128,7 +143,8 @@ def _join_body(prefix, body):
     return prefix + body
 
 
-async def prepend_to_note(vault_path: str, path: str, content: str) -> None:
+async def prepend_to_note(vault_path: str, path: str, content: str,
+                          *, max_source_bytes: int = MAX_SOURCE) -> None:
     """Insert content after frontmatter, before body."""
     def prepend(raw, newline):
         start = body_offset(raw)
@@ -139,10 +155,11 @@ async def prepend_to_note(vault_path: str, path: str, content: str) -> None:
         inserted = _inserted(content, newline) + newline
         return _join_body(_join_body(prefix, inserted), raw[start:])
 
-    await _rewrite_note(vault_path, path, prepend)
+    await _rewrite_note(vault_path, path, prepend, max_source_bytes)
 
 
-async def update_note_frontmatter(vault_path: str, path: str, properties: dict) -> int:
+async def update_note_frontmatter(vault_path: str, path: str, properties: dict,
+                                  *, max_source_bytes: int = MAX_SOURCE) -> int:
     """Merge properties into existing frontmatter. Returns count of properties written."""
     def merge(raw, newline):
         start = body_offset(raw)
@@ -153,7 +170,7 @@ async def update_note_frontmatter(vault_path: str, path: str, properties: dict) 
             raise ValueError("Cannot safely write the frontmatter boundary.")
         return output
 
-    await _rewrite_note(vault_path, path, merge)
+    await _rewrite_note(vault_path, path, merge, max_source_bytes)
     return len(properties)
 
 
@@ -212,12 +229,19 @@ def _identity(info: os.stat_result, generation: int) -> tuple[int, int, int, int
     return info.st_dev, info.st_ino, info.st_ctime_ns, generation
 
 
-def _scan_note(vault_path: str, rel: str) -> _ScannedNote:
+def _scan_note(vault_path: str, rel: str, max_source_bytes: int | None = None) -> _ScannedNote:
     path = resolve_vault_path(vault_path, rel)
     generation = file_generation(path)
     with open(path, "rb") as stream:
-        identity = _identity(os.fstat(stream.fileno()), generation)
-        return _ScannedNote(path, stream.read(), identity)
+        info = os.fstat(stream.fileno())
+        if max_source_bytes is None:
+            raw = stream.read()
+        else:
+            _check_size(info.st_size, max_source_bytes)
+            raw = stream.read(info.st_size + 1)
+            if len(raw) != info.st_size:
+                raise ValueError("Note changed. Retry the write.")
+        return _ScannedNote(path, raw, _identity(info, generation))
 
 
 async def move_note(

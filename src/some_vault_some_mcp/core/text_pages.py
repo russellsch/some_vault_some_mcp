@@ -3,11 +3,11 @@
 import hashlib
 import re
 
-from .note_source import EditError, fits, json_text, wire_size
+from .note_source import EditError, json_text, wire_size
 
 
-def text_page(text, cursor, budget, scope):
-    if cursor is None and len(text) <= budget and wire_size(text) <= budget:
+def text_page(text, cursor, budget, scope, *, uri=None):
+    if cursor is None and len(text) <= budget and wire_size(text, uri=uri) <= budget:
         return text
 
     digest = hashlib.sha256(json_text(scope).encode())
@@ -23,13 +23,16 @@ def text_page(text, cursor, budget, scope):
     def page(end):
         return {"text": text[start:end], "next_cursor": f"{key}.{end}" if end < len(text) else None}
 
+    def fits(end):
+        return wire_size(json_text(page(end)), uri=uri) <= budget
+
     high = min(len(text), start + budget)
-    if high == len(text) and fits(page(high), budget):
+    if high == len(text) and fits(high):
         return json_text(page(high))
     low = start
     while low + 1 < high:
         mid = (low + high) // 2
-        if fits(page(mid), budget):
+        if fits(mid):
             low = mid
         else:
             high = mid
