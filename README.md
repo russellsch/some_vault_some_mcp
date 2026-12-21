@@ -178,9 +178,9 @@ Read a single note with parsed frontmatter and tags.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
-| `path` | string | (required) | Vault-relative path to the note. Extension-agnostic — `todo` and `todo.md` both resolve to `todo.md`. A bare basename resolves Obsidian-style to a matching note anywhere in the vault. |
+| `path` | string | (required) | Vault-relative path to the note. Extension-agnostic — `todo` and `todo.md` both resolve to `todo.md`. A literal path wins. A bare name can also match a unique basename anywhere in the vault. A supplied folder must match. |
 
-Fitting reads retain the original display text. Large reads immediately return a `note_page`. To request the raw file from the beginning, even for short notes, pass `max_bytes` between 512 and the server limit. A smaller budget applies to the whole reply. If it cannot hold a character and the required fields, increase it. No request bypasses the source ceiling.
+Fitting literal reads retain the original display text. Large reads and basename or case fallbacks return a `note_page` with the exact `resolved_path`. To request the raw file from the beginning, even for short notes, pass `max_bytes` between 512 and the server limit. A smaller budget applies to the whole reply. If it cannot hold a character and the required fields, increase it. No request bypasses the source ceiling.
 
 ```json
 {"path":"Projects/Website.md","max_bytes":4096}
@@ -245,7 +245,7 @@ Find a literal passage without loading the whole file into the model's context.
 {"path":"Projects/Website.md","query":"- [ ] Review","context_lines":2}
 ```
 
-The default search ignores case and shows three lines of context on either side. Set `case_sensitive=true` for exact spelling. Use `max_bytes` between 512 and the configured response limit to request a smaller page. A 512-byte budget can be too small for a match with a cursor. The requested size must fit at least one match with its continuation. Repeat the same arguments with `cursor` set to `next_cursor` until it is null. If the revision changes, restart lookup.
+The default search ignores case and shows three lines of context on either side. Set `case_sensitive=true` for exact spelling. Use `max_bytes` between 512 and the configured response limit to request a smaller page. A 512-byte budget can be too small for a match with a cursor. The requested size must fit at least one match with its continuation. For each continuation, use the returned `resolved_path` as `path`, keep the query and options unchanged, and set `cursor` to `next_cursor` until it is null. If the revision changes, restart lookup.
 
 The `note_matches` result includes `resolved_path`, `revision`, `query`, `matches`, `next_cursor` and `truncated`. Each match includes a one-based physical line, a verbatim snippet, a clipping flag and edit eligibility. `match_range` is a half-open UTF-8 byte range. Subtract `snippet_start_byte` from both offsets to slice the encoded snippet. `page_start_byte` is the line start. Section IDs and breadcrumbs appear when available. Copy the actual spelling and whitespace into an edit.
 
@@ -582,7 +582,7 @@ when the path is omitted.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
-| `path` | string | `null` | Vault-relative path to reindex a single note. Omit for full vault |
+| `path` | string | `null` | Vault-relative path to reindex a single note. Extensionless paths accept a unique basename. Use an exact `.md` path for a deletion. Omit for full vault |
 
 ## MCP resources
 

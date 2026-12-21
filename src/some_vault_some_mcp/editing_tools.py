@@ -163,7 +163,7 @@ def register_notes(mcp, register, config, limits, names, navigation_only):
                           expected_revision=expected_revision, include_descendants=include_descendants,
                           cursor=cursor, max_bytes=max_bytes)
 
-    expose(get_note, "Read Markdown with tags and metadata. Large notes or explicit max_bytes return a "
+    expose(get_note, "Read Markdown by vault-relative path or unique basename. Basename fallback, large notes or explicit max_bytes return a "
            "note_page with exact content, range, revision and next_cursor. Repeat with resolved_path "
            "and cursor. To seek, supply start_byte and expected_revision. Use read_tools for lookup.")
     expose(get_daily_note, "Read today's note or YYYY-MM-DD. Large notes return a note_page with date, "
@@ -175,7 +175,7 @@ def register_notes(mcp, register, config, limits, names, navigation_only):
            "section_id and include_descendants with cursor instead of expected_revision.")
     for fn, description in (
         (find_in_note, "Find literal text in one live Markdown note. Copy exact snippets, 1-based lines and "
-                       "revision for editing. Repeat the same query and options with next_cursor as cursor. "
+                       "revision for editing. Repeat resolved_path as path and the same query and options with next_cursor as cursor. "
                        f"Use max_bytes from {MIN_RESPONSE} to {limits.response}."),
         (edit_note, "Replace one exact Markdown body passage at a vault-relative path. Repeat an anchor to insert, "
                     "use empty new_string to delete. Constrain by starting line or section (includes children). "

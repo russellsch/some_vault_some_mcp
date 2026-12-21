@@ -226,6 +226,11 @@ async def test_fitting_legacy_and_disabled_reader(tmp_path):
     async with Client(server(tmp_path, disabled_tools={"get_note"}, max_read_response_bytes=1024)) as client:
         response, = await client.read_resource("obsidian://note/" + path.name)
         assert json.loads(response.text)["code"] == "NAVIGATION_DISABLED"
+        (tmp_path / "nested").mkdir()
+        (tmp_path / "nested/short.md").write_text("short")
+        response, = await client.read_resource("obsidian://note/short")
+        page = json.loads(response.text)
+        assert page["content"] == "short" and page["next_cursor"] is None
 
 
 @pytest.mark.parametrize(("mode", "budget"), [("legacy", 600), ("auto", 720)])

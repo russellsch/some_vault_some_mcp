@@ -98,6 +98,10 @@ def resolve_wikilink(
     if not clean:
         return None
 
+    literal = clean if clean.lower().endswith(".md") else clean + ".md"
+    if literal in all_note_paths:
+        return literal
+
     # Strip .md extension for comparison
     norm = clean
     if norm.lower().endswith(".md"):
@@ -112,6 +116,9 @@ def resolve_wikilink(
 
     # 2. Path-suffix match (only when link contains /)
     if "/" in norm:
+        for p in all_note_paths:
+            if p.endswith("/" + literal):
+                return p
         for p in all_note_paths:
             p_norm = p[:-3] if p.lower().endswith(".md") else p
             if p_norm.lower().endswith("/" + norm_lower):
@@ -131,6 +138,7 @@ def resolve_wikilink(
         src_dir = str(PurePosixPath(current_note_path).parent)
         candidates.sort(key=lambda c: (
             -_shared_depth(src_dir, str(PurePosixPath(c).parent)),
+            PurePosixPath(c).name != PurePosixPath(literal).name,
             len(c),
         ))
         return candidates[0]

@@ -84,3 +84,9 @@ def test_resolve_proximity_tiebreak():
     # Source is in a/b/ — should prefer a/b/note.md
     result = resolve_wikilink("note", "a/b/source.md", notes)
     assert result == "a/b/note.md"
+
+
+def test_literal_spelling_breaks_ties_for_nested_paths():
+    notes = ["root/folder/Task.MD", "root/folder/task.md"]
+    for target in ("task.md", "folder/task.md", "root/folder/task.md"):
+        assert resolve_wikilink(target, "root/ref.md", notes) == "root/folder/task.md"

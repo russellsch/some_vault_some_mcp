@@ -562,11 +562,12 @@ def test_walk_keeps_readable_notes_on_stat_failure(tmp_path, monkeypatch):
     assert read_all(str(tmp_path)) == (["ok.md"], {"ok.md": "hello"})
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows glob includes uppercase .MD")
-def test_move_scan_ignores_undiscoverable_broken_link(tmp_path):
+@pytest.mark.skipif(os.name == "nt", reason="requires symlink support")
+def test_move_scan_refuses_unreadable_mixed_case_markdown(tmp_path):
     (tmp_path / "dangling.MD").symlink_to("missing")
     (tmp_path / "note.md").write_bytes(b"body")
-    assert write._move_paths(str(tmp_path)) == ["note.md"]
+    with pytest.raises(ValueError, match="Cannot scan"):
+        write._move_paths(str(tmp_path))
 
 
 @pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
@@ -623,3 +624,29 @@ async def test_zero_file_ids_cannot_turn_a_directory_collision_into_success(tmp_
     assert source.read_bytes() == b"source"
     assert child.read_bytes() == b"keep"
     assert (tmp_path / "ref.md").read_bytes() == b"[[A/Foo]]"
+
+
+async def test_move_respects_root_note_with_uppercase_extension(tmp_path):
+    (tmp_path / "project").mkdir()
+    (tmp_path / "old.MD").write_text("root")
+    (tmp_path / "project/old.md").write_text("nested")
+    referrer = tmp_path / "ref.md"
+    referrer.write_text("[[old]]")
+    assert links.get_outlinks(str(tmp_path), "ref")["valid"][0]["resolved_path"] == "old.MD"
+    await write.move_note(str(tmp_path), "project/old.md", "new.md")
+    assert referrer.read_text() == "[[old]]"
+
+
+async def test_move_refuses_case_colliding_source_before_rewriting(tmp_path):
+    (tmp_path / "Task.MD").write_text("upper")
+    if (tmp_path / "Task.md").exists():
+        pytest.skip("requires case-sensitive filenames")
+    (tmp_path / "Task.md").write_text("lower")
+    referrer = tmp_path / "ref.md"
+    referrer.write_text("[[Task.md]]")
+    with pytest.raises(ValueError, match="source"):
+        await write.move_note(str(tmp_path), "Task.MD", "Archive.md")
+    assert referrer.read_text() == "[[Task.md]]"
+    assert (tmp_path / "Task.MD").read_text() == "upper"
+    assert not (tmp_path / "Archive.md").exists()
+    assert links.get_outlinks(str(tmp_path), "ref")["valid"][0]["resolved_path"] == "Task.md"

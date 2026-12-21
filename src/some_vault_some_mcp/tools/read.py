@@ -8,7 +8,7 @@ from some_vault_some_mcp.core.frontmatter import parse_frontmatter, extract_all_
 from some_vault_some_mcp.core.paths import (
     VaultPathError,
     ensure_md_extension,
-    resolve_note_path,
+    resolve_note_reference,
     resolve_vault_path,
     walk_vault,
 )
@@ -17,27 +17,10 @@ from some_vault_some_mcp.models import NoteContent, NoteMetadata
 logger = logging.getLogger(__name__)
 
 
-def _resolve_note_relpath(vault_path: str, path: str) -> str | None:
-    """Map a user-supplied note reference to a vault-relative .md path.
-
-    Fast path: the literal path (with .md ensured) when it exists on disk.
-    Fallback: Obsidian-style resolution (exact relative path or basename)
-    against every note in the vault.
-    """
-    candidate = ensure_md_extension(path)
-    try:
-        full_path = resolve_vault_path(vault_path, candidate)
-    except VaultPathError:
-        return None
-    if Path(full_path).exists():
-        return candidate
-    return resolve_note_path(candidate, walk_vault(vault_path))
-
-
 def get_note(vault_path: str, path: str) -> NoteContent | None:
     """Read a single note. Path is extension-agnostic and resolves
     Obsidian-style ("todo", "todo.md", and a bare basename all work)."""
-    rel_path = _resolve_note_relpath(vault_path, path)
+    rel_path = resolve_note_reference(vault_path, path)
     if rel_path is None:
         return None
 
@@ -287,11 +270,12 @@ def read_page(vault_path, limits, names, *, mode="note", path=None, date=None, c
               include_descendants=False, uri=None):
     """Resolve a caller's first read once. Never retarget a bound request by basename."""
     from ..core.note_pages import invalid_cursor, page, parse_cursor
-    from ..core.note_source import EditError, read_snapshot, wire_size
+    from ..core.note_source import EditError, read_snapshot, resolve_read_path, wire_size
     from . import daily
 
     parsed = parse_cursor(cursor)
     bound = parsed is not None or expected_revision is not None or start_byte is not None or mode == "section"
+    fallback = False
     clock = formatted = None
     if mode == "daily":
         try:
@@ -308,21 +292,14 @@ def read_page(vault_path, limits, names, *, mode="note", path=None, date=None, c
         except ValueError:
             raise EditError("INVALID_ARGUMENT", "Invalid daily note settings or date. Use YYYY-MM-DD.") from None
     elif not bound:
-        if (not path or len(path) > 4096 or path.startswith(("/", "\\"))
-                or ".." in path.replace("\\", "/").split("/") or path[1:2] == ":"):
-            raise EditError("INVALID_PATH", "Use a vault-relative note path.")
-        try:
-            resolved = _resolve_note_relpath(vault_path, path)
-        except (OSError, ValueError):
-            raise EditError("INVALID_PATH", "Cannot resolve the note path.") from None
-        if resolved is None:
-            raise EditError("NOT_FOUND", "Note not found.")
-        path = Path(resolved).as_posix()
+        resolved = resolve_read_path(vault_path, path)
+        fallback = resolved != Path(ensure_md_extension(path)).as_posix()
+        path = resolved
 
     note = read_snapshot(vault_path, path, limits=limits)
     if bound and note.path != path:
         raise invalid_cursor() if parsed else EditError("INVALID_PATH", "Use the exact resolved_path.")
-    if mode in ("daily", "note") and not bound and max_bytes is None:
+    if mode in ("daily", "note") and not bound and not fallback and max_bytes is None:
         try:
             text = _legacy_text(note, formatted, uri is not None)
         except (AttributeError, TypeError, ValueError, RecursionError):
@@ -334,8 +311,9 @@ def read_page(vault_path, limits, names, *, mode="note", path=None, date=None, c
         mode, formatted, clock = "note", None, None
     reader = "get_daily_note" if mode == "daily" else "get_note"
     tools = [names[key] for key in (reader, "find_in_note") if key in names]
-    if uri and reader not in names:
-        raise EditError("NAVIGATION_DISABLED", "No enabled tool can continue this resource.")
-    return page(note, mode=mode, parsed=parsed, start_byte=start_byte, expected_revision=expected_revision,
+    result = page(note, mode=mode, parsed=parsed, start_byte=start_byte, expected_revision=expected_revision,
                 max_bytes=max_bytes, section_id=section_id, descendants=include_descendants,
                 clock=clock, date=formatted, read_tools=tools, uri=uri)
+    if uri and reader not in names and result["next_cursor"]:
+        raise EditError("NAVIGATION_DISABLED", "No enabled tool can continue this resource.")
+    return result
