@@ -81,7 +81,15 @@ class NoteArguments(Middleware):
                     size += len(value.encode()) if len(value) <= MAX_ARGUMENT_BYTES else MAX_ARGUMENT_BYTES + 1
                     if size > MAX_ARGUMENT_BYTES:
                         raise EditError("LIMIT_EXCEEDED", "Text arguments exceed 8 MiB.")
-        except (ValidationError, UnicodeError):
+        except ValidationError as exc:
+            error = exc.errors(include_input=False, include_url=False)[0]
+            field = error["loc"][0] if error["loc"] else None
+            message = "Check argument names, types and UTF-8."
+            if field in self.schemas[context.message.name].model_fields:
+                message = f"{field}: {error['msg']}"
+            return _result(dict(kind="error", code="INVALID_ARGUMENT", message=message),
+                           self.budget, context.message.name in self.mixed)
+        except UnicodeError:
             return _result(dict(kind="error", code="INVALID_ARGUMENT", message="Check argument names, types and UTF-8."), self.budget, context.message.name in self.mixed)
         except EditError as exc:
             return _result(dict(kind="error", code=exc.code, message=str(exc), **exc.extras), self.budget, context.message.name in self.mixed)
