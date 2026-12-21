@@ -72,3 +72,18 @@ async def test_provider_and_reindex_failures(tmp_path, monkeypatch):
             result = await client.call_tool_mcp(name, args)
             assert result.is_error and json.loads(result.content[0].text)["code"] == code
             assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 512
+
+
+async def test_canvas_io_errors(tmp_path, monkeypatch):
+    from some_vault_some_mcp.tools import canvas
+
+    (tmp_path / "bad.canvas").write_text("{")
+
+    async def denied(*args, **kwargs):
+        raise PermissionError("read only")
+
+    monkeypatch.setattr(canvas, "create_canvas", denied)
+    async with Client(build_server(VaultMcpConfig(vault_path=str(tmp_path)), None)) as client:
+        for name, code in (("read_canvas", "READ_FAILED"), ("create_canvas", "WRITE_FAILED")):
+            result = await client.call_tool_mcp(name, {"path": "bad"})
+            assert result.is_error and json.loads(result.content[0].text)["code"] == code

@@ -5,9 +5,11 @@ import json
 import logging
 import threading
 from functools import wraps
+from typing import Annotated
 
 from fastmcp import FastMCP
 from fastmcp.tools import ToolResult
+from pydantic import Field, Json
 
 from .core.note_source import EditError, NoteLimits, json_text
 from .editing_tools import register_notes
@@ -16,6 +18,12 @@ from some_vault_some_mcp.config import VaultMcpConfig, apply_override
 from some_vault_some_mcp.core.embeddings import EmbeddingProvider
 
 logger = logging.getLogger(__name__)
+
+
+_Fields = dict | Json[dict]
+_CanvasItems = list[dict] | Json[list[dict]]
+_Ids = Annotated[list[Annotated[str, Field(pattern=r"\S")]], Field(min_length=1)]
+_CanvasIds = _Ids | Json[_Ids]
 
 
 def _error(code: str, message: str) -> ToolResult:
@@ -209,21 +217,11 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     )
 
     # ── write ─────────────────────────────────────────────────────────────
-    async def create_note(path: str, content: str, frontmatter: str | None = None):
-        """Create a new note. Fails if it already exists.
-
-        frontmatter: JSON string of frontmatter fields, e.g. '{"title":"My Note","tags":["idea"]}'.
-        """
+    async def create_note(path: str, content: str, frontmatter: _Fields | None = None):
         from some_vault_some_mcp.tools.write import create_note as _create_note
-        fm = None
-        if frontmatter:
-            try:
-                fm = json.loads(frontmatter)
-            except json.JSONDecodeError:
-                return _error("INVALID_ARGUMENT", "Error: Invalid JSON in frontmatter parameter.")
         try:
             resolved = await _create_note(
-                vault_path, path, content, fm,
+                vault_path, path, content, frontmatter,
                 config.blocked_path_suffixes, config.blocked_suffix_message,
             )
             return f"Created note at '{resolved}'."
@@ -234,7 +232,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return _write_error(e, f"Error creating note: {e}")
 
-    _reg("create_note", "Create a new note. Fails if it already exists. The .md extension is added automatically — do not add .md or other extensions to the path. Never create redirect stubs, backups, or temporary files.", create_note)
+    _reg("create_note", "Create a new note with optional frontmatter (object or JSON string). Fails if it already exists. The .md extension is added automatically — do not add .md or other extensions to the path. Never create redirect stubs, backups, or temporary files.", create_note)
 
     async def append_to_note(path: str, content: str):
         """Append text to end of an existing note."""
@@ -262,25 +260,17 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("prepend_to_note", "Insert text after frontmatter, before the note body. The .md extension is added automatically.", prepend_to_note)
 
-    async def update_frontmatter(path: str, properties: str):
-        """Merge key-value pairs into YAML frontmatter.
-
-        properties: JSON string of key-value pairs, e.g. '{"status":"done","tags":["review"]}'.
-        """
+    async def update_frontmatter(path: str, properties: _Fields):
         from some_vault_some_mcp.tools.write import update_note_frontmatter
         try:
-            parsed = json.loads(properties)
-        except json.JSONDecodeError:
-            return _error("INVALID_ARGUMENT", "Error: Invalid JSON in properties parameter.")
-        try:
-            count = await update_note_frontmatter(vault_path, path, parsed)
+            count = await update_note_frontmatter(vault_path, path, properties)
             return f"Updated frontmatter of '{path}' with {count} properties."
         except FileNotFoundError:
             return _error("NOT_FOUND", f"Error: Note not found: {path}")
         except Exception as e:
             return _write_error(e, f"Error updating frontmatter: {e}")
 
-    _reg("update_frontmatter", "Merge key-value pairs into YAML frontmatter. Unlisted keys preserved. The .md extension is added automatically.", update_frontmatter)
+    _reg("update_frontmatter", "Merge properties (object or JSON string) into YAML frontmatter. Unlisted keys preserved. The .md extension is added automatically.", update_frontmatter)
 
     async def move_note(old_path: str, new_path: str, update_links: bool = True):
         """Move or rename a note, optionally rewriting wikilinks."""
@@ -565,7 +555,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     def read_canvas(path: str):
         """Read the structure of a canvas file."""
         from some_vault_some_mcp.tools.canvas import read_canvas as _read
-        canvas = _read(vault_path, path)
+        try:
+            canvas = _read(vault_path, path)
+        except (ValueError, OSError) as exc:
+            return _error("READ_FAILED", str(exc))
         if canvas is None:
             return _error("NOT_FOUND", f"Canvas not found: {path}")
         lines = [f"Canvas: {path}"]
@@ -586,37 +579,18 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     _reg("read_canvas", "Read canvas structure (nodes + edges).", read_canvas)
 
-    async def create_canvas(path: str, nodes: str | None = None, edges: str | None = None):
-        """Create a new canvas file. Fails if it already exists.
-
-        nodes: JSON array of node objects, e.g. '[{"type":"text","text":"Hello"}]'
-        edges: JSON array of edge objects.
-        """
+    async def create_canvas(path: str, nodes: _CanvasItems | None = None, edges: _CanvasItems | None = None):
         from some_vault_some_mcp.tools.canvas import create_canvas as _create
-        parsed_nodes = None
-        parsed_edges = None
-        if nodes:
-            try:
-                parsed_nodes = json.loads(nodes)
-            except json.JSONDecodeError:
-                return _error("INVALID_ARGUMENT", "Error: Invalid JSON in nodes parameter.")
-        if edges:
-            try:
-                parsed_edges = json.loads(edges)
-            except json.JSONDecodeError:
-                return _error("INVALID_ARGUMENT", "Error: Invalid JSON in edges parameter.")
         try:
             resolved = await _create(
-                vault_path, path, parsed_nodes, parsed_edges,
+                vault_path, path, nodes, edges,
                 config.blocked_path_suffixes, config.blocked_suffix_message,
             )
             return f"Created canvas at '{resolved}'."
-        except FileExistsError as e:
-            return _write_error(e, f"Error: {e}")
-        except (ValueError, FileNotFoundError) as e:
+        except (ValueError, OSError) as e:
             return _write_error(e, f"Error: {e}")
 
-    _reg("create_canvas", "Create a new .canvas file with optional initial nodes/edges.", create_canvas)
+    _reg("create_canvas", "Create a new .canvas file with optional nodes and edges (arrays of objects or JSON strings).", create_canvas)
 
     async def add_canvas_node(
         canvas_path: str,
@@ -644,7 +618,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 x=x, y=y, width=width, height=height, color=color,
             )
             return f"Added {node_type} node [{result['id']}] at ({result['x']}, {result['y']})."
-        except (ValueError, FileNotFoundError) as e:
+        except (ValueError, OSError) as e:
             return _write_error(e, f"Error: {e}")
 
     _reg("add_canvas_node", "Add a node (text/file/link/group) to a canvas. Auto-layout when position omitted.", add_canvas_node)
@@ -671,23 +645,15 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 color=color, text=text, file=file, url=url, label=label,
             )
             return f"Updated node [{node_id}]."
-        except (ValueError, FileNotFoundError) as e:
+        except (ValueError, OSError) as e:
             return _write_error(e, f"Error: {e}")
 
     _reg("update_canvas_node", "Update any property of an existing canvas node by ID.", update_canvas_node)
 
-    async def remove_canvas_nodes(canvas_path: str, node_ids: str):
-        """Remove nodes from a canvas. Auto-cleans dangling edges.
-
-        node_ids: JSON array of node ID strings, e.g. '["id1","id2"]'
-        """
+    async def remove_canvas_nodes(canvas_path: str, node_ids: _CanvasIds):
         from some_vault_some_mcp.tools.canvas import remove_canvas_nodes as _remove
         try:
-            ids = json.loads(node_ids)
-        except json.JSONDecodeError:
-            return _error("INVALID_ARGUMENT", "Error: Invalid JSON in node_ids parameter.")
-        try:
-            result = await _remove(vault_path, canvas_path, ids)
+            result = await _remove(vault_path, canvas_path, node_ids)
             lines = [f"Removed {len(result['removed_nodes'])} node(s)."]
             if result["removed_edges"]:
                 lines.append(f"Cleaned up {len(result['removed_edges'])} dangling edge(s).")
@@ -696,10 +662,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 if not result["removed_nodes"]:
                     return _error("NOT_FOUND", "\n".join(lines))
             return "\n".join(lines)
-        except (ValueError, FileNotFoundError) as e:
+        except (ValueError, OSError) as e:
             return _write_error(e, f"Error: {e}")
 
-    _reg("remove_canvas_nodes", "Remove nodes by ID. Auto-removes dangling edges.", remove_canvas_nodes)
+    _reg("remove_canvas_nodes", "Remove nodes by ID (non-empty array of non-blank strings or JSON string). Auto-removes dangling edges.", remove_canvas_nodes)
 
     async def add_canvas_edge(
         canvas_path: str,
@@ -722,7 +688,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 color=color, label=label,
             )
             return f"Added edge [{edge_id}] from {from_node} to {to_node}."
-        except (ValueError, FileNotFoundError) as e:
+        except (ValueError, OSError) as e:
             return _write_error(e, f"Error: {e}")
 
     _reg("add_canvas_edge", "Add an edge between two canvas nodes with full property support.", add_canvas_edge)
@@ -747,33 +713,25 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
                 color=color, label=label,
             )
             return f"Updated edge [{edge_id}]."
-        except (ValueError, FileNotFoundError) as e:
+        except (ValueError, OSError) as e:
             return _write_error(e, f"Error: {e}")
 
     _reg("update_canvas_edge", "Update properties of an existing canvas edge by ID.", update_canvas_edge)
 
-    async def remove_canvas_edges(canvas_path: str, edge_ids: str):
-        """Remove edges from a canvas.
-
-        edge_ids: JSON array of edge ID strings.
-        """
+    async def remove_canvas_edges(canvas_path: str, edge_ids: _CanvasIds):
         from some_vault_some_mcp.tools.canvas import remove_canvas_edges as _remove
         try:
-            ids = json.loads(edge_ids)
-        except json.JSONDecodeError:
-            return _error("INVALID_ARGUMENT", "Error: Invalid JSON in edge_ids parameter.")
-        try:
-            result = await _remove(vault_path, canvas_path, ids)
+            result = await _remove(vault_path, canvas_path, edge_ids)
             lines = [f"Removed {len(result['removed'])} edge(s)."]
             if result["not_found"]:
                 lines.append(f"Not found: {', '.join(result['not_found'])}")
                 if not result["removed"]:
                     return _error("NOT_FOUND", "\n".join(lines))
             return "\n".join(lines)
-        except (ValueError, FileNotFoundError) as e:
+        except (ValueError, OSError) as e:
             return _write_error(e, f"Error: {e}")
 
-    _reg("remove_canvas_edges", "Remove edges from a canvas by ID.", remove_canvas_edges)
+    _reg("remove_canvas_edges", "Remove edges by ID (non-empty array of non-blank strings or JSON string).", remove_canvas_edges)
 
     # ── MCP resources ─────────────────────────────────────────────────────
     @mcp.resource("obsidian://tags")
