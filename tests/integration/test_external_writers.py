@@ -68,23 +68,34 @@ async def test_late_external_save_survives_replacement(setup, monkeypatch, tool,
 
 
 @pytest.mark.parametrize("permanent", [False, True])
-async def test_late_external_save_survives_delete(view, monkeypatch, permanent):
+@pytest.mark.parametrize("disappears", [False, True])
+async def test_delete_rechecks_source(view, monkeypatch, permanent, disappears):
     note = view.root / "Inbox.md"
     note.write_bytes(b"prior")
+
+    def change():
+        if disappears:
+            note.unlink()
+        else:
+            external_save(note, b"other")
+
     if permanent:
         remove = Storage.remove_at
 
         def interleave(store, fd, name, **options):
             if name == note.name:
-                external_save(note, b"other")
+                change()
             return remove(store, fd, name, **options)
 
         monkeypatch.setattr(Storage, "remove_at", interleave)
     else:
-        before_move(monkeypatch, note.name, lambda: external_save(note, b"other"))
+        before_move(monkeypatch, note.name, change)
     with pytest.raises(EditError) as error:
         await delete_shared(view, note.name, _delete_snapshot(view, note.name), permanent)
-    assert note.read_bytes() == b"other"
+    if disappears:
+        assert not note.exists()
+    else:
+        assert note.read_bytes() == b"other"
     assert error.value.code == "STALE_REVISION"
     assert not (note.parent / ".trash" / note.name).exists()
 
@@ -210,3 +221,37 @@ def test_index_converges_after_burst_of_external_saves(tmp_path):
         assert [(r["file_path"], r["content"]) for r in rows] == [(note.name, "final")]
     finally:
         handler.stop()
+
+
+@pytest.mark.parametrize("cleanup", [False, True])
+async def test_swapped_write_stage_is_neither_published_nor_removed(tmp_path, monkeypatch, cleanup):
+    from some_vault_some_mcp.core.atomic_write import STAGES, atomic_replace_bytes
+
+    note = tmp_path / "A.md"
+    note.write_bytes(b"original")
+    directory = tmp_path / STAGES
+
+    def swap():
+        stage, = directory.iterdir()
+        external_save(stage, b"incoming")
+
+    def verify():
+        if cleanup:
+            raise EditError("STALE_REVISION", "abandon this write")
+
+    if cleanup:
+        remove = Storage.remove_at
+
+        def interleave(store, fd, name, **options):
+            if not options.get("directory"):
+                swap()
+            return remove(store, fd, name, **options)
+
+        monkeypatch.setattr(Storage, "remove_at", interleave)
+    else:
+        before_move(monkeypatch, note.name, swap)
+    with pytest.raises(EditError) as error:
+        await atomic_replace_bytes(str(note), b"prepared", verify)
+    assert note.read_bytes() == b"original"
+    assert [entry.read_bytes() for entry in directory.iterdir()] == [b"incoming"]
+    assert error.value.code == ("STALE_REVISION" if cleanup else "WRITE_STAGE_CHANGED")
