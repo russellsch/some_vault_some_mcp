@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      contents: read
+      actions: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
@@ -17,20 +19,10 @@ jobs:
         with:
           version: "latest"
 
-      - name: Verify tag matches pyproject.toml version
-        run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PKG_VERSION="$(python3 -c "
-          import re, pathlib
-          text = pathlib.Path('pyproject.toml').read_text()
-          m = re.search(r\"^version\s*=\s*\\\"([^\\\"]+)\\\"\", text, re.MULTILINE)
-          print(m.group(1))
-          ")"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "::error::Tag version ($TAG_VERSION) does not match pyproject.toml ($PKG_VERSION)"
-            exit 1
-          fi
-          echo "Version verified: $PKG_VERSION"
+      - name: Verify reviewed release and native checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/verify_release.py
 
       - name: Build package
         run: uv build
