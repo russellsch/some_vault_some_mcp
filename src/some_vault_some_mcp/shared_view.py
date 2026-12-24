@@ -16,6 +16,7 @@ class View:
         self.config, self.features = runtime.config, runtime.features
         self.root = self.config.vault_path
         self.state_dir, self.provider = runtime.state_dir, runtime.provider
+        self.pending_daily = not runtime.ready
         self.names = {k: v for k, v in names.items() if self.permits(k)}
         self.budget = self.config.max_read_response_bytes
         self.limits = NoteLimits(self.budget, self.config.max_source_bytes)
@@ -32,6 +33,8 @@ class View:
     def permits(self, name):
         if name == "list_vaults":
             return True
+        if name in {"get_daily_note", "create_daily_note"} and not self.runtime.ready:
+            return False
         return self.policy.permits_tool(self.identity, self.vault, name)
 
     @property

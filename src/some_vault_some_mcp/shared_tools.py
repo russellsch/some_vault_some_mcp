@@ -291,12 +291,17 @@ async def execute(ctx, name, args, uri=None):
     if name in READERS or name in GRAPH or name in {"get_tags", "list_notes", "read_canvas", "list_canvases"}:
         def read():
             ctx.ensure_available()
-            return (note_page if name in READERS else browse)(ctx, name, args, uri)
+            result = (note_page if name in READERS else browse)(ctx, name, args, uri)
+            ctx.ensure_available()
+            return result
         return await runtime.io(read)
     # The existing write adapters also do synchronous I/O between awaits.
     def run():
         ctx.ensure_available()
-        return asyncio.run(_change(ctx, name, args))
+        result = asyncio.run(_change(ctx, name, args))
+        if name in {"plan_note_split", "get_note_split_status", "vault_index_status"} or args.get("dry_run"):
+            ctx.ensure_available()
+        return result
     return await runtime.io(run)
 
 

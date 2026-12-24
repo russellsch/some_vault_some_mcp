@@ -57,6 +57,9 @@ def _confine(fd):
 def confined(config, action, *args):
     def run():
         with Storage(config.vault_path) as store:
+            if config.root_identity is not None:
+                require(os.path.samestat(os.fstat(store.fd), config.root_identity))
+                store.check_root()
             try:
                 store.libc = _confine(store.fd)
                 os.fsync(store.fd)
@@ -108,6 +111,9 @@ class Storage:
 
     def __exit__(self, *exc):
         os.close(self.fd)
+
+    def check_root(self):
+        require(os.path.samestat(os.stat(self.path, follow_symlinks=False), os.fstat(self.fd)))
 
     @contextmanager
     def directory(self, path):
@@ -201,12 +207,14 @@ class Storage:
 
     def publish(self, stage, path):
         with self.parent(stage) as (src, name), self.parent(path) as (dst, leaf):
+            self.check_root()
             os.link(name, leaf, src_dir_fd=src, dst_dir_fd=dst, follow_symlinks=False)
             mark_mutation(os.path.join(self.path, path))
             os.fsync(dst)
 
     def move(self, source, target, *, replace_journal=False):
         with self.parent(source) as (src, name), self.parent(target) as (dst, leaf):
+            self.check_root()
             flags = 0 if replace_journal else 1  # RENAME_NOREPLACE
             _syscall(self.libc.renameat2(src, os.fsencode(name), dst, os.fsencode(leaf), flags))
             for path in (source, target):

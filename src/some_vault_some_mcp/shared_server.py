@@ -32,6 +32,8 @@ class Gateway:
         self.budget = service.config.max_read_response_bytes
         self.views = {v: View(runtime, identity, names) for v, runtime in service.runtimes.items()
                       if self.policy.accessible(identity, v)}
+        self.names = names
+        self.on_activation = None
         self.cursors = OrderedDict()
         self.partial = any(self.policy.eligibility(identity, v) is None for v in self.policy.vaults)
 
@@ -47,6 +49,16 @@ class Gateway:
             raise ValueError("INVALID_CURSOR")
         return self.cursors[token][1]
 
+    async def connect(self, view):
+        await view.runtime.reconnect()
+        if view.pending_daily and view.runtime.ready:
+            for key in ("get_daily_note", "create_daily_note"):
+                if key in self.names and await view.runtime.io(view.permits, key):
+                    view.names[key] = self.names[key]
+            view.pending_daily = False
+            if self.on_activation:
+                self.on_activation()
+
     async def inventory(self, cursor):
         try:
             default = self.policy.resolve(self.identity, None)
@@ -60,9 +72,9 @@ class Gateway:
         for i in range(first, len(ids)):
             v = ids[i]
             view = self.views[v]
+            await self.connect(view)
             enabled = {feature for key in view.names if key in _REQUIREMENTS
                        if (feature := _REQUIREMENTS[key][0])}
-            await view.runtime.reconnect()
             available = await view.runtime.io(view.runtime.valid)
             entry = dict(vault=v, default=default == v, available=available)
             if "search" in view.names or "vault_index_status" in view.names:
@@ -96,17 +108,17 @@ class Gateway:
             if not contexts:
                 raise ValueError("VAULT_NOT_AVAILABLE")
             for view in contexts:
-                await view.runtime.reconnect()
+                await self.connect(view)
             folder = (args.get("folder") or "").strip("/")
             uncertain = any(self.policy.read_eligibility(self.identity, v, folder) is None
                             for v in self.policy.vaults)
             return await search(contexts, args, wildcard=True, partial=uncertain)
         resolved = self.policy.resolve(self.identity, vault)
         ctx = self.views.get(resolved)
-        if ctx is None or name not in ctx.names:
+        if ctx is None:
             raise ValueError("NOT_FOUND")
-        await ctx.runtime.reconnect()
-        if not await ctx.runtime.io(ctx.permits, name):
+        await self.connect(ctx)
+        if name not in ctx.names or not await ctx.runtime.io(ctx.permits, name):
             raise ValueError("NOT_FOUND")
         if name == "search":
             from .shared_search import search
@@ -202,10 +214,6 @@ def build_shared_server(service, identity):
         middleware.add(alias, call)
         server.tool(name=alias, description=description, annotations=annotations, output_schema=None)(call)
 
-    for key, row in catalog.items():
-        if key == "list_vaults" or any(key in view.names for view in gateway.views.values()):
-            register(key, *row)
-
     def resource(kind, key, qualified):
         template = "obsidian://" + ("vault/{vault}/" if qualified else "") + kind
         if kind == "note":
@@ -225,13 +233,29 @@ def build_shared_server(service, identity):
         read.__annotations__ = {k: str for k in keys}
         server.resource(template, mime_type="text/plain")(read)
 
-    for kind, key in (("note", "get_note"), ("daily", "get_daily_note"), ("tags", "get_tags")):
-        if any(key in v.names for v in gateway.views.values()):
-            resource(kind, key, True)
-            try:
-                default = gateway.views[service.policy.resolve(identity, None)]
-            except (KeyError, ValueError):
+    installed = set()
+
+    def publish():
+        for key, row in catalog.items():
+            if key in installed:
                 continue
-            if key in default.names:
-                resource(kind, key, False)
+            if key == "list_vaults" or any(key in view.names for view in gateway.views.values()):
+                register(key, *row)
+                installed.add(key)
+        try:
+            default = gateway.views[service.policy.resolve(identity, None)]
+        except (KeyError, ValueError):
+            default = None
+        for kind, key in (("note", "get_note"), ("daily", "get_daily_note"), ("tags", "get_tags")):
+            if key not in installed:
+                continue
+            for qualified in (True, False):
+                if not qualified and (default is None or key not in default.names):
+                    continue
+                if (kind, qualified) not in installed:
+                    resource(kind, key, qualified)
+                    installed.add((kind, qualified))
+
+    gateway.on_activation = publish
+    publish()
     return server

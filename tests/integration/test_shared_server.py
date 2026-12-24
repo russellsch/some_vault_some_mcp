@@ -517,3 +517,53 @@ async def test_cancelled_publication_holds_worker_and_root_until_done(setup, mon
     await asyncio.gather(second, return_exceptions=True)
     assert (work / "First.md").read_text() == "one"
     RootLock(work, shared=False).close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "move"])
+async def test_substitution_mid_request_never_reads_or_mutates_replacement(setup, monkeypatch, operation):
+    from some_vault_some_mcp.core import note_source, split_storage
+    from some_vault_some_mcp.shared_server import Gateway
+
+    work, _, data, start = setup
+    data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
+    detached = work.parent / "detached"
+
+    def substitute(function):
+        def wrapped(*args, **kwargs):
+            if not detached.exists():
+                work.rename(detached)
+                work.mkdir()
+                (work / "Inbox.md").write_text("replacement")
+            return function(*args, **kwargs)
+        return wrapped
+
+    with start() as service:
+        gateway = Gateway(service, "user", {"get_note": "get_note", "move_note": "move_note"})
+        if operation == "read":
+            monkeypatch.setattr(note_source, "read_snapshot", substitute(note_source.read_snapshot))
+            result = await gateway.result("get_note", {"path": "Inbox.md"})
+        else:
+            monkeypatch.setattr(split_storage.Storage, "__enter__", substitute(split_storage.Storage.__enter__))
+            result = await gateway.result("move_note", {"old_path": "Inbox.md", "new_path": "Moved.md"})
+        assert result["kind"] == "error" and "replacement" not in str(result)
+        assert (work / "Inbox.md").read_text() == "replacement"
+        assert (detached / "Inbox.md").read_text() == "prior"
+        assert set(work.iterdir()) == {work / "Inbox.md"}
+
+
+@pytest.mark.asyncio
+async def test_daily_discovery_on_first_owned_activation(setup):
+    work, _, data, start = setup
+    data["vaults"]["other"]["features"]["daily_notes"] = False
+    with start() as initial:
+        policy = initial.policy
+    (work / "2026-03-04.md").write_text("daily")
+    detached = work.rename(work.parent / "detached")
+    with Service(policy, VaultMcpConfig()) as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            assert "get_daily_note" not in {tool.name for tool in await user.list_tools()}
+            detached.rename(work)
+            await call(user, "list_vaults")
+            assert "get_daily_note" in {tool.name for tool in await user.list_tools()}
+            assert (await call(user, "get_daily_note", date="2026-03-04"))["content"] == "daily"

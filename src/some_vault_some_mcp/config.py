@@ -55,6 +55,8 @@ class VaultMcpConfig:
     split_scan_max_file_bytes: int = 16 * 1024**2
     split_scan_max_total_bytes: int = 512 * 1024**2
     split_scan_max_files: int = 50_000
+    # Set only for an activated shared vault. Never supplied by the client.
+    root_identity: os.stat_result | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         for name, ceiling in (("split_scan_max_file_bytes", 64 * 1024**2),

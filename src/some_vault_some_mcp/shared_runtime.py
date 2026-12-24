@@ -92,6 +92,8 @@ def checked_path(config, rel, *, prospective=False, managed=False):
     from .shared_storage import path_is_safe
     logical_path(rel)
     root = Path(config.vault_path)
+    if config.root_identity is not None and not os.path.samestat(root.stat(), config.root_identity):
+        raise ValueError("VAULT_NOT_AVAILABLE")
     if not path_is_safe(root, rel, prospective=prospective, allow_hardlinks=managed, raise_io=True):
         raise ValueError("NOT_FOUND")
     path = root / rel
@@ -178,14 +180,20 @@ class Runtime:
             self.lock = RootLock(self.config.vault_path, shared=True, state_dir=self.state_dir)
         elif self.lock.identity != RootLock.key(self.config.vault_path):
             raise ValueError("Vault ownership changed")
-        if not verify_root(self.policy, self.vault):
+        claim = os.stat(self.config.vault_path, follow_symlinks=False)
+        if (not verify_root(self.policy, self.vault)
+                or not os.path.samestat(claim, os.stat(self.config.vault_path, follow_symlinks=False))
+                or self.lock.identity != RootLock.key(self.config.vault_path)):
             raise ValueError("VAULT_NOT_AVAILABLE")
+        self.config.root_identity = claim
         if self.navigation_only:
             if needs_recovery(self.config, self.state_dir, self.vault):
                 raise ValueError("Recovery requires writable startup")
         else:
             self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             recover_shared(self.config, self.state_dir, self.vault)
+            if not verify_root(self.policy, self.vault):
+                raise ValueError("VAULT_NOT_AVAILABLE")
             self.lock.mark(outstanding(self.config, self.state_dir))
         self.ready = True
         if self.features["semantic_search"] and not self.navigation_only:
