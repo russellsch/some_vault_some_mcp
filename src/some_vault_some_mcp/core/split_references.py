@@ -18,7 +18,7 @@ from markdown_it import MarkdownIt
 from markdown_it.rules_inline import backtick, image, link
 
 from ..models import CanvasData
-from .frontmatter import _normalize_frontmatter, frontmatter_boundary
+from .frontmatter import YAML_PARSE_ERRORS, _normalize_frontmatter, frontmatter_boundary
 from .note_source import EditError, body_offset, json_text, revision
 from .paths import redirected, EXCLUDED_DIRS, discoverable_note_path, strip_md_suffix
 
@@ -72,7 +72,7 @@ def metadata(raw, *, link_lines=None):
             data = {}
         if isinstance(data, dict):
             return start, data
-    except (EditError, ValueError, TypeError, yaml.YAMLError, RecursionError, OverflowError):
+    except (EditError, *YAML_PARSE_ERRORS):
         pass
     raise EditError("INVALID_FRONTMATTER", "Cannot verify bounded YAML frontmatter.")
 
@@ -334,7 +334,7 @@ def _walk(directory, *, root=True, move=False):
             _incomplete()
 
 
-def scan(config, path, original, children, hub, source, ranges, *, restoring=False, published=()):
+def scan(config, path, original, children, hub, source, ranges, *, restoring=False, published=(), inspect=None):
     """Project the same logical input and output views at every publication step."""
     root = Path(config.vault_path)
     before, after = _Candidates(), _Candidates()
@@ -380,7 +380,12 @@ def scan(config, path, original, children, hub, source, ranges, *, restoring=Fal
             if len(raw) != size:
                 _incomplete()
             digest.update(json_text([rel, revision(raw)]).encode())
-            doc = _canvas(raw) if file.suffix.lower() == ".canvas" else parse_note(raw)[0]
+            if file.suffix.lower() == ".canvas":
+                doc = _canvas(raw)
+            else:
+                if inspect is not None:
+                    inspect(rel, raw)
+                doc = parse_note(raw)[0]
             before.add(rel, doc.names)
             after.add(rel, doc.names)
             if doc.refs or doc.unsupported:
@@ -436,5 +441,6 @@ def scan(config, path, original, children, hub, source, ranges, *, restoring=Fal
                 continue
             report(rel, None if safe else "UNSAFE_REFERENCE", line, node, type=kind,
                    target=target, resolution=reason, outcome=outcome if safe else "blocked",
+                   **({"_candidates": sorted(old | new)} if inspect is not None else {}),
                    **({"subpath": doc.subpaths[node]} if kind == "canvas" else {}))
     return digest.hexdigest(), findings, blockers

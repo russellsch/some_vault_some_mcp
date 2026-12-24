@@ -82,7 +82,10 @@ def serve(args) -> None:
         root = physical_root(config.vault_path)
         root_topology(root)
         if not args.navigation_only:
-            validate_layout(str(Path(config.db_path).expanduser().resolve()), [str(root)])
+            if config.excluded_tags:
+                config.db_path = config.private_index_path()
+            else:
+                validate_layout(str(Path(config.db_path).expanduser().resolve()), [str(root)])
         lock = RootLock(root, shared=False, configured=config.vault_path)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Vault unavailable: {exc}") from None
@@ -143,9 +146,14 @@ def _serve_legacy(args, config) -> None:
         if getattr(args, "reindex_force", False):
             logger.error("--navigation-only conflicts with --reindex-force")
             sys.exit(2)
-        _run_transport(config, build_server(config, None, navigation_only=True))
+        _run_legacy_transport(config, build_server(config, None, navigation_only=True))
         return
 
+    if config.excluded_tags:
+        try:
+            config.db_path = config.private_index_path()
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise SystemExit(str(exc)) from None
     logger.info(f"LanceDB path: {config.db_path}")
     logger.info(f"Transport: {config.transport}")
 
@@ -199,7 +207,10 @@ def _serve_legacy(args, config) -> None:
 
     gate = IndexGate()
     table = _get_table(db)
-    needs_full_index = table is None or not has_compatible_index(config.db_path, provider)
+    index_options = {"verify_root": config.root_lock.verify}
+    if config.excluded_tags:
+        index_options["shared_config"] = config
+    needs_full_index = table is None or not has_compatible_index(config.db_path, provider, shared=bool(config.excluded_tags))
     if not needs_full_index and check_and_maybe_migrate(db, config.db_path):
         logger.warning("Index schema is outdated — rebuilding from scratch (one-time reindex).")
         needs_full_index = True
@@ -213,7 +224,7 @@ def _serve_legacy(args, config) -> None:
     # Capture changes before any scan. Full publication is refused if capture
     # cannot start, because a scan/cutover gap would otherwise lose changes.
     watcher = start_watcher(config.vault_path, config.db_path, provider, buffering=True,
-                            index_options={"legacy_config": config, "verify_root": config.root_lock.verify})
+                            index_options=dict(index_options, legacy_config=config))
 
     def _background_index():
         try:
@@ -228,11 +239,11 @@ def _serve_legacy(args, config) -> None:
                 if watcher is None:
                     raise RuntimeError("filesystem watcher capture is unavailable; refusing full index publication")
                 logger.info("Background full_index started (server is accepting connections)...")
-                result = full_index(config.vault_path, config.db_path, provider, watcher=watcher, verify_root=config.root_lock.verify)
+                result = full_index(config.vault_path, config.db_path, provider, watcher=watcher, **index_options)
                 logger.info(f"Full index complete: {result}")
             else:
                 logger.info("Background incremental_index started (server is accepting connections)...")
-                result = incremental_index(config.vault_path, config.db_path, provider, startup=True, verify_root=config.root_lock.verify)
+                result = incremental_index(config.vault_path, config.db_path, provider, startup=True, **index_options)
                 logger.info(f"Incremental index complete: {result}")
             gate.set_ready()
         except Exception as e:
@@ -242,7 +253,7 @@ def _serve_legacy(args, config) -> None:
             # A compatible published generation remains usable when a staged
             # rebuild fails. Keep search available in degraded mode; only fail
             # closed when there is no valid table to serve.
-            if not has_compatible_index(config.db_path, provider):
+            if not has_compatible_index(config.db_path, provider, shared=bool(config.excluded_tags)):
                 gate.set_failed(str(e))
             else:
                 gate.set_ready()
@@ -250,11 +261,19 @@ def _serve_legacy(args, config) -> None:
     worker = threading.Thread(target=_background_index, daemon=True, name="background-indexer")
     worker.start()
     try:
-        _run_transport(config, mcp)
+        _run_legacy_transport(config, mcp)
     finally:
         worker.join()
         if watcher is not None:
             watcher.stop()
+
+
+def _run_legacy_transport(config, mcp):
+    try:
+        _run_transport(config, mcp)
+    finally:
+        if runtime := getattr(mcp, "_filtered_runtime", None):
+            runtime.close()
 
 
 def _run_transport(config, mcp):

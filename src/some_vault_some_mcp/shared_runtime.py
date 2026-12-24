@@ -77,17 +77,26 @@ def read_bytes(config, rel):
 class Runtime:
     def __init__(self, policy, vault, base, provider, navigation_only):
         self.policy, self.vault = policy, vault
-        spec = policy.vaults[vault]
-        self.features = spec.features
-        self.configured = spec.path
         self.reservations = {}
         self.activation = None
-        folder = Path(policy.index_root) / vault
-        self.state_dir = folder / "state"
-        self.config = replace(base, vault_path=str(spec.path), shared_vault=vault, db_path=str(folder / "index.lance"))
-        self.config.enable_note_editing = self.features["editing"]
-        self.config.enable_note_split_apply = self.features["splitting"]
-        self.config.note_split_grammar = "basic-v1"
+        if policy is None:
+            from .shared_policy import FEATURES
+            self.features = dict.fromkeys(FEATURES, True)
+            import secrets
+            self.activation = base.root_lock.activation if base.root_lock else secrets.token_hex(16)
+            self.config = replace(base, root_identity=base.root_identity or os.stat(base.vault_path),
+                                  activation=self.activation)
+            self.state_dir = None
+        else:
+            spec = policy.vaults[vault]
+            self.features = spec.features
+            self.configured = spec.path
+            folder = Path(policy.index_root) / vault
+            self.state_dir = folder / "state"
+            self.config = replace(base, vault_path=str(spec.path), db_path=str(folder / "index.lance"),
+                                  shared_vault=vault, protected_tags=policy.protected(vault),
+                                  enable_note_editing=self.features["editing"],
+                                  enable_note_split_apply=self.features["splitting"], note_split_grammar="basic-v1")
         self.provider = provider
         self.navigation_only = navigation_only
         self.lock = None
@@ -132,6 +141,11 @@ class Runtime:
 
     def _check(self):
         from .shared_storage import physical_root
+        if self.policy is None:
+            if (not os.path.samestat(self.config.root_identity, os.stat(self.config.vault_path))
+                    or self.config.root_lock and not self.config.root_lock.verify()):
+                raise ValueError("VAULT_NOT_AVAILABLE")
+            return
         if not self._verified() or physical_root(self.configured) != self.lock.root or not self.lock.verify():
             raise ValueError("VAULT_NOT_AVAILABLE")
 
@@ -213,6 +227,9 @@ class Runtime:
 
     def reindex(self, path=None, *, startup=False, rebuild=True):
         from .core.indexer import full_index, incremental_index
+        if self.policy is None:
+            from .core.watcher import get_watcher
+            self.watcher = get_watcher(self.config.db_path)
         if not self.index_lock.acquire(blocking=False):
             raise ValueError("INDEX_BUSY")
         try:
@@ -232,14 +249,14 @@ class Runtime:
             self.index_lock.release()
 
     def stop_index(self):
-        if self.lock:
+        if self.lock or self.policy is None:
             from .shared_search import drain_search
             drain_search(self.config.vault_path)
         if self.worker:
             self.worker.join()
             self.worker = None
         with self.index_lock:
-            if self.watcher:
+            if self.watcher and self.policy is not None:
                 self.watcher.stop()
                 self.watcher = None
 

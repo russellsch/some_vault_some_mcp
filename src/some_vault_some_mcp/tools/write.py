@@ -30,6 +30,7 @@ from some_vault_some_mcp.core.frontmatter import (
     update_frontmatter,
 )
 from some_vault_some_mcp.core.note_source import EditError, body_offset
+from some_vault_some_mcp.core.privacy import require_unchanged
 from some_vault_some_mcp.core.split_references import _Candidates, _PARSER, hub_target
 from some_vault_some_mcp.core.paths import (
     check_blocked_suffixes,
@@ -266,6 +267,8 @@ async def move_note(
     old_path: str,
     new_path: str,
     update_links: bool = True,
+    *,
+    privacy=None,
 ) -> dict:
     """Move/rename a note. Optionally rewrites all referencing wikilinks."""
     resolved_old = ensure_md_extension(old_path)
@@ -276,6 +279,10 @@ async def move_note(
         full_new = resolve_vault_path(vault_path, resolved_new, allow_file_symlink=False)
     except VaultPathError as e:
         raise ValueError(str(e))
+
+    if privacy is not None:
+        source = Path(full_old).relative_to(Path(vault_path).resolve()).as_posix()
+        privacy.require(source, "read", "move")
 
     requested = Path(vault_path) / resolved_new
     try:
@@ -318,7 +325,7 @@ async def move_note(
         full_old, full_new, *(resolve_vault_path(vault_path, rel, allow_file_symlink=False) for rel in fallback)
     )
     async with guard:
-        return await _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback)
+        return await _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback, privacy)
 
 
 def _move_paths(vault_path):
@@ -482,7 +489,7 @@ def _plan_links(vault_path, scanned, old, new, failed, skipped):
     return rewrites
 
 
-async def _move_guarded(config, source, destination, before):
+async def _move_guarded(config, source, destination, before, reviewed=None):
     from some_vault_some_mcp.core.split_storage import Storage
 
     root = Path(config.vault_path)
@@ -495,8 +502,9 @@ async def _move_guarded(config, source, destination, before):
         from some_vault_some_mcp.shared_mutations import _start_move
         from some_vault_some_mcp.tools.split import durable_call
 
-        def verify_case_source():
-            if _identity(os.lstat(source), 0) != _identity(before, 0):
+        def verify_case_source(raw):
+            if (_identity(os.lstat(source), 0) != _identity(before, 0)
+                    or reviewed is not None and raw != reviewed):
                 raise ValueError("The move source changed.")
 
         await durable_call(config, _start_move, old, new, False, True, None, verify_case_source)
@@ -510,6 +518,10 @@ async def _move_guarded(config, source, destination, before):
             if (found is None or not stat.S_ISREG(found.st_mode) or found.st_nlink != 1
                     or not found.st_ino or _identity(found, 0) != _identity(before, 0)):
                 raise ValueError("The move source changed.")
+            if reviewed is not None:
+                info, raw = store.read_at(parent, leaf, len(reviewed), allow_resize=True)
+                if raw != reviewed or not os.path.samestat(info, before):
+                    raise ValueError("The move source changed.")
 
         try:
             store.move(old, new, verify_source=verify)
@@ -524,17 +536,23 @@ async def _move_guarded(config, source, destination, before):
             raise EditError("MOVE_RECOVERY_REQUIRED", "Check the move outcome before retrying.")
 
 
-async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback):
+async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, update_links, fallback, privacy):
     scanned = {}
     rewrites = {}
     failed_referrers = []
     skipped_alias_referrers = []
     destination = None
+    protected = privacy.config.protected_tags if privacy is not None else frozenset()
     async with file_locks(full_old, full_new) if fallback is None else nullcontext():
         if not Path(full_old).exists():
             raise FileNotFoundError(f"Note not found: {resolved_old}")
         if not Path(full_old).is_file():
             raise ValueError("Only regular note files can be moved.")
+
+        if privacy is not None:
+            source_rel = Path(full_old).relative_to(Path(vault_path).resolve()).as_posix()
+            source_note = _scan_note(vault_path, source_rel)
+            privacy.check_visible(source_rel, source_note.raw)
 
         if update_links:
             import anyio
@@ -561,8 +579,16 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
             await anyio.to_thread.run_sync(plan)
 
         source = os.stat(full_old)
+        stale = "Notes changed during link scan. Retry the move."
+        if privacy is not None:
+            current = scanned[resolved_old] if update_links else _scan_note(vault_path, source_rel)
+            if current.identity != source_note.identity or current.raw != source_note.raw:
+                raise ValueError(stale)
+            require_unchanged(current.raw, rewrites.get(resolved_old, current.raw), protected)
+            for rel, rewritten in rewrites.items():
+                if rel != resolved_old:
+                    require_unchanged(scanned[rel].raw, rewritten, protected)
         if update_links:
-            stale = "Notes changed during link scan. Retry the move."
             if _move_paths(vault_path) != all_notes:
                 raise ValueError(stale)
             for rel, note in scanned.items():
@@ -572,9 +598,12 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
         config = write_root.get()
         if config is None:
             Path(full_new).parent.mkdir(parents=True, exist_ok=True)
+            if privacy is not None and _scan_note(vault_path, source_rel) != source_note:
+                raise ValueError(stale)
             exclusive_move(full_old, full_new, vault_path)
         else:
-            await _move_guarded(config, full_old, full_new, source)
+            await _move_guarded(config, full_old, full_new, source,
+                                source_note.raw if privacy is not None else None)
         mark_mutation(full_old)
         mark_mutation(full_new)
         if update_links:
@@ -609,6 +638,21 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
             logger.warning(f"Failed to rewrite links in {rel}: {exc}")
             failed_referrers.append({"path": rel, "error": str(exc)})
 
+    if privacy is not None:
+        def visible(rel):
+            try:
+                privacy.read(rel)
+            except (OSError, ValueError, EditError):
+                return False
+            return True
+
+        return {
+            "maintenance_incomplete": bool(failed_referrers),
+            "updated_referrers": [rel for rel in updated_referrers if visible(rel)],
+            "failed_referrers": [{"path": entry["path"]} for entry in failed_referrers
+                                 if visible(entry["path"])],
+            "skipped_alias_referrers": [rel for rel in skipped_alias_referrers if visible(rel)],
+        }
     return {
         "updated_referrers": updated_referrers,
         "failed_referrers": failed_referrers,

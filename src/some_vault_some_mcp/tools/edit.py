@@ -133,7 +133,7 @@ def _result(note, output, count, spans, dry_run):
     return result
 
 
-async def _apply(vault_path, path, expected_revision, dry_run, limits, plan):
+async def _apply(vault_path, path, expected_revision, dry_run, limits, plan, protected_tags):
     target, linked = resolve_note(vault_path, path)
     if linked:
         raise EditError("INVALID_PATH", "Supply the actual note path.")
@@ -149,6 +149,9 @@ async def _apply(vault_path, path, expected_revision, dry_run, limits, plan):
                 raise EditError("STALE_REVISION", "The note changed. Read it again.", current_revision=note.revision)
         newline = b"\r\n" if b"\r" in note.raw else b"\n"
         output, count, spans = plan(note, newline)
+        if dry_run and protected_tags:
+            from ..core.privacy import require_unchanged
+            require_unchanged(note.raw, output, protected_tags)
         result = _result(note, output, count, spans, dry_run)
         if result["kind"] != "edited":
             return result
@@ -168,14 +171,14 @@ async def _apply(vault_path, path, expected_revision, dry_run, limits, plan):
 
 async def edit_note(vault_path: str, path: str, old_string: str, new_string: str, *,
                     line=None, replace_all=False, dry_run=False, expected_revision=None,
-                    section=None, section_id=None, limits: NoteLimits = NoteLimits()):
+                    section=None, section_id=None, limits: NoteLimits = NoteLimits(), protected_tags=frozenset()):
     def plan(note, newline):
         return _literal_edit(note, _literal(old_string, newline), _literal(new_string, newline),
                              line, replace_all, section, section_id, expected_revision)
-    return await _apply(vault_path, path, expected_revision, dry_run, limits, plan)
+    return await _apply(vault_path, path, expected_revision, dry_run, limits, plan, protected_tags)
 
 
 async def patch_note(vault_path: str, path: str, patch: str, *, dry_run=False,
-                     expected_revision=None, limits: NoteLimits = NoteLimits()):
+                     expected_revision=None, limits: NoteLimits = NoteLimits(), protected_tags=frozenset()):
     return await _apply(vault_path, path, expected_revision, dry_run, limits,
-                        lambda note, newline: _patch_edit(note, patch, newline))
+                        lambda note, newline: _patch_edit(note, patch, newline), protected_tags)

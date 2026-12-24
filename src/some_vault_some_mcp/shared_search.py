@@ -122,6 +122,8 @@ class _Filters:
             raise _Unavailable("unreadable")
         uncertain = {prefix for prefix in scan.uncertain_prefixes if self.prefix(ctx, prefix)}
         skipped = {path for path in scan.skipped if path.lower().endswith(".md") and self.file(ctx, path)}
+        if getattr(ctx, "excluded_tags", None):
+            skipped = {path for path in skipped if ctx.read_sibling(path) is not None}
         return sorted(scan.files), uncertain, skipped
 
     def live(self, ctx, path):
@@ -507,7 +509,8 @@ async def _ranked(contexts, filters, cancelled, args, best, unavailable):
     return any(state.partial for state in first_passes.values())
 
 
-async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = False) -> dict:
+async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = False,
+                 legacy_text: bool = False) -> dict | str:
     if not contexts:
         return _error("PERMISSION_DENIED", "No searchable vault is readable.")
     args = {"mode": "hybrid", "top_k": 10, **args}
@@ -567,6 +570,15 @@ async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = 
         if not wildcard:
             coverage["vault"] = contexts[0].vault
         truncated = best.count > args["top_k"] or any(hit.get("truncated", hit.get("clipped")) for hit in hits)
+        if legacy_text:
+            from .models import SearchResult, TextSearchResult
+            from .tools.search import _format_results
+
+            ctx = contexts[0]
+            results = ([TextSearchResult(relative_path=hit["path"], matches=hit["matches"]) for hit in hits] if exact
+                       else [SearchResult(file_path=hit["path"], **hit) for hit in hits])
+            return _format_results(results, args["mode"], args["top_k"], ctx.limits, ctx.names.get("find_in_note"),
+                                   coverage["partial"], truncated=truncated)
         return _bounded(hits, coverage, budget, truncated)
     except (_Changed, _Unavailable):
         return _error("INCOMPLETE_SEARCH", "Search inputs changed. Retry the search.")

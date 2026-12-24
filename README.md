@@ -196,10 +196,33 @@ All six features default to enabled in shared mode. A vault's `features` value t
 
 Tool overrides, including globally disabled tools, and `--navigation-only` still apply. Shared mode derives editing and splitting from its features and uses the `basic-v1` split grammar. The configured embedding provider receives indexed text from each vault with ranked search enabled and receives each ranked query.
 
+## Hide Markdown notes by tag
+
+For a single vault, set `VAULT_EXCLUDED_TAGS=private,medical` for all clients. For shared vaults, add this block to the YAML example above.
+
+```yaml
+privacy:
+  excluded_tags: [medical]
+  profiles:
+    researcher:
+      excluded_tags: [private]
+```
+
+Everyone loses access to notes tagged `medical`. The `reader` identity also loses access to `private` notes through its `researcher` profile. Put `privacy: {excluded_tags: [finance]}` inside an individual vault or identity to narrow that exclusion to that scope. All matching exclusions add up across profiles, identities and vaults. Use bare names in configuration. Restart after changing configuration. Tag changes on disk take effect on the next access.
+
+Use `tags: [private]` in YAML frontmatter or `#private` in prose. Names are case-insensitive and include descendants such as `#private/notes`. The scanner includes headings and link labels and skips code, wikilink targets and Markdown destinations. YAML `tags: #private` is an empty value followed by a comment. Readers subject to exclusions cannot access unclassifiable notes, including malformed metadata, invalid UTF-8 and notes exceeding the source or 8 MiB classification limit.
+
+A hidden note disappears from discovery, graph resolution, daily notes and search. Even blind append is refused. Readable text stays intact, so links and copied details in readable notes can still reveal information. Automatic link maintenance can rewrite targets in hidden notes. Agents cannot add, remove or change protected classifications, even if they can read the note. Make those changes outside MCP. When splitting an authorized note, the hub and every child inherit all its protected tags in frontmatter as needed.
+
+Single-vault clients keep their tool arguments and note and search formats. Enabling exclusions switches listings, graph results and write receipts to bounded JSON. Index status shows readiness only. The first indexed launch may rebuild an older index before ranked search becomes available.
+
+**The index and embedding provider can receive private note contents.** Choose a provider trusted with the whole vault. Keep the index outside the vault and restrict direct access to files, backups, credentials and other servers. Before changing protection, finish recovery with clients disconnected and check earlier split outputs individually. New exclusions do not retroactively propagate tags to siblings. Stop affected clients before rolling back to a server without tag filtering.
+
 ## Environment variables
 
 | Variable | Default | Notes |
 |---|---|---|
+| `VAULT_EXCLUDED_TAGS` | unset | Comma-separated hidden tags for single-vault clients. Use YAML privacy settings in shared mode. |
 | `VAULT_PATH` | (required in legacy mode) | Absolute path to a single Obsidian vault. |
 | `LANCE_DB_PATH` | `./data/vault.lance` | Legacy vector index path. Use a trusted location outside the vault. Shared mode uses `index_root` from YAML. |
 | `VAULT_CONFIG` | unset | Path to the shared vault policy. Unset explicit legacy root, index, authentication, editing and split settings before enabling. |

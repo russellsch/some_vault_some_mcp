@@ -12,6 +12,7 @@ from copy import copy
 
 from . import note_split
 from .note_source import EditError, json_text, revision
+from .privacy import normalize_tag
 from .split_storage import ROOT, Storage, confined, identity, require, unsupported
 from .storage_identity import root_witness
 
@@ -66,7 +67,8 @@ def _load(store, path, split_id):
     checksum, _, body = raw.partition(b"\n")
     require(info.st_nlink == 1 and revision(body).encode() == checksum)
     data = json.loads(body)
-    require(isinstance(data, dict) and data["id"] == split_id and data["version"] in (1, 2))
+    require(isinstance(data, dict) and data["id"] == split_id
+            and data["version"] in (1, 2, note_split.TAG_VERSION))
     require(data.get("storage_version") == STORAGE_VERSION and data.get("storage")
             and data["storage"] == _witness(store))
     require(data["state"] in STABLE | {ATTENTION, "PREPARING", "CHILDREN_READY",
@@ -80,7 +82,7 @@ def _load(store, path, split_id):
     require(hashlib.sha256(encoded).hexdigest() == data["plan"])
     require(data["paths"] == [manifest["path"], *(item["path"] for item in manifest["children"])])
     require(manifest["version"] == data["version"])
-    if data["version"] == 2:
+    if data["version"] != 1:
         owner = data["owner"]
         require(manifest["shared"] is bool(owner))
         require(owner is None or isinstance(owner, list) and len(owner) == 2 and
@@ -91,6 +93,19 @@ def _load(store, path, split_id):
                 (data["destination"] if data["destination"] is not None else posixpath.dirname(data["paths"][0])))
     require(data["source"]["hash"] == manifest["revision"])
     require(isinstance(data["files"], dict) and 0 <= data["count"] < len(data["paths"]))
+    if data["version"] == note_split.TAG_VERSION:
+        tags = manifest["propagation"]
+        require(type(manifest["renderer"]) is int and manifest["renderer"] == note_split.TAG_RENDERER and
+                isinstance(tags, list) and tags == sorted({normalize_tag(tag) for tag in tags}))
+        images = [(manifest["hub_revision"], manifest["hub_bytes"]),
+                  *((item["revision"], item["bytes"]) for item in manifest["children"])]
+        for name, record in data["files"].items():
+            if name in {"backup", "original"}:
+                expected = data["source"]["hash"], data["source"]["size"]
+            else:
+                require(re.fullmatch(r"[oq](0|[1-9][0-9]*)", name))
+                expected = images[int(name[1:])]
+            require((record["hash"], record["size"]) == expected)
     if data["state"] in STABLE:
         expected = {"backup", *(f"o{i}" for i in range(len(data["paths"])))}
         if data["state"] == "HUB_COMMITTED":
@@ -217,7 +232,9 @@ class Transaction:
         plan = note_split._build_plan(self.config, self.paths[0], self.d["target"],
                                       version=self.d["version"], shared=bool(self.d.get("owner")),
                                       destination_folder=self.d.get("destination"),
-                                      original=original, published=published)
+                                      original=original, published=published,
+                                      propagation=self.d["manifest"].get("propagation")
+                                      if self.d["version"] == note_split.TAG_VERSION else None)
         if plan.plan_id != self.d["plan"] or plan.hub != self.output(0):
             raise EditError("STALE_PLAN", "Plan changed during publication.")
         plan.require_safe()
@@ -624,12 +641,13 @@ def inspect_journals(config, *, owners=None, visible=None):
                     marker = f".done-{name}"
                     if marker in names:
                         data = _terminal(store, f"{ROOT}/{marker}", name)
+                        tx = None
                         writable = {ROOT}
                         needs_write = True
                     else:
                         tx = Transaction(store, config, name).load()
                         data = tx.d
-                    if visible is not None and not visible(data):
+                    if visible is not None and not visible(data, tx):
                         continue
                     if owners is not None:
                         owners[name] = data.get("owner")
@@ -662,11 +680,12 @@ def inspect_journals(config, *, owners=None, visible=None):
     return result, warning
 
 
-def apply(store, config, path, plan_id, expected_revision, target, owner=None, authorize=None):
+def apply(store, config, path, plan_id, expected_revision, target, owner=None, authorize=None,
+          excluded=frozenset()):
     entries, warning = inspect_journals(config)
     if warning or any(entry[0] not in STABLE for entry in entries.values()):
         raise EditError(ATTENTION, "The split could not start safely.")
-    plan = note_split.build_plan(config, path, target, shared=owner is not None)
+    plan = note_split.build_plan(config, path, target, shared=owner is not None, excluded=excluded)
     tx = Transaction(store, config, secrets.token_hex(16))
     reviewed_id = authorize(plan, tx.id) if authorize is not None else plan.plan_id
     if reviewed_id != plan_id or plan.revision != expected_revision:
@@ -687,15 +706,15 @@ def apply(store, config, path, plan_id, expected_revision, target, owner=None, a
 
 
 def change(store, config, split_id, action, owner=None, authorize=None):
-    if owner is not None:
+    if owner is not None or authorize is not None:
         tx = Transaction(store, config, split_id).load()
         if tx.d.get("owner") != owner:
             raise EditError("NOT_FOUND", "Split journal not found.")
         if tx.pending_update:
             raise EditError(ATTENTION, "The split could not start safely.")
-        authorize(tx.d)
+        authorize(tx.d, tx)
     try:
-        if owner is None:
+        if owner is None and authorize is None:
             tx = Transaction(store, config, split_id).load()
             if tx.d.get("owner") is not None:
                 raise EditError("NOT_FOUND", "Split journal not found.")

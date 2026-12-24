@@ -39,6 +39,24 @@ def serialize_canvas(canvas: CanvasData) -> str:
     return json.dumps(out, indent=2, ensure_ascii=False) + "\n"
 
 
+def canvas_summary(canvas: CanvasData, path: str) -> str:
+    lines = [f"Canvas: {path}"]
+    lines.append(f"Nodes: {len(canvas.nodes)} | Edges: {len(canvas.edges)}\n")
+    if canvas.nodes:
+        lines.append("Nodes:")
+        for n in canvas.nodes:
+            detail = n.text or n.file or n.url or n.label or ""
+            if len(detail) > 80:
+                detail = detail[:77] + "..."
+            lines.append(f"  [{n.id}] {n.type} ({n.x},{n.y} {n.width}x{n.height}) {detail}")
+    if canvas.edges:
+        lines.append("\nEdges:")
+        for e in canvas.edges:
+            lbl = f' "{e.label}"' if e.label else ""
+            lines.append(f"  [{e.id}] {e.fromNode} -> {e.toNode}{lbl}")
+    return "\n".join(lines)
+
+
 def find_node(canvas: CanvasData, node_id: str) -> CanvasNode | None:
     for n in canvas.nodes:
         if n.id == node_id:

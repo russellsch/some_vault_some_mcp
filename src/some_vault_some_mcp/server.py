@@ -78,6 +78,9 @@ def _check_index_gate(gate: "IndexGate | None", tool_name: str) -> str | None:
 def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gate: IndexGate | None = None,
                  *, navigation_only: bool = False, catalog=None) -> FastMCP:
     """Create and configure the FastMCP server with all tools registered."""
+    if config.excluded_tags and catalog is None:
+        from .shared_server import build_filtered_legacy
+        return build_filtered_legacy(config, provider, gate, navigation_only)
     mcp = FastMCP("some-vault-some-mcp")
 
     if catalog is None and config.vault_path:
@@ -645,21 +648,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             if item is None:
                 raise EditError("NOT_FOUND", f"Canvas {kind} not found.")
             return json_text({kind: item.model_dump(exclude_unset=True)})
-        lines = [f"Canvas: {path}"]
-        lines.append(f"Nodes: {len(canvas.nodes)} | Edges: {len(canvas.edges)}\n")
-        if canvas.nodes:
-            lines.append("Nodes:")
-            for n in canvas.nodes:
-                detail = n.text or n.file or n.url or n.label or ""
-                if len(detail) > 80:
-                    detail = detail[:77] + "..."
-                lines.append(f"  [{n.id}] {n.type} ({n.x},{n.y} {n.width}x{n.height}) {detail}")
-        if canvas.edges:
-            lines.append("\nEdges:")
-            for e in canvas.edges:
-                lbl = f' "{e.label}"' if e.label else ""
-                lines.append(f"  [{e.id}] {e.fromNode} -> {e.toNode}{lbl}")
-        return "\n".join(lines)
+        from .core.canvas import canvas_summary
+        return canvas_summary(canvas, path)
 
     if name := _reg("read_canvas", "Read canvas summary or complete JSON for one node_id or edge_id. "
                     "Join text pages by repeating with cursor=next_cursor until null.", read_canvas,
