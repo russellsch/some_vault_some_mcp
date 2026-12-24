@@ -21,14 +21,14 @@
 
 | Change | Checks |
 | --- | --- |
-| Feature PR | Build distributions and run the full test matrix. |
+| Feature PR | Run the full cross-platform matrix and test the latest allowed LanceDB version. |
 | Ordinary merge to `main` | Skip CI. Changes to `pyproject.toml` still trigger a version check. |
 | Release PR | Validate the version bump, PyPI availability and lockfile, then build both distributions. |
-| Release merge to `main` | Verify the merged PR, build distributions and run the full test matrix before tagging and publishing. |
+| Release merge to `main` | Verify the merged PR and build distributions. Run the full suite on Ubuntu with Python 3.13, including Docker tests. |
 
 Only a matching release PR in this repository can change the version. A later merge can advance `main` while the tested release commit stays fixed.
 
-On the release merge, CI builds a source archive and wheel once and tests the installed wheel across platforms. After all required checks pass, the workflow tags that exact commit. A separate job publishes the tested files via PyPI Trusted Publishing. The last job verifies both PyPI hashes and publishes the GitHub release. GitHub generates final notes from merged PRs since the previous tag, so the preview can change.
+On the release merge, CI builds a source archive and wheel once and tests the installed wheel on Ubuntu. After all required checks pass, the workflow tags that exact commit. A separate job publishes the tested files via PyPI Trusted Publishing. The last job verifies both PyPI hashes and publishes the GitHub release. GitHub generates final notes from merged PRs since the previous tag, so the preview can change.
 
 ## Recovery
 

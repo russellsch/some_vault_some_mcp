@@ -23,12 +23,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        python: ["3.11", "3.12", "3.13"]
-        include:
-          - {os: windows-latest, python: "3.12"}
-          - {os: macos-latest, python: "3.12"}
+      matrix: >-
+        ${{ fromJSON(github.event_name == 'push' &&
+          '{"os":["ubuntu-latest"],"python":["3.13"]}' ||
+          '{"os":["ubuntu-latest"],"python":["3.11","3.12","3.13"],
+            "include":[{"os":"windows-latest","python":"3.12"},
+                       {"os":"macos-latest","python":"3.12"}]}') }}
     env:
       PYTHONUTF8: "1"
       UV_PYTHON: ${{ matrix.python }}
@@ -60,7 +60,7 @@ jobs:
 
   test-lancedb-latest:
     needs: check
-    if: needs.check.outputs.suite == 'full'
+    if: github.event_name == 'pull_request' && needs.check.outputs.suite == 'full'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -142,9 +142,10 @@ jobs:
           TEST: ${{ needs.test.result }}
           LANCEDB: ${{ needs.test-lancedb-latest.result }}
         run: |
+          [[ "$CHECK" == success ]] || exit 1
           case "$GITHUB_EVENT_NAME:$SUITE:$TAG" in
-            pull_request:full:|push:full:v*) expected=success ;;
-            pull_request:build:|push:skip:) expected=skipped ;;
+            pull_request:full:) [[ "$TEST" == success && "$LANCEDB" == success ]] ;;
+            push:full:v*) [[ "$TEST" == success && "$LANCEDB" == skipped ]] ;;
+            pull_request:build:|push:skip:) [[ "$TEST" == skipped && "$LANCEDB" == skipped ]] ;;
             *) exit 1 ;;
           esac
-          [[ "$CHECK" == success && "$TEST" == "$expected" && "$LANCEDB" == "$expected" ]]
