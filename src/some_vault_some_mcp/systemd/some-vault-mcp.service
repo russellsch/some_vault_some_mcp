@@ -4,6 +4,7 @@ Description=Shared Obsidian vault MCP server
 [Service]
 Environment=VAULT_CONFIG=%h/.config/some-vault-mcp/vaults.yaml
 EnvironmentFile=%h/.config/some-vault-mcp/tokens.env
+Environment=EMBEDDING_PROVIDER=fastembed
 Environment=FASTEMBED_MODEL=Snowflake/snowflake-arctic-embed-m-v1.5
 Environment=FASTEMBED_CACHE_PATH=%h/.cache/some-vault-mcp/fastembed
 ExecStart=%h/.local/share/some-vault-mcp/.venv/bin/some-vault-some-mcp serve --transport http --host 127.0.0.1 --port 3789

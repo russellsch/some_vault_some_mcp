@@ -198,7 +198,9 @@ def test_systemd_arctic_instructs_only_queries(monkeypatch):
     from some_vault_some_mcp.core import embeddings
 
     unit = Path(embeddings.__file__).parents[1] / "systemd" / "some-vault-mcp.service"
-    setting, = [s for s in unit.read_text().splitlines() if s.startswith("Environment=FASTEMBED_MODEL=")]
+    lines = unit.read_text().splitlines()
+    assert "Environment=EMBEDDING_PROVIDER=fastembed" in lines
+    setting, = [s for s in lines if s.startswith("Environment=FASTEMBED_MODEL=")]
     model = setting.split("=", 2)[2]
     assert model == "Snowflake/snowflake-arctic-embed-m-v1.5"
     monkeypatch.setenv("FASTEMBED_MODEL", model)
