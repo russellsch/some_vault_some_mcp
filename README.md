@@ -31,6 +31,8 @@ Warning: This is a hot vibe coded mess, user beware
 
 ## Quick start
 
+For multiple agents on a Linux workstation, [run one shared service with systemd](SYSTEMD.md). The setup below starts a single-vault server for one client.
+
 Add this to your MCP client config (Cursor, Windsurf, Claude Code, etc.):
 
 ```json
@@ -109,6 +111,12 @@ The first run with schema v4 rebuilds older indexes to record source offsets and
 CLI flags override environment variables. Streamable HTTP requires shared mode.
 
 ## Shared vaults
+
+The [Linux systemd guide](SYSTEMD.md) includes an installable user unit, a two-vault policy, token generation and client examples for Codex and Claude Code.
+
+The packaged unit selects [Snowflake Arctic Embed M v1.5](https://huggingface.co/Snowflake/snowflake-arctic-embed-m-v1.5) for English retrieval. To select the same model outside systemd, set `FASTEMBED_MODEL=Snowflake/snowflake-arctic-embed-m-v1.5` with the FastEmbed provider. The server adds the model's retrieval instruction to semantic and hybrid queries only. Send ordinary search text. Document embeddings, keyword matching and exact search receive no instruction.
+
+Arctic uses 768 dimensions and a 512-token input limit. Longer chunks can lose their tail during embedding. Changing from Nomic requires a fresh index even though both models use 768 dimensions. The server detects the model change and rebuilds automatically. See [CLI flags](#cli-flags) for changes in vector width.
 
 Set `VAULT_CONFIG` to an operator-controlled YAML file to serve one or more vaults with path-level permissions. Each vault keeps its own index. Use `VAULT_PATH` for the single-vault setup above.
 
@@ -239,7 +247,7 @@ Single-vault clients keep their tool arguments and note and search formats. Enab
 | `MCP_HOST` | `127.0.0.1` | Network bind address. Shared mode requires loopback. The legacy Docker image defaults to `0.0.0.0` within the container. |
 | `MCP_PORT` | `3789` | Network port. |
 | `EMBEDDING_PROVIDER` | `fastembed` | `fastembed`, `ollama`, `openai`, or `mock` |
-| `FASTEMBED_MODEL` | `nomic-ai/nomic-embed-text-v1.5-Q` | Any fastembed-supported model. On Apple Silicon, auto-detects and uses the non-quantized variant (`v1.5` instead of `v1.5-Q`) since the quantized ONNX ops are x86-optimized |
+| `FASTEMBED_MODEL` | `nomic-ai/nomic-embed-text-v1.5-Q` | The packaged systemd unit sets `Snowflake/snowflake-arctic-embed-m-v1.5`. Without an explicit model on Apple Silicon, auto-detects and uses the non-quantized variant (`v1.5` instead of `v1.5-Q`) since the quantized ONNX ops are x86-optimized |
 | `FASTEMBED_DIMENSIONS` | (auto-detected) | Override dimension auto-detection |
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama API endpoint (requires `--extra ollama`) |
 | `OPENAI_API_KEY` | | Required if provider is `openai` (requires `--extra openai`) |
@@ -801,6 +809,8 @@ First matching step wins.
   body remains indexable.
 
 ### Index recovery
+
+For systemd deployments, [stop the user service and preserve its private state](SYSTEMD.md#operations-and-upgrades) before manual recovery.
 
 Full rebuilds retain the previous valid generation. In shared mode, keep the service's private state and vault backups together and rebuild the affected index while preserving pending transactions.
 

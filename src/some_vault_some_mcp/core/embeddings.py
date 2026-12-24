@@ -13,6 +13,7 @@ import logging
 import os
 import platform
 import random
+from threading import Lock
 from typing import Protocol
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,8 @@ def embedding_identity(provider: EmbeddingProvider) -> dict:
     if isinstance(provider, OllamaProvider):
         identity["endpoint_hash"] = hashlib.sha256(provider._url.encode()).hexdigest()
         identity["prefixes"] = [provider.document_prefix, provider.query_prefix]
+    elif isinstance(provider, FastEmbedProvider) and provider.query_prefix:
+        identity["prefixes"] = ["", provider.query_prefix]
     elif isinstance(provider, OpenAIProvider):
         endpoint = os.getenv("OPENAI_BASE_URL", "")
         identity["endpoint_hash"] = hashlib.sha256(endpoint.encode()).hexdigest()
@@ -184,6 +187,28 @@ class OpenAIProvider:
         return resp.data[0].embedding
 
 
+_ARCTIC_M_V15 = "Snowflake/snowflake-arctic-embed-m-v1.5"
+_ARCTIC_QUERY = "Represent this sentence for searching relevant passages: "
+_ARCTIC_DIMENSIONS = 768
+_fastembed_init = Lock()
+
+
+def _load_fastembed(model: str):
+    from fastembed import TextEmbedding
+
+    if model == _ARCTIC_M_V15 and not any(
+        m["model"].lower() == model.lower() for m in TextEmbedding.list_supported_models()
+    ):
+        from fastembed.common.model_description import ModelSource, PoolingType
+
+        # The official export has both token and sentence outputs. Pool the CLS token once.
+        TextEmbedding.add_custom_model(
+            model, pooling=PoolingType.CLS, normalization=True,
+            sources=ModelSource(hf=model), dim=_ARCTIC_DIMENSIONS, output_name="token_embeddings",
+        )
+    return TextEmbedding(model_name=model)
+
+
 class FastEmbedProvider:
     """Embeddings via fastembed (ONNX, local, no server needed)."""
 
@@ -193,10 +218,16 @@ class FastEmbedProvider:
         else:
             default_model = "nomic-ai/nomic-embed-text-v1.5-Q"
         self.model = os.getenv("FASTEMBED_MODEL", default_model)
+        self.query_prefix = ""
+        if self.model.lower() == _ARCTIC_M_V15.lower():
+            self.model = _ARCTIC_M_V15
+            self.query_prefix = _ARCTIC_QUERY
         self._embedding = None
         dims_env = os.getenv("FASTEMBED_DIMENSIONS")
         if dims_env:
             self.dimensions = int(dims_env)
+        elif self.model == _ARCTIC_M_V15:
+            self.dimensions = _ARCTIC_DIMENSIONS
         else:
             self.dimensions = self._resolve_dimensions()
 
@@ -214,9 +245,12 @@ class FastEmbedProvider:
         return len(list(self._client().embed(["_"]))[0])
 
     def _client(self):
-        if self._embedding is None:
-            from fastembed import TextEmbedding
-            self._embedding = TextEmbedding(model_name=self.model)
+        if self._embedding is not None:
+            return self._embedding
+        # Vault indexers can start together. FastEmbed's model registry is process-wide.
+        with _fastembed_init:
+            if self._embedding is None:
+                self._embedding = _load_fastembed(self.model)
         return self._embedding
 
     def embed_texts(self, texts: list[str]) -> list[list[float] | None]:
@@ -238,7 +272,7 @@ class FastEmbedProvider:
             return results
 
     def embed_query(self, text: str) -> list[float]:
-        return list(self._client().query_embed(text))[0].tolist()
+        return list(self._client().query_embed(self.query_prefix + text))[0].tolist()
 
 
 class MockProvider:
