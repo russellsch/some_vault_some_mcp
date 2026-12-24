@@ -76,9 +76,49 @@ def _check_index_gate(gate: "IndexGate | None", tool_name: str) -> str | None:
 
 
 def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gate: IndexGate | None = None,
-                 *, navigation_only: bool = False) -> FastMCP:
+                 *, navigation_only: bool = False, catalog=None) -> FastMCP:
     """Create and configure the FastMCP server with all tools registered."""
     mcp = FastMCP("some-vault-some-mcp")
+
+    if catalog is None and config.vault_path:
+        import os
+        import secrets
+        from dataclasses import replace
+        from .core.storage_identity import root_witness
+        from .core.atomic_write import write_root
+        from .core.storage_identity import cursor_root
+        from contextlib import nullcontext
+
+        # Keep public plan handles activation-scoped without changing journal digests.
+        root = os.path.realpath(config.vault_path)
+        config = replace(config, vault_path=root, activation=secrets.token_hex(16),
+                         root_identity=os.stat(root))
+        binding = root_witness(root) or config.activation
+
+        async def owned(ctx, call_next):
+            if ctx.method not in {"tools/call", "resources/read"}:
+                return await call_next(ctx)
+            lock = config.root_lock
+            tool = (ctx.params or {}).get("name") if ctx.method == "tools/call" else None
+            write = tool is not None and tool not in {names.get(key) for key in _READ_ONLY}
+            transaction = write and tool in {names.get(key) for key in (
+                "move_note", "apply_note_split", "undo_note_split", "finalize_note_split")}
+            guard = lock.legacy(config, write=write, transaction=transaction) if lock else nullcontext()
+            scope = cursor_root.set(binding)
+            token = write_root.set(config)
+            try:
+                with guard:
+                    if not os.path.samestat(config.root_identity, os.stat(root)):
+                        raise ValueError("Vault changed. Restart the server.")
+                    result = await call_next(ctx)
+                    if not os.path.samestat(config.root_identity, os.stat(root)):
+                        raise ValueError("Vault changed. Restart the server.")
+                    return result
+            finally:
+                write_root.reset(token)
+                cursor_root.reset(scope)
+
+        mcp._mcp_server.middleware.append(owned)
 
     vault_path = config.vault_path
     db_path = config.db_path
@@ -129,7 +169,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             "destructiveHint": default_name in _DESTRUCTIVE,
             "idempotentHint": default_name in _IDEMPOTENT,
         }
-        mcp.tool(name=name, description=desc, annotations=annotations, **kwargs)(fn)
+        if catalog is not None:
+            catalog[default_name] = (name, desc, annotations, fn)
+        else:
+            mcp.tool(name=name, description=desc, annotations=annotations, **kwargs)(fn)
         return name
 
     arguments = register_notes(mcp, _reg, config, limits, names, navigation_only)
@@ -138,7 +181,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     # Startup is single-threaded. Recover before exposing any write operation.
     from .tools.split import recover_note_splits
-    recover_note_splits(config)
+    if catalog is None and config.root_lock is None:
+        recover_note_splits(config)
 
     # ── search ──────────────────────────────────────────────────────────
     def search(
@@ -531,7 +575,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             # Prior failure — fall through and retry, recovering on success.
         from some_vault_some_mcp.tools.index import vault_reindex as _reindex
         try:
-            result = _reindex(vault_path, db_path, provider, single_file=path)
+            result = _reindex(vault_path, db_path, provider, single_file=path,
+                              verify_root=config.root_lock.verify if config.root_lock else None)
         except AmbiguousNoteError as exc:
             return ToolResult(content=str(exc), is_error=True)
         except Exception as e:

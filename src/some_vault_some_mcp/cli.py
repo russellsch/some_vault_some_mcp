@@ -42,24 +42,22 @@ def _wait_for_ollama(url: str, timeout: int = 60) -> bool:
 
 
 def serve(args) -> None:
-    from some_vault_some_mcp.config import load_config
-    from some_vault_some_mcp.core.embeddings import get_provider
-    from some_vault_some_mcp.core.indexer import (
-        _check_dimension_mismatch, _get_db, _get_table, check_and_maybe_migrate,
-        cleanup_inactive_generations, full_index, incremental_index, has_compatible_index,
-    )
-    from some_vault_some_mcp.core.watcher import start_watcher
-    from some_vault_some_mcp.server import build_server
+    from .config import load_config
+    from .shared_runtime import RootLock
+    from .shared_policy import load_shared
 
+    shared = "VAULT_CONFIG" in os.environ
+    if not shared and os.getenv("VAULT_CONTAINER_DEFAULTS") == "1":
+        os.environ.setdefault("MCP_HOST", "0.0.0.0")
+        os.environ.setdefault("VAULT_PATH", "/opt/vault")
+        os.environ.setdefault("LANCE_DB_PATH", "/opt/data/vault.lance")
     try:
+        if shared:
+            policy = load_shared(os.environ["VAULT_CONFIG"])
         config = load_config()
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         logger.error("Invalid configuration: %s", exc)
         sys.exit(1)
-
-    # Folders hidden from the index and from listings (see paths.is_index_excluded).
-    from some_vault_some_mcp.core.paths import configure_excluded_dirs
-    configure_excluded_dirs(config.excluded_dirs)
 
     # CLI args override env
     if args.transport:
@@ -69,13 +67,77 @@ def serve(args) -> None:
     if args.port:
         config.port = args.port
 
-    if not config.vault_path:
-        logger.error("VAULT_PATH is not set — exiting")
-        sys.exit(1)
-    if not os.path.isdir(config.vault_path):
-        logger.error(f"VAULT_PATH does not exist or is not a directory: {config.vault_path}")
-        sys.exit(1)
+    if config.transport not in {"sse", "stdio", "http", "streamable-http"}:
+        raise SystemExit("Unsupported transport")
+    if args.navigation_only and args.reindex_force:
+        raise SystemExit(2)
+    if shared:
+        return _serve_shared(args, config, policy)
+    if config.transport not in {"sse", "stdio"}:
+        raise SystemExit("Streamable HTTP requires VAULT_CONFIG")
+    if not config.vault_path or not os.path.isdir(config.vault_path):
+        raise SystemExit("Set VAULT_PATH to an existing vault directory.")
+    try:
+        from .shared_storage import physical_root, validate_layout, root_topology
+        root = physical_root(config.vault_path)
+        root_topology(root)
+        if not args.navigation_only:
+            validate_layout(str(Path(config.db_path).expanduser().resolve()), [str(root)])
+        lock = RootLock(root, shared=False, configured=config.vault_path)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Vault unavailable: {exc}") from None
+    try:
+        config.root_identity = lock.claim
+        config.root_lock = lock
+        config.vault_path = str(root)
+        config.db_path = str(Path(config.db_path).expanduser().resolve() / (lock.witness or lock.activation))
+        with lock.legacy(config, write=not args.navigation_only, recover=not args.navigation_only):
+            pass
+        _serve_legacy(args, config)
+    finally:
+        lock.close()
 
+
+def _serve_shared(args, config, policy):
+    from .core.embeddings import get_provider
+    from .shared_runtime import Service
+    from .shared_policy import token_values
+    from .shared_server import build_shared_server
+
+    identity = os.environ.get("VAULT_IDENTITY")
+    if config.transport == "stdio":
+        if identity not in policy.identities:
+            raise SystemExit("Set VAULT_IDENTITY to a configured identity for shared stdio")
+    else:
+        token_values(policy)
+    config.excluded_dirs = policy.discovery_exclusions
+    config.tool_overrides = policy.tool_overrides
+    config.disabled_tools = set(policy.disabled_tools)
+    provider = None
+    if not args.navigation_only and any(v.features["semantic_search"] for v in policy.vaults.values()):
+        try:
+            provider = get_provider()
+        except Exception:
+            logger.exception("Embedding provider unavailable. Live tools remain available.")
+    with Service(policy, config, provider, navigation_only=args.navigation_only, force=args.reindex_force) as service:
+        if config.transport == "stdio":
+            _run_transport(config, build_shared_server(service, identity))
+        else:
+            from .shared_transport import serve_network
+            serve_network(service, config.host, config.port)
+
+
+def _serve_legacy(args, config) -> None:
+    from some_vault_some_mcp.core.embeddings import get_provider
+    from some_vault_some_mcp.core.indexer import (
+        _check_dimension_mismatch, _get_db, _get_table, check_and_maybe_migrate,
+        cleanup_inactive_generations, full_index, incremental_index, has_compatible_index,
+    )
+    from some_vault_some_mcp.core.watcher import start_watcher
+    from some_vault_some_mcp.server import build_server
+
+    from .core.paths import configure_excluded_dirs
+    configure_excluded_dirs(config.excluded_dirs)
     logger.info(f"Vault path: {config.vault_path}")
     if getattr(args, "navigation_only", False):
         if getattr(args, "reindex_force", False):
@@ -150,19 +212,27 @@ def serve(args) -> None:
 
     # Capture changes before any scan. Full publication is refused if capture
     # cannot start, because a scan/cutover gap would otherwise lose changes.
-    watcher = start_watcher(config.vault_path, config.db_path, provider, buffering=True)
+    watcher = start_watcher(config.vault_path, config.db_path, provider, buffering=True,
+                            index_options={"legacy_config": config, "verify_root": config.root_lock.verify})
 
     def _background_index():
+        try:
+            with config.root_lock.legacy(config):
+                _build()
+        except Exception as exc:
+            gate.set_failed(str(exc))
+
+    def _build():
         try:
             if needs_full_index:
                 if watcher is None:
                     raise RuntimeError("filesystem watcher capture is unavailable; refusing full index publication")
                 logger.info("Background full_index started (server is accepting connections)...")
-                result = full_index(config.vault_path, config.db_path, provider, watcher=watcher)
+                result = full_index(config.vault_path, config.db_path, provider, watcher=watcher, verify_root=config.root_lock.verify)
                 logger.info(f"Full index complete: {result}")
             else:
                 logger.info("Background incremental_index started (server is accepting connections)...")
-                result = incremental_index(config.vault_path, config.db_path, provider, startup=True)
+                result = incremental_index(config.vault_path, config.db_path, provider, startup=True, verify_root=config.root_lock.verify)
                 logger.info(f"Incremental index complete: {result}")
             gate.set_ready()
         except Exception as e:
@@ -177,9 +247,14 @@ def serve(args) -> None:
             else:
                 gate.set_ready()
 
-    threading.Thread(target=_background_index, daemon=True, name="background-indexer").start()
-
-    _run_transport(config, mcp)
+    worker = threading.Thread(target=_background_index, daemon=True, name="background-indexer")
+    worker.start()
+    try:
+        _run_transport(config, mcp)
+    finally:
+        worker.join()
+        if watcher is not None:
+            watcher.stop()
 
 
 def _run_transport(config, mcp):
@@ -276,7 +351,7 @@ def main():
     sub = parser.add_subparsers(dest="command")
 
     serve_p = sub.add_parser("serve", help="Start the MCP server")
-    serve_p.add_argument("--transport", choices=["sse", "stdio"], default=None)
+    serve_p.add_argument("--transport", choices=["sse", "stdio", "http", "streamable-http"], default=None)
     serve_p.add_argument("--host", default=None)
     serve_p.add_argument("--port", type=int, default=None)
     serve_p.add_argument("--navigation-only", action="store_true",
@@ -284,7 +359,11 @@ def main():
     serve_p.add_argument("--reindex-force", action="store_true",
                          help="Drop the existing index and rebuild it from scratch")
 
+    from .shared_policy import configure_operator_commands
+    configure_operator_commands(sub)
     args = parser.parse_args()
+    if hasattr(args, "func"):
+        return args.func(args)
     if args.command == "serve":
         serve(args)
     else:

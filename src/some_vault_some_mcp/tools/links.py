@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 def _load_vault(vault_path: str) -> tuple[list[str], dict[str, str]]:
     """Load all notes and their content (mtime-cached — see core.vault_cache)."""
+    if isinstance(vault_path, tuple):
+        return vault_path  # prefiltered (discoverable paths, readable contents)
     from some_vault_some_mcp.core.vault_cache import read_all
     return read_all(vault_path)
 
@@ -126,6 +128,8 @@ def find_orphans(
     no_outlinks = []
 
     for note in all_notes:
+        if note not in contents:
+            continue
         has_back = bool(backlinks_map.get(note))
         has_out = bool(outlinks_map.get(note))
         if not has_back and not has_out:
@@ -149,7 +153,7 @@ def find_orphans(
         "no_backlinks_total": len(no_backlinks),
         "no_outlinks": capped_noo if include_outlinks_check else [],
         "no_outlinks_total": len(no_outlinks) if include_outlinks_check else 0,
-        "total_notes": len(all_notes),
+        "total_notes": len(contents),
     }
 
 
@@ -238,7 +242,8 @@ def get_graph_neighbors(
                     "depth": cur_depth + 1,
                     "direction": dir_,
                 }
-                queue.append((neighbor_path, cur_depth + 1))
+                if neighbor_path in contents:
+                    queue.append((neighbor_path, cur_depth + 1))
 
     # Remove start from results
     del visited[start]

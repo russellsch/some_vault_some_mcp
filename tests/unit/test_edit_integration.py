@@ -10,6 +10,7 @@ import pytest
 from some_vault_some_mcp import editing_tools
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import atomic_write as atomic, note_navigation as nav
+from some_vault_some_mcp.core.split_storage import Storage
 from some_vault_some_mcp.core.note_source import EditError, NoteLimits
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.tools import edit, write
@@ -67,7 +68,7 @@ async def test_failed_write_does_not_invalidate_pending_rewrite(tmp_path, monkey
         move(*args)
         renamed.set()
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError("injected")
 
     monkeypatch.setattr(write, "exclusive_move", notify)
@@ -76,7 +77,7 @@ async def test_failed_write_does_not_invalidate_pending_rewrite(tmp_path, monkey
             task = asyncio.create_task(write.move_note(vault, "a", "b"))
             await renamed.wait()
             with monkeypatch.context() as patch:
-                patch.setattr(os, "replace", fail)
+                patch.setattr(Storage, "move_at", fail)
                 with pytest.raises(OSError, match="injected"):
                     if targeted:
                         await atomic.atomic_replace_bytes(str(ref), b"new", lambda: None)

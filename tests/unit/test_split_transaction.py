@@ -1,7 +1,10 @@
 """All writes here are confined to pytest's disposable vaults."""
 
+import errno
 import os
 import platform
+import secrets
+from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -9,14 +12,17 @@ import pytest
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import split_storage as storage
 from some_vault_some_mcp.core.note_source import EditError, fits, read_snapshot
-from some_vault_some_mcp.core.note_split import build_plan
+from some_vault_some_mcp.core.note_split import _build_plan, build_plan
+from some_vault_some_mcp.core.ownership import RootLock
+from some_vault_some_mcp.core.split_transaction import Transaction
 from some_vault_some_mcp.tools.split import (
     apply_note_split, finalize_note_split, get_note_split_status,
     recover_note_splits, undo_note_split,
 )
 
 ORIGINAL = b"# First\r\n\r\nText.\r\n\r\n# Second\r\n\r\nMore.\r\n"
-pytestmark = pytest.mark.skipif(platform.system() != "Linux", reason="Linux split storage")
+linux_only = pytest.mark.skipif(platform.system() != "Linux", reason="Linux confinement primitive")
+posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX directory mode bits")
 
 
 class Crash(BaseException):
@@ -25,11 +31,12 @@ class Crash(BaseException):
 
 @pytest.fixture
 def vault(tmp_path):
-    root = tmp_path / "vault"
+    root = tmp_path.resolve() / "vault"
     root.mkdir()
     source = root / "Long.md"
     source.write_bytes(ORIGINAL)
-    source.chmod(0o640)
+    if os.name != "nt":
+        source.chmod(0o640)
     config = VaultMcpConfig(vault_path=str(root), enable_note_split_apply=True, note_split_grammar="basic-v1")
     return root, config, build_plan(config, source.name, max_bytes=22)
 
@@ -37,6 +44,15 @@ def vault(tmp_path):
 async def apply(vault):
     _, config, plan = vault
     return await apply_note_split(config, plan.path, plan.plan_id, plan.revision, max_bytes=22)
+
+
+
+def legacy_apply(config, plan):
+    def run(store, config):
+        tx = Transaction(store, config, secrets.token_hex(16))
+        return tx.apply(plan, plan.manifest["max_bytes"])
+
+    return storage.confined(config, run)
 
 
 async def test_transaction(vault):
@@ -53,11 +69,17 @@ async def test_transaction(vault):
     detail = get_note_split_status(config, sid)
     assert (root / detail["backup"]).read_bytes() == ORIGINAL
     assert (root / detail["backup"]).stat().st_ino != before.st_ino
-    for file in (root / storage.ROOT / sid).iterdir():
-        assert file.stat().st_mode & 0o077 == (0o040 if file.name == "original" else 0)
+    journal = root / storage.ROOT / sid
+    with storage.Storage(root) as store:
+        with store.directory(f"{storage.ROOT}/{sid}"):
+            for file in journal.iterdir():
+                if file.name != "original":
+                    store.private_file(f"{storage.ROOT}/{sid}/{file.name}", file.stat())
+    if os.name != "nt":
+        assert (journal / "original").stat().st_mode & 0o077 == 0o040
     for path, raw in {plan.path: plan.hub, **plan.children}.items():
         assert (root / path).read_bytes() == raw
-        assert (root / path).stat().st_mode & 0o077 == 0
+        assert os.path.samefile(root / path, journal / f"o{[plan.path, *plan.children].index(path)}")
         assert not read_snapshot(config.vault_path, path).editable
     (root / "Unrelated.md").write_text("unrelated")
     assert (await undo_note_split(config, sid))["state"] == "UNDONE"
@@ -86,11 +108,32 @@ async def test_replaced_output_blocks_undo_but_not_finalize(vault, kind):
         assert read_snapshot(config.vault_path, name).editable
 
 
+@contextmanager
+def _late_writer(path):
+    if os.name != "nt":
+        with path.open("ab") as stream:
+            yield stream
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    handle = create(str(path), 0x40000000, 7, None, 3, 0x80, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError()
+    with os.fdopen(msvcrt.open_osfhandle(handle, os.O_APPEND | os.O_BINARY), "ab") as stream:
+        yield stream
+
+
 @pytest.mark.parametrize("kind", ["original", "hub", "child", "detached", "backup"])
 async def test_private_late_write_survives(vault, kind):
     root, config, plan = vault
     source = root / plan.path
-    with source.open("ab") as original:
+    with _late_writer(source) as original:
         sid = (await apply(vault))["split_id"]
         journal = root / storage.ROOT / sid
         if kind == "original":
@@ -101,9 +144,12 @@ async def test_private_late_write_survives(vault, kind):
             (journal / "backup").write_bytes(b"late")
         else:
             path = source if kind == "hub" else root / next(iter(plan.children))
-            with path.open("ab") as handle:
+            with _late_writer(path) as handle:
                 if kind == "detached":
-                    path.unlink()
+                    if os.name == "nt":
+                        path.rename(root / "detached.bak")
+                    else:
+                        path.unlink()
                     path.write_bytes(b"new content")
                 else:
                     assert (await undo_note_split(config, sid))["state"] == "UNDONE"
@@ -165,12 +211,16 @@ async def test_substitution_during_quarantine(vault, monkeypatch):
 
 
 @pytest.mark.parametrize("swap", ["symlink", "directory"])
-async def test_swapped_destination_cannot_receive_link_outside_vault(vault, monkeypatch, swap):
+@pytest.mark.parametrize("named", [False, pytest.param(True, marks=linux_only)])
+async def test_swapped_destination_cannot_receive_link_outside_vault(vault, monkeypatch, swap, named):
+    if named:
+        monkeypatch.setattr(storage, "_confine", lambda fd: False)
     root, config, _ = vault
     folder = root / "destination"
     folder.mkdir()
     outside = root.parent / "outside"
-    plan = build_plan(config, "Long.md", "destination", 22)
+    (root / "Long.md").rename(folder / "Long.md")
+    plan = build_plan(config, "destination/Long.md", 22)
     link = os.link
 
     def swap_folder():
@@ -180,23 +230,39 @@ async def test_swapped_destination_cannot_receive_link_outside_vault(vault, monk
         else:
             folder.mkdir()
 
+    attempted = False
+
     def swap_after_open(src, dst, **kwargs):
-        external.submit(swap_folder).result()
+        nonlocal attempted
+        if not attempted:
+            attempted = True
+            if os.name == "nt":
+                with pytest.raises(PermissionError):
+                    external.submit(swap_folder).result()
+            else:
+                external.submit(swap_folder).result()
         link(src, dst, **kwargs)
 
     monkeypatch.setattr(os, "link", swap_after_open)
     with ThreadPoolExecutor(1) as external:
         external.submit(lambda: None).result()  # The external actor runs outside the confined thread.
-        result = await apply_note_split(config, plan.path, plan.plan_id, plan.revision, "destination", 22)
-    assert result["state"] == "NEEDS_ATTENTION"
-    assert not list(outside.iterdir())
-    assert (root / plan.path).read_bytes() == ORIGINAL
+        result = await apply_note_split(config, plan.path, plan.plan_id, plan.revision, 22)
+    if os.name == "nt":
+        assert result["state"] == "HUB_COMMITTED"
+        assert not outside.exists()
+    else:
+        assert result["state"] == "NEEDS_ATTENTION"
+        assert (outside / "Long.md").read_bytes() == ORIGINAL
+        assert list(outside.iterdir()) == [outside / "Long.md"]
+        if swap == "directory":
+            assert list(folder.iterdir()) == []
 
 
 def test_discovery_paging_and_unknown_journal(vault):
     root, config, _ = vault
     journals = root / storage.ROOT
-    journals.mkdir(mode=0o700)
+    with storage.Storage(root) as store:
+        store.mkdir(storage.ROOT)
     (journals / "never-echo").mkdir()
     for i in range(15):
         (journals / f"{i:032x}").mkdir(mode=0o700)
@@ -212,8 +278,12 @@ def test_discovery_paging_and_unknown_journal(vault):
 
 
 @pytest.mark.parametrize("point", ["first_child", "handoff", "hub", "restored", "quarantined", "deleting"])
-async def test_resume_after_crash(vault, monkeypatch, point):
+@pytest.mark.parametrize("legacy_cross_folder", [False, True])
+async def test_resume_after_crash(vault, monkeypatch, point, legacy_cross_folder):
     root, config, plan = vault
+    if legacy_cross_folder:
+        (root / "children").mkdir()
+        plan = _build_plan(config, plan.path, 22, version=1, destination_folder="children")
     publish, move, remove = storage.Storage.publish, storage.Storage.move, storage.Storage.remove
 
     def interrupted_publish(store, src, dst):
@@ -237,12 +307,14 @@ async def test_resume_after_crash(vault, monkeypatch, point):
         patch.setattr(storage.Storage, "publish", interrupted_publish)
         patch.setattr(storage.Storage, "move", interrupted_move)
         patch.setattr(storage.Storage, "remove", interrupted_remove)
-        sid = (await apply(vault))["split_id"]
+        result = legacy_apply(config, plan) if legacy_cross_folder else await apply(vault)
+        sid = result["split_id"]
         if point == "deleting":
             await finalize_note_split(config, sid)
         else:
             await undo_note_split(config, sid)
     recover_note_splits(config)
+    config.enable_note_split_apply = False
     first = get_note_split_status(config)
     recover_note_splits(config)
     assert get_note_split_status(config) == first
@@ -259,12 +331,17 @@ async def test_resume_after_crash(vault, monkeypatch, point):
 
 
 @pytest.mark.parametrize("phase", ["apply", "rollback", "undo", "finalize"])
-def test_crash_at_every_sync(tmp_path, monkeypatch, phase):
+@pytest.mark.parametrize("named", [False, True])
+def test_crash_at_every_sync(tmp_path, monkeypatch, phase, named):
     """Simulate process loss after each sync boundary, including journal replacement."""
     from some_vault_some_mcp.core import split_transaction as tx
 
+    if named:
+        if platform.system() != "Linux":
+            pytest.skip("Native storage already uses named stages")
+        monkeypatch.setattr(storage, "_confine", lambda fd: False)
     for position in range(1, 300):
-        root = tmp_path / str(position)
+        root = tmp_path.resolve() / str(position)
         root.mkdir()
         source = root / "Long.md"
         source.write_bytes(ORIGINAL)
@@ -280,7 +357,7 @@ def test_crash_at_every_sync(tmp_path, monkeypatch, phase):
                 raise Crash
 
         def run():
-            return storage.confined(config, tx.apply, plan.path, plan.plan_id, plan.revision, None, 22)
+            return storage.confined(config, tx.apply, plan.path, plan.plan_id, plan.revision, 22)
 
         validate = tx.Transaction.validate
 
@@ -318,6 +395,12 @@ def test_crash_at_every_sync(tmp_path, monkeypatch, phase):
         elif before == "NEEDS_ATTENTION":
             assert not (root / storage.ROOT / entries[0]["split_id"] / "journal.json").exists()
             expected = "NEEDS_ATTENTION"
+        elif phase in ("apply", "rollback") and any(
+                file.stat().st_size == 0 for file in (root / storage.ROOT).glob("*/*")
+                if file.is_file()):
+            # A named stage can exist before its intended bytes are durable.
+            # Recovery preserves it because the recorded revision is unproven.
+            expected = "NEEDS_ATTENTION"
         elif phase == "apply" and (not source.exists() or source.read_bytes() == plan.hub):
             expected = "HUB_COMMITTED"
         else:
@@ -344,6 +427,7 @@ def test_crash_at_every_sync(tmp_path, monkeypatch, phase):
         pytest.fail("Fault injection did not reach an uninterrupted run")
 
 
+@linux_only
 async def test_unsupported_confinement_and_stale_plan(vault, monkeypatch):
     root, config, _ = vault
     with monkeypatch.context() as patch:
@@ -358,6 +442,7 @@ async def test_unsupported_confinement_and_stale_plan(vault, monkeypatch):
     assert not (root / storage.ROOT).exists()
 
 
+@posix_only
 async def test_read_only_recovery_visible(vault, monkeypatch):
     root, config, _ = vault
     publish = storage.Storage.publish
@@ -419,7 +504,7 @@ async def test_scan_limit_rechecked_before_undo(vault):
 async def test_external_source_write_at_handoff(vault, monkeypatch):
     root, config, plan = vault
     move = storage.Storage.move
-    with (root / plan.path).open("ab") as writer:
+    with _late_writer(root / plan.path) as writer:
         def race(store, src, dst, **kwargs):
             move(store, src, dst, **kwargs)
             if src == plan.path:
@@ -502,6 +587,7 @@ async def test_restore_revalidates_every_child_before_cleanup(vault, monkeypatch
 
 
 @pytest.mark.parametrize("stop", ["marker", "empty_removed", "next"])
+@posix_only
 async def test_read_only_journal_progress_remains_discoverable(vault, monkeypatch, stop):
     root, config, plan = vault
     sid = (await apply(vault))["split_id"]
@@ -607,6 +693,44 @@ async def test_recovery_isolates_recreated_directories(vault, monkeypatch, exclu
         assert get_note_split_status(config, first["split_id"])["state"] == "UNDONE"
 
 
+@pytest.mark.parametrize("failure", ["root", "journal", "crash"])
+async def test_split_mkdir_failure_retires_only_proven_empty_intent(vault, tmp_path, monkeypatch, failure):
+    root, config, plan = vault
+    monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
+    config.root_identity = root.stat()
+    mkdir = storage.Storage.mkdir
+
+    def fail(store, path):
+        if failure == "root" and path == storage.ROOT:
+            raise PermissionError(errno.EACCES, "transaction directory denied")
+        if path.startswith(storage.ROOT + "/"):
+            if failure == "crash":
+                raise Crash
+            raise OSError(errno.ENOSPC, "transaction directory full")
+        mkdir(store, path)
+
+    with closing(RootLock(root, shared=False)) as lock:
+        config.root_lock = lock
+        with lock.operation(write=True), monkeypatch.context() as patch:
+            patch.setattr(storage.Storage, "mkdir", fail)
+            with pytest.raises(Crash if failure == "crash" else EditError):
+                await apply(vault)
+    assert (root / plan.path).read_bytes() == ORIGINAL
+    assert not any((root / path).exists() for path in plan.children)
+    with closing(RootLock(root, shared=False)) as lock:
+        config.root_lock = lock
+        if failure == "crash":
+            with pytest.raises(ValueError, match="ownership"):
+                with lock.operation(write=True):
+                    pytest.fail("missing crash evidence was accepted")
+            assert len(lock.ids) == 1
+        else:
+            with lock.operation(write=True):
+                assert not lock.ids
+                assert (await apply(vault))["state"] == "HUB_COMMITTED"
+
+
+@linux_only
 async def test_unsupported_anonymous_files_leave_no_journal(vault, monkeypatch):
     import errno
 
@@ -694,8 +818,8 @@ async def test_status_cursors_for_long_child_paths(vault, length):
     root, config, _ = vault
     folder = "x" * length
     (root / folder).mkdir()
-    plan = build_plan(config, "Long", folder, 22)
-    sid = (await apply_note_split(config, plan.path, plan.plan_id, plan.revision, folder, 22))["split_id"]
+    plan = _build_plan(config, "Long", 22, version=1, destination_folder=folder)
+    sid = legacy_apply(config, plan)["split_id"]
     config.max_read_response_bytes = 512
     if length == 240:
         with pytest.raises(EditError) as exc:
@@ -720,28 +844,27 @@ async def test_recovery_syncs_visible_source_before_success(vault, monkeypatch, 
     import errno
 
     root, config, _ = vault
-    (root / "children").mkdir()
     source = root / "Long.md"
-    plan = build_plan(config, source.name, "children", 22)
+    plan = build_plan(config, source.name, 22)
 
     async def publish():
-        return await apply_note_split(config, source.name, plan.plan_id, plan.revision, "children", 22)
+        return await apply_note_split(config, source.name, plan.plan_id, plan.revision, 22)
 
     if undo:
         sid = (await publish())["split_id"]
     expected = ORIGINAL if undo else plan.hub
-    sync = os.fsync
+    sync = storage.Storage.sync
     attempts = 0
 
     def fail_after_move(fd):
         nonlocal attempts
-        if os.path.samestat(os.fstat(fd), root.stat()) and source.exists() and source.read_bytes() == expected:
+        if os.path.samestat(storage.Storage.parent_stat(fd), root.stat()) and source.exists() and source.read_bytes() == expected:
             attempts += 1
             if persistent or attempts == 1:
                 raise OSError(errno.EIO, "directory sync failed")
         sync(fd)
 
-    monkeypatch.setattr(os, "fsync", fail_after_move)
+    monkeypatch.setattr(storage.Storage, "sync", staticmethod(fail_after_move))
     receipt = await undo_note_split(config, sid) if undo else await publish()
     assert attempts >= 2
     assert source.read_bytes() == expected
@@ -752,12 +875,13 @@ async def test_recovery_syncs_visible_source_before_success(vault, monkeypatch, 
         assert receipt["state"] == ("UNDONE" if undo else "HUB_COMMITTED")
 
 
+@posix_only
 async def test_read_only_child_folder_blocks_undo_recovery(vault):
     root, config, _ = vault
     children = root / "children"
     children.mkdir()
-    plan = build_plan(config, "Long.md", "children", 22)
-    sid = (await apply_note_split(config, plan.path, plan.plan_id, plan.revision, "children", 22))["split_id"]
+    plan = _build_plan(config, "Long.md", 22, version=1, destination_folder="children")
+    sid = legacy_apply(config, plan)["split_id"]
     children.chmod(0o500)
     try:
         if os.access(children, os.W_OK):
@@ -770,3 +894,229 @@ async def test_read_only_child_folder_blocks_undo_recovery(vault):
         children.chmod(0o700)
     recover_note_splits(config)
     assert get_note_split_status(config, sid)["state"] == "UNDONE"
+
+
+async def test_unapplied_v1_handle_requires_replanning(vault):
+    root, config, plan = vault
+    legacy = _build_plan(config, plan.path, 22, version=1)
+    with pytest.raises(EditError) as error:
+        await apply_note_split(config, legacy.path, legacy.plan_id, legacy.revision, 22)
+    assert error.value.code == "STALE_PLAN"
+    assert list(root.iterdir()) == [root / plan.path]
+    assert (root / plan.path).read_bytes() == ORIGINAL
+
+
+async def test_recovery_rejects_mismatched_storage_witness(vault, monkeypatch):
+    from some_vault_some_mcp.core import split_transaction as tx
+
+    root, config, _ = vault
+    move = storage.Storage.move
+
+    def interrupt(store, source, destination, **kwargs):
+        move(store, source, destination, **kwargs)
+        if destination.endswith("/original"):
+            raise Crash
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.Storage, "move", interrupt)
+        with pytest.raises(Crash):
+            await apply(vault)
+    snapshot = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    with monkeypatch.context() as patch:
+        patch.setattr(tx, "root_witness", lambda path: "different-storage")
+        recover_note_splits(config)
+        assert get_note_split_status(config)["splits"][0]["state"] == "NEEDS_ATTENTION"
+        assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == snapshot
+    recover_note_splits(config)
+    assert get_note_split_status(config)["splits"][0]["state"] == "HUB_COMMITTED"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+async def test_source_sharing_conflict_leaves_original(vault):
+    root, config, plan = vault
+    source = root / plan.path
+    with source.open("rb"):
+        with pytest.raises(EditError):
+            await apply(vault)
+    recover_note_splits(config)
+    assert source.read_bytes() == ORIGINAL
+    assert not any((root / path).exists() for path in plan.children)
+    assert not get_note_split_status(config)["splits"]
+
+
+def test_staged_creation_matches_native_parent_metadata(vault):
+    root, _, _ = vault
+    fd = os.open(root / "native.md", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(b"native")
+
+    with storage.Storage(root) as store:
+        store.mkdir(storage.ROOT)
+        metadata = store.metadata_for_create(store.fd)
+        native = store.metadata("native.md")
+        if os.name == "nt":
+            # ID marks an inherited ACE without changing its access on this file.
+            # The published ACL must still preserve the exact staged descriptor below.
+            assert {**metadata, "security": metadata["security"].replace(";ID;", ";;")} == {
+                **native, "security": native["security"].replace(";ID;", ";;")
+            }
+        else:
+            assert metadata == native
+        stage = f"{storage.ROOT}/stage"
+        store.create(stage, b"staged", metadata=metadata)
+        store.move(stage, "published.md")
+        assert store.metadata("published.md") == metadata
+    assert (root / "published.md").read_bytes() == b"staged"
+
+
+async def test_terminal_only_recovery_retires_pending_owner_after_evidence(vault):
+    root, config, _ = vault
+    transactions = root / storage.ROOT
+
+    class Owner:
+        pending = None
+
+        def begin(self, split_id):
+            assert not transactions.exists()
+            self.pending = split_id
+
+        def finish(self, split_id):
+            assert (transactions / f".done-{split_id}").is_file()
+            if self.pending is not None:
+                assert self.pending == split_id
+                self.pending = None
+                raise Crash
+
+    config.root_lock = Owner()
+    sid = (await apply(vault))["split_id"]
+    with pytest.raises(Crash):
+        await finalize_note_split(config, sid)
+    marker = transactions / f".done-{sid}"
+    assert marker.exists()
+    with storage.Storage(root) as store:
+        store.mkdir(f"{storage.ROOT}/{'0' * 32}")
+    recover_note_splits(config)
+    assert marker.exists()
+    (transactions / ("0" * 32)).rmdir()
+    recover_note_splits(config)
+    recover_note_splits(config)
+    assert not list(transactions.iterdir())
+
+
+
+async def test_transient_handoff_error_finishes_hub(vault, monkeypatch):
+    import errno
+
+    root, config, plan = vault
+    move = storage.Storage.move
+
+    def interrupted(store, src, dst, **kwargs):
+        move(store, src, dst, **kwargs)
+        if dst.endswith("/original"):
+            raise OSError(errno.EIO, "Interrupted original handoff")
+
+    monkeypatch.setattr(storage.Storage, "move", interrupted)
+    result = await apply(vault)
+    assert result["state"] == "HUB_COMMITTED"
+    assert (root / plan.path).read_bytes() == plan.hub
+    assert (root / storage.ROOT / result["split_id"] / "original").read_bytes() == ORIGINAL
+    recover_note_splits(config)
+    assert get_note_split_status(config, result["split_id"])["state"] == "HUB_COMMITTED"
+
+
+@pytest.mark.parametrize("folder_first", [False, True])
+async def test_terminal_sync_failure_preserves_owner(vault, monkeypatch, folder_first):
+    import errno
+
+    root, config, _ = vault
+    transactions = root / storage.ROOT
+    move = storage.Storage.move
+    sync = storage.Storage.sync
+
+    class Owner:
+        pending = None
+
+        def begin(self, split_id):
+            self.pending = split_id
+
+        def finish(self, split_id):
+            assert self.pending == split_id
+            self.pending = None
+
+    config.root_lock = Owner()
+    sid = (await apply(vault))["split_id"]
+    marker = transactions / f".done-{sid}"
+
+    def interrupted(store, src, dst, **kwargs):
+        move(store, src, dst, **kwargs)
+        if dst.endswith(f".done-{sid}"):
+            raise Crash
+
+    with monkeypatch.context() as patch, pytest.raises(Crash):
+        patch.setattr(storage.Storage, "move", interrupted)
+        await finalize_note_split(config, sid)
+
+    blocked = transactions / sid if folder_first else transactions
+
+    def fail_sync(parent):
+        if os.path.samestat(storage.Storage.parent_stat(parent), blocked.stat()):
+            raise OSError(errno.EIO, "Terminal directory sync failed")
+        sync(parent)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.Storage, "sync", staticmethod(fail_sync))
+        recover_note_splits(config)
+        assert marker.is_file() and config.root_lock.pending == sid
+    recover_note_splits(config)
+    assert not marker.exists() and config.root_lock.pending is None
+
+
+@pytest.mark.parametrize("operation", ["move-source", "move-destination", "remove"])
+@posix_only
+def test_mutation_refuses_already_displaced_parent(vault, operation):
+    root, _, _ = vault
+    (root / "source").mkdir()
+    (root / "target").mkdir()
+    (root / "source/file").write_bytes(b"original")
+    outside = root.parent / "outside"
+    with storage.Storage(root) as store:
+        with store.directory("source") as src, store.directory("target") as dst:
+            name = "target" if operation == "move-destination" else "source"
+            (root / name).rename(outside)
+            (root / name).mkdir()
+            with pytest.raises(EditError):
+                if operation == "remove":
+                    store.remove_at(src, "file")
+                else:
+                    store.move_at(src, "file", dst, "file")
+    if operation == "move-destination":
+        assert (root / "source/file").read_bytes() == b"original"
+        assert not list(outside.iterdir())
+    else:
+        assert (outside / "file").read_bytes() == b"original"
+
+
+def test_windows_hydrated_tag_keeps_supported_attributes_and_refuses_pin_loss():
+    import stat
+    from types import SimpleNamespace
+
+    note = SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x420, st_reparse_tag=0x9000001A)
+    assert storage._windows_write_attributes(note) == 0x20
+    note.st_file_attributes |= 0x80000  # User requested an always-local file.
+    assert storage._plain(note)
+    with pytest.raises(EditError) as error:
+        storage._windows_write_attributes(note)
+    assert error.value.code == "UNSUPPORTED_FILESYSTEM"
+    note.st_file_attributes |= 0x1000  # Offline
+    assert not storage._plain(note)
+
+
+def test_mac_acl_inheritance_for_regular_files():
+    inherited = (
+        "!#acl 1\n"
+        "user:00112233-4455-6677-8899-AABBCCDDEEFF:::allow,file_inherit,limit_inherit:read,write\n"
+        "group:00112233-4455-6677-8899-001122334455:::deny,directory_inherit:delete\n"
+    )
+    assert storage._mac_inherited_acl(inherited) == (
+        "!#acl 1\nuser:00112233-4455-6677-8899-AABBCCDDEEFF:::allow,inherited:read,write\n"
+    )

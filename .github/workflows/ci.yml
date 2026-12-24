@@ -4,59 +4,45 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, feat/multi-vault]
 
 permissions:
   contents: read
 
 jobs:
-  native-exclusive-move:
-    name: Native exclusive move (${{ matrix.os }})
+  test:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest]
+        python: ["3.11", "3.12", "3.13"]
+        include:
+          - {os: windows-latest, python: "3.12"}
+          - {os: macos-latest, python: "3.12"}
+    env:
+      PYTHONUTF8: "1"
+      UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: astral-sh/setup-uv@v4
-        with:
-          version: "latest"
+      - run: uv python install ${{ matrix.python }}
+      - run: uv sync --frozen --no-editable --python ${{ matrix.python }}
+      - name: Run suite against installed package
+        run: |
+          uv run --no-sync some-vault-some-mcp --help
+          uv run --no-sync python scripts/native_checks.py --full
+      - name: Exercise case-sensitive APFS
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil create -size 1g -type SPARSE -fs 'Case-sensitive APFS' -volname NativeNotes "$RUNNER_TEMP/notes"
+          hdiutil attach -owners on "$RUNNER_TEMP/notes.sparseimage"
+          trap 'hdiutil detach /Volumes/NativeNotes' EXIT
+          TMPDIR=/Volumes/NativeNotes uv run --no-sync python scripts/native_checks.py --case-sensitive
+      - name: Exercise Docker
+        if: runner.os == 'Linux'
+        run: uv run --no-sync python -m pytest -q tests/e2e
 
-      - name: Set up Python 3.12
-        run: uv python install 3.12
-
-      - name: Install dependencies
-        run: uv sync --frozen --python 3.12
-
-      - name: Run native exclusive-move tests
-        run: uv run --python 3.12 pytest -v tests/unit/test_exclusive_move.py
-
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: astral-sh/setup-uv@v4
-        with:
-          version: "latest"
-
-      - name: Set up Python ${{ matrix.python-version }}
-        run: uv python install ${{ matrix.python-version }}
-
-      - name: Install dependencies
-        run: uv sync --frozen
-
-      - name: Run tests
-        run: uv run pytest -v
-
-  # The locked LanceDB (0.30.x) accepts double-quoted SQL literals through a
-  # legacy fallback; newer releases inside the pin reject them. Run the
-  # filter-dependent tests against the newest allowed release too.
   test-lancedb-latest:
     runs-on: ubuntu-latest
     steps:
@@ -71,9 +57,11 @@ jobs:
 
       - name: Install dependencies with newest allowed LanceDB
         run: |
-          uv sync --frozen
-          uv pip install --upgrade "lancedb<0.40"
-          uv run python -c "import lancedb; print('lancedb', lancedb.__version__)"
+          uv sync --frozen --python 3.12
+          constraint=$(python3 -c 'import tomllib; print(next(s for s in tomllib.load(open("pyproject.toml","rb"))["project"]["dependencies"] if s.startswith("lancedb")))')
+          uv pip install --upgrade "$constraint"
+          resolved=$(uv pip show lancedb | sed -n 's/^Version: //p')
+          uv run --no-sync python -c "import lancedb; print(lancedb.__version__); assert lancedb.__version__ == '$resolved'"
 
       - name: Run filter-dependent tests
         run: >
@@ -125,3 +113,13 @@ jobs:
             exit 1
           fi
           echo "Version ${PKG_VERSION} is available."
+
+  required:
+    if: always()
+    needs: [test, test-lancedb-latest, check]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: python3 -c 'import json, os; assert json.loads(os.environ["RESULTS"]) == ["success"] * 3'

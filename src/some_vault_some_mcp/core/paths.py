@@ -21,11 +21,38 @@ Two exclusion rules live here and they differ on purpose:
 """
 
 import os
+import re
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 
 
-EXCLUDED_DIRS = frozenset([".obsidian", ".git", ".trash", ".vault-mcp-transactions"])
+EXCLUDED_DIRS = frozenset([".obsidian", ".git", ".trash", ".vault-mcp-transactions", ".vault-mcp-stages"])
+_WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])\Z", re.I)
+
+
+def local_entry(attributes: int, tag: int) -> bool:
+    """Only hydrated Cloud Files reparse tags describe ordinary local data."""
+    if attributes & (0x1000 | 0x40000 | 0x400000):  # OFFLINE / RECALL
+        return False
+    return not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or tag & ~0xF000 == 0x9000001A
+
+
+def redirected(info):
+    return stat.S_ISLNK(info.st_mode) or not local_entry(getattr(info, "st_file_attributes", 0),
+                                                        getattr(info, "st_reparse_tag", 0))
+
+
+def valid_component(name: str, *, literal_backslash: bool = False) -> bool:
+    """Validate a single logical path component before OS path parsing."""
+    if (name in {"", ".", ".."} or any(c in '/\0' or 0xD800 <= ord(c) <= 0xDFFF for c in name)
+            or "\\" in name and (os.name == "nt" or not literal_backslash)):
+        return False
+    if os.name == "nt":
+        return (not name.endswith((".", " "))
+                and not _WINDOWS_DEVICE.fullmatch(name.partition(".")[0].rstrip(" "))
+                and not any(ord(c) < 32 or c in ':*?"<>|' for c in name))
+    return True
 
 # Extra folder names hidden from the index (see configure_excluded_dirs). Read
 # this at call time via the module attribute; never `from paths import` it,
@@ -46,7 +73,7 @@ def configure_excluded_dirs(names: Iterable[str]) -> None:
     )
 
 
-def is_index_excluded(rel: str) -> bool:
+def is_index_excluded(rel: str, excluded_dirs=None) -> bool:
     """True if a vault-relative path is hidden from the index and the walkers.
 
     A path is excluded when any directory segment (every segment except the
@@ -64,7 +91,7 @@ def is_index_excluded(rel: str) -> bool:
             return True
     for seg in parts:
         low = seg.lower()
-        if low in EXCLUDED_DIRS or low in _extra_excluded:
+        if low in EXCLUDED_DIRS or low in (_extra_excluded if excluded_dirs is None else excluded_dirs):
             return True
     return False
 
@@ -90,7 +117,15 @@ def _check_excluded(rel: str) -> None:
             raise VaultPathError(f"Access to excluded directory denied: {rel}")
 
 
-def resolve_vault_path(vault_path: str, relative_path: str) -> str:
+def _legacy_link(root, rel, info):
+    if info.st_nlink == 1 or not stat.S_ISREG(info.st_mode):
+        return True
+    from ..shared_mutations import managed_link
+    from ..config import VaultMcpConfig
+    return managed_link(VaultMcpConfig(vault_path=str(root)), rel)
+
+
+def resolve_vault_path(vault_path: str, relative_path: str, *, allow_file_symlink: bool = True) -> str:
     """Resolve a user-supplied relative path to an absolute path within vault.
 
     Raises VaultPathError on traversal, null bytes, or excluded dir access.
@@ -106,24 +141,30 @@ def resolve_vault_path(vault_path: str, relative_path: str) -> str:
     # check (O8a). The post-resolve check below still guards realpath containment.
     _check_excluded(relative_path)
 
-    try:
-        vault = Path(vault_path).resolve()
-        candidate = (vault / relative_path).resolve()
-    except RuntimeError as exc:
-        raise VaultPathError("Path resolution failed") from exc
-
-    # Must start with vault root
-    try:
-        candidate.relative_to(vault)
-    except ValueError:
+    if os.altsep == "/":
+        relative_path = relative_path.replace(os.sep, "/")
+    if ".." in relative_path.split("/") or relative_path.startswith(("/", "\\")):
         raise VaultPathError("Path traversal detected")
+    relative_path = "/".join(part for part in relative_path.split("/") if part not in ("", "."))
 
-    # Check excluded dirs in the relative portion
-    rel = str(candidate.relative_to(vault))
-    if rel and rel != ".":
-        _check_excluded(rel)
+    from ..shared_storage import canonical_relative, physical_root
 
-    return str(candidate)
+    try:
+        vault = physical_root(vault_path)
+        rel = canonical_relative(vault, relative_path, prospective=True,
+                                 allow_hardlinks=True, allow_file_symlink=allow_file_symlink,
+                                 literal_backslash=True)
+    except (ValueError, RuntimeError) as exc:
+        raise VaultPathError(str(exc)) from exc
+    from .atomic_write import write_root
+    config = write_root.get()
+    if config is not None and config.shared_vault is None:
+        try:
+            if not _legacy_link(vault, rel, (vault / rel).lstat()):
+                raise VaultPathError("Unmanaged hard link")
+        except FileNotFoundError:
+            pass
+    return str(vault / rel)
 
 
 def resolve_internal(vault_path: str, relative_path: str) -> str:
@@ -151,35 +192,48 @@ def resolve_internal(vault_path: str, relative_path: str) -> str:
     return str(candidate)
 
 
-def _within_vault(path: Path, vault_root: Path) -> bool:
-    """True if path's real target is inside the vault (blocks symlink escapes).
+def _walk_files(vault_path: str, suffix: str) -> list[str]:
+    from ..shared_storage import canonical_relative, physical_root
 
-    The index-discovery walkers enforce the same boundary as resolve_vault_path,
-    so a symlink pointing outside the vault is never read into the index.
-    """
     try:
-        return path.resolve().is_relative_to(vault_root)
-    except (OSError, RuntimeError):
-        return False  # broken symlink / cycle
+        root = physical_root(vault_path)
+    except (OSError, ValueError):
+        return []
+    results = []
+    for parent, dirs, files in os.walk(root):
+        folder = Path(parent).relative_to(root)
+        allowed = []
+        for name in dirs:
+            rel = (folder / name).as_posix()
+            if is_index_excluded(rel + "/x"):
+                continue
+            try:
+                canonical_relative(root, rel, literal_backslash=True)
+            except (OSError, ValueError):
+                continue
+            allowed.append(name)
+        dirs[:] = allowed
+        for name in files:
+            if not name.lower().endswith(suffix):
+                continue
+            rel = (folder / name).as_posix()
+            if is_index_excluded(rel):
+                continue
+            try:
+                actual = canonical_relative(root, rel, allow_hardlinks=True, allow_file_symlink=True,
+                                            literal_backslash=True)
+                if (root / actual).is_file() and _legacy_link(root, actual, (root / actual).stat()):
+                    results.append(rel)
+            except (OSError, ValueError):
+                continue
+    return sorted(results)
 
 
 def walk_vault(vault_path: str) -> list[str]:
     """Return vault-relative paths of all .md files, excluding index-excluded
     folders (see is_index_excluded) and any file whose real path escapes the
     vault (symlink boundary)."""
-    vault = Path(vault_path)
-    vault_root = vault.resolve()
-    results: list[str] = []
-    for path in vault.rglob("*.[mM][dD]"):
-        rel = str(path.relative_to(vault)).replace("\\", "/")
-        if is_index_excluded(rel):
-            continue
-        try:
-            if _within_vault(path, vault_root) and path.is_file():
-                results.append(rel)
-        except OSError:
-            continue
-    return sorted(results)
+    return _walk_files(vault_path, ".md")
 
 
 def check_blocked_suffixes(path: str, blocked: list[str], message: str = "") -> None:
@@ -235,7 +289,11 @@ def resolve_note_reference(vault_path: str, path: str) -> str | None:
     except VaultPathError:
         return None
     if Path(full_path).is_file():
-        return Path(candidate).as_posix()
+        # Keep the alias for snapshot editability. The snapshot reports its resolved target.
+        if (Path(vault_path) / candidate).is_symlink():
+            return candidate
+        from ..shared_storage import physical_root
+        return Path(full_path).relative_to(physical_root(vault_path)).as_posix()
     return resolve_note_path(candidate, walk_vault(vault_path))
 
 
@@ -250,14 +308,4 @@ def walk_canvas(vault_path: str) -> list[str]:
     """Return vault-relative paths of all .canvas files, excluding
     index-excluded folders (see is_index_excluded) and any file whose real path
     escapes the vault (symlink boundary)."""
-    vault = Path(vault_path)
-    vault_root = vault.resolve()
-    results: list[str] = []
-    for path in vault.rglob("*.canvas"):
-        rel = str(path.relative_to(vault)).replace("\\", "/")
-        if is_index_excluded(rel):
-            continue
-        if not _within_vault(path, vault_root):
-            continue
-        results.append(rel)
-    return sorted(results)
+    return _walk_files(vault_path, ".canvas")

@@ -2,15 +2,11 @@
 
 ## Release a new version
 
-```bash
-./scripts/release.sh patch   # 0.0.2 → 0.0.3
-./scripts/release.sh minor   # 0.0.3 → 0.1.0
-./scripts/release.sh major   # 0.1.0 → 1.0.0
-```
+Keep feature branches unbumped. On a clean, up-to-date main, prepare the first multi-vault release with `./scripts/release.sh major` (2.0.0 removes the split destination argument). Later releases can use `minor` or `patch`. Preparation bumps the version, refreshes the lockfile, commits and pushes main, then prints the commit SHA.
 
-This bumps the version, updates `uv.lock`, commits, tags, pushes, and creates a GitHub Release. The publish workflow uploads to PyPI automatically via OIDC Trusted Publishing.
+Wait for the push CI on that exact SHA. Review installed-package results on Linux, Windows x64 NTFS and Apple Silicon with both APFS modes. Record the runner, filesystem, revision, skips, crash recovery and restore checks. Qualify each sync provider separately with a local disposable tree, paused sync, interrupted writes, retained evidence and a clean second peer. Keep unverified providers outside the support claim. Verify index and wildcard-search latency and memory on the target laptop.
 
-Track progress: https://github.com/russellsch/some_obsidian_some_mcp/actions
+After approval, run `./scripts/release.sh publish REVIEWED_SHA` using the complete printed SHA. This checks that main is unchanged and the required CI job passed, tags the reviewed commit and creates the release. The publish workflow repeats the check before uploading via PyPI Trusted Publishing. A changed main requires fresh review. If a tag already exists, verify its target before resuming release creation. Never move an existing tag.
 
 ## Prerequisites
 

@@ -2,6 +2,8 @@
 
 import base64
 import hashlib
+
+from .storage_identity import cursor_root
 import re
 from array import array
 from bisect import bisect_right
@@ -207,7 +209,7 @@ def _hints(snapshot: Snapshot, spans: list[tuple[int, int]]) -> dict[int, _Headi
 
 def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int = 3,
                  case_sensitive: bool = False, cursor: str | None = None,
-                 max_bytes: int | None = None, limits: NoteLimits = NoteLimits()) -> dict:
+                 max_bytes: int | None = None, limits: NoteLimits = NoteLimits(), snapshot=None) -> dict:
     budget = limits.response if max_bytes is None else max_bytes
     if type(budget) is not int or not MIN_RESPONSE <= budget <= limits.response:
         raise EditError("INVALID_PAGE_BUDGET", f"Use a page budget of {MIN_RESPONSE} to {limits.response} bytes.")
@@ -217,12 +219,13 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
     if len(query) > budget:
         raise EditError("LIMIT_EXCEEDED", "Use a shorter query.")
     try:
-        digest = hashlib.sha256(query.encode()).hexdigest()
+        digest = hashlib.sha256(cursor_root.get().encode() + query.encode()).hexdigest()
     except UnicodeError:
         raise EditError("INVALID_ARGUMENT", "Use a UTF-8 query.") from None
-    if cursor is None:
-        path = resolve_read_path(vault_path, path)
-    snapshot = read_snapshot(vault_path, path, limits=limits)
+    if snapshot is None:
+        if cursor is None:
+            path = resolve_read_path(vault_path, path)
+        snapshot = read_snapshot(vault_path, path, limits=limits)
     raw = snapshot.raw
     key = base64.urlsafe_b64encode(snapshot.path.encode()).decode().rstrip("=")
     prefix = f"v1.{key}.{digest}.{int(case_sensitive)}.{context_lines:x}.{budget}."

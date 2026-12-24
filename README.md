@@ -12,8 +12,9 @@ Warning: This is a hot vibe coded mess, user beware
 - Semantic search - pure embedding-based retrieval
 - Exact search - literal substring matching, optional case sensitivity
 - Paged Markdown and daily reads, heading outlines and literal lookup
-- Opt-in targeted edits and context patches, with previews and revision checks
-- Read-only split plans and opt-in physical splitting with guarded undo
+- Targeted edits and context patches, with previews and revision checks
+- Read-only split plans and sibling-file splitting with guarded undo
+- Shared vaults with identity-specific access, tool discovery and pooled search
 - Note CRUD - create, read, append, prepend, move, delete (soft delete to .trash by default)
 - Frontmatter parsing - YAML extraction, tag collection (frontmatter + inline #hashtags), property filtering
 - Wikilink graph - backlinks, outlinks, orphan detection, broken link detection, BFS neighbor traversal (depth 1-5)
@@ -62,7 +63,7 @@ For alternative embedding providers, add `--from` with extras:
 
 Replace `[ollama]` with `[openai]` or `[gpu]` as needed.
 
-### SSE mode
+### Legacy SSE mode
 
 If running the server separately (Docker, remote, etc.), use the SSE URL instead:
 
@@ -93,7 +94,7 @@ generations without dropping an in-flight reader's table.
 ### CLI flags
 
 ```
-some-vault-some-mcp serve [--transport sse|stdio] [--host 127.0.0.1] [--port 3789] [--navigation-only | --reindex-force]
+some-vault-some-mcp serve [--transport sse|stdio|http] [--host 127.0.0.1] [--port 3789] [--navigation-only | --reindex-force]
 ```
 
 `--reindex-force` builds and validates a replacement generation without dropping
@@ -105,47 +106,147 @@ Use `serve --navigation-only` to run just note reads, resources, outlines, secti
 
 The first run with schema v4 rebuilds older indexes to record source offsets and embedding settings. Ranked search can use a verified generation during a rebuild. If the embedding identity is missing or incompatible, wait for a fresh build. Exact search and live reads remain available. Exact search warns when it skips unreadable notes or notes larger than `VAULT_MAX_SOURCE_BYTES`. Changing vector dimensions still requires `--reindex-force`.
 
-CLI flags override env vars.
+CLI flags override environment variables. Streamable HTTP requires shared mode.
+
+## Shared vaults
+
+Set `VAULT_CONFIG` to an operator-controlled YAML file to serve one or more vaults with path-level permissions. Each vault keeps its own index. Use `VAULT_PATH` for the single-vault setup above.
+
+```yaml
+index_root: /srv/vault-mcp/indexes
+default_vault: work
+features:
+  canvas: false
+vaults:
+  work:
+    path: /srv/vaults/work
+  personal:
+    path: /srv/vaults/personal
+    features:
+      canvas: true
+      semantic_search: false
+profiles:
+  researcher:
+    work:
+      - {folder: "/", allow: [discover]}
+      - {folder: "Research/", allow: [read, create, edit, append, move]}
+      - {folder: "Research/Private/", deny: ["*"]}
+identities:
+  reader:
+    token_env: VAULT_READER_TOKEN
+    profiles: [researcher]
+  capture:
+    token_env: VAULT_CAPTURE_TOKEN
+    default_vault: personal
+    access:
+      personal:
+        - {note: "Inbox.md", allow: [append]}
+```
+
+Profiles share rules between identities. Each rule selects either a recursive folder ending in `/` or one file with its extension. Use `folder: "/"` for the whole vault. Matching grants combine, and a denial wins for its action. `read` also grants discovery, and `discover` alone permits names-only listings. With only `append`, the capture identity can append to the existing inbox and receive an acknowledgment. `operator`, `diagnostics` and `reindex` require root rules. `share` is required for a move that broadens the audience.
+
+### Configure storage and inspect access
+
+Point each vault at an existing local directory. Keep the index, host locks, YAML, overrides and bearer tokens outside all vaults and synced folders. Use private service-owned directories. No enrollment or vault marker is needed. A missing vault stays offline while the others remain available. When the folder returns, refresh `list_vaults` and tool discovery. Reconnect for writes and obtain new cursors and split plans.
+
+Permissions follow the configured path. An empty directory counts as a vault, including a bare mount point. Check removable drives before startup. A replacement directory gets a separate index. Legacy servers must restart if their root changes. Nested mounts, redirected folders, unmanaged hard links and ambiguous paths can block access.
+
+```sh
+export VAULT_CONFIG=/etc/vault-mcp/vaults.yaml
+export VAULT_LOCK_DIR=/var/lib/vault-mcp/locks
+some-vault-some-mcp config validate
+some-vault-some-mcp access list --identity reader
+some-vault-some-mcp access explain --identity reader --vault work --path Research/Private/Ideas.md
+```
+
+Provision one private, absolute lock directory on local storage outside every vault. Use that same physical directory for all v2 instances on the host, including legacy instances, navigation-only launches and containers. Shared mode holds an exclusive lock per physical vault. Legacy instances take shared locks. Stop older binaries before switching modes, and finish shared recovery and split finalization before handing the vault back to legacy mode.
+
+### Connect clients
+
+For direct stdio, start one client with a configured identity.
+
+```sh
+VAULT_IDENTITY=reader some-vault-some-mcp serve --transport stdio
+```
+
+For concurrent clients, supply a distinct high-entropy bearer token of at least 32 characters in each configured `token_env`, then run one network server.
+
+```sh
+some-vault-some-mcp serve --transport http
+```
+
+The shared server listens on loopback and exposes both Streamable HTTP at `http://127.0.0.1:3789/mcp` and SSE at `http://127.0.0.1:3789/sse`. Clients send `Authorization: Bearer <token>` on every request, including SSE message posts and reconnects. Legacy API-key and unauthenticated SSE settings are rejected in shared mode.
+
+For remote clients, put a TLS reverse proxy in front of the loopback listener and set `VAULT_MCP_PUBLIC_ORIGIN` to one HTTPS origin such as `https://vault.example.com`. Preserve the external Host, any Origin header and Authorization. Forward `/mcp`, `/sse` and `/messages/` and allow SSE streams to run without buffering. Keep the upstream listener private. Drain and restart the service after changing policies or tokens. Reconnect with fresh sessions.
+
+### Routing and features
+
+Call `list_vaults()` for the vaults your identity can use. Supply `vault` on a tool call to select one explicitly. Omission resolves the identity default, then the server default, then a sole accessible vault when no default is set. An inaccessible or offline default does not redirect a call. Only `search` accepts `vault: "*"`, which searches vaults with readable Markdown. Carry the returned vault ID into follow-up calls. Each identity sees tools it can use in at least one enabled vault.
+
+All six features default to enabled in shared mode. A vault's `features` value takes precedence over the server's `features` value. Features still require permission.
+
+| Feature | Effect when disabled |
+|---|---|
+| `canvas` | Hides Canvas tools. |
+| `daily_notes` | Hides daily tools and the daily resource. Ordinary note access still follows policy. |
+| `graph` | Hides graph tools. Vault-wide link maintenance on moves continues. |
+| `editing` | Hides `edit_note` and `patch_note`. Literal lookup remains available. |
+| `splitting` | Hides new plans and applies. Recovery and authorized split status, undo and finalize remain available. |
+| `semantic_search` | Skips embedding and ranked index work. Exact search remains available. |
+
+Tool overrides, including globally disabled tools, and `--navigation-only` still apply. Shared mode derives editing and splitting from its features and uses the `basic-v1` split grammar. The configured embedding provider receives indexed text from each vault with ranked search enabled and receives each ranked query.
 
 ## Environment variables
 
 | Variable | Default | Notes |
 |---|---|---|
-| `VAULT_PATH` | (required) | Absolute path to Obsidian vault |
-| `LANCE_DB_PATH` | `./data/vault.lance` | Vector index location. Use a trusted absolute path outside the vault and workspace; unsafe locations produce a warning. |
-| `MCP_TRANSPORT` | `sse` | `sse` or `stdio` |
-| `MCP_HOST` | `127.0.0.1` | SSE bind address. Defaults to loopback — set `0.0.0.0` to expose on the network (the Docker image does this explicitly). Binding non-loopback without `VAULT_API_KEY` logs a warning. |
-| `MCP_PORT` | `3789` | SSE port |
+| `VAULT_PATH` | (required in legacy mode) | Absolute path to a single Obsidian vault. |
+| `LANCE_DB_PATH` | `./data/vault.lance` | Legacy vector index path. Use a trusted location outside the vault. Shared mode uses `index_root` from YAML. |
+| `VAULT_CONFIG` | unset | Path to the shared vault policy. Unset explicit legacy root, index, authentication, editing and split settings before enabling. |
+| `VAULT_IDENTITY` | unset | Required identity ID for shared stdio. |
+| `VAULT_LOCK_DIR` | `~/.local/state/some-vault-mcp/locks` | Common private host directory for vault claims across legacy and shared processes. |
+| `VAULT_MCP_PUBLIC_ORIGIN` | unset | Single HTTPS origin accepted from a reverse proxy in shared mode. |
+| `MCP_TRANSPORT` | `sse` | `sse`, `stdio` or, in shared mode, `http` (`streamable-http`). |
+| `MCP_HOST` | `127.0.0.1` | Network bind address. Shared mode requires loopback. The legacy Docker image defaults to `0.0.0.0` within the container. |
+| `MCP_PORT` | `3789` | Network port. |
 | `EMBEDDING_PROVIDER` | `fastembed` | `fastembed`, `ollama`, `openai`, or `mock` |
 | `FASTEMBED_MODEL` | `nomic-ai/nomic-embed-text-v1.5-Q` | Any fastembed-supported model. On Apple Silicon, auto-detects and uses the non-quantized variant (`v1.5` instead of `v1.5-Q`) since the quantized ONNX ops are x86-optimized |
 | `FASTEMBED_DIMENSIONS` | (auto-detected) | Override dimension auto-detection |
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama API endpoint (requires `--extra ollama`) |
 | `OPENAI_API_KEY` | | Required if provider is `openai` (requires `--extra openai`) |
-| `VAULT_API_KEY` | | Enables Bearer token auth on SSE transport (constant-time compare; covers `/sse` and websocket connections) |
-| `VAULT_ALLOW_UNAUTH_SSE` | `false` | `true` exempts the `/sse` GET from auth — only for clients that cannot send an `Authorization` header on the SSE stream (Cursor/Claude Code/Claude Desktop all can, so leave `false`) |
-| `VAULT_ENABLE_NOTE_EDITING` | `false` | Enable `edit_note` and `patch_note`. Lookup is enabled independently. |
+| `VAULT_API_KEY` | | Enables legacy Bearer token auth on SSE transport (constant-time compare; covers `/sse` and websocket connections) |
+| `VAULT_ALLOW_UNAUTH_SSE` | `false` | In legacy mode, `true` exempts the `/sse` GET from auth — only for clients that cannot send an `Authorization` header on the SSE stream (Cursor/Claude Code/Claude Desktop all can, so leave `false`) |
+| `VAULT_ENABLE_NOTE_EDITING` | `false` | In legacy mode, enable `edit_note` and `patch_note`. Lookup is enabled independently. |
 | `VAULT_MAX_READ_RESPONSE_BYTES` | `12288` | UTF-8 byte limit for note pages and resources, lookup, search, targeted edits and split replies. Minimum 512. |
 | `VAULT_MAX_SOURCE_BYTES` | `8388608` | Maximum raw input and output note size. Minimum 1 byte. |
-| `VAULT_ENABLE_NOTE_SPLIT_APPLY` | `false` | Enable split publication only with the grammar setting below. |
-| `VAULT_NOTE_SPLIT_GRAMMAR` | unset | Set `basic-v1` only for a vault that uses the supported syntax. |
+| `VAULT_ENABLE_NOTE_SPLIT_APPLY` | `false` | In legacy mode, enable split publication only with the grammar setting below. |
+| `VAULT_NOTE_SPLIT_GRAMMAR` | unset | In legacy mode, set `basic-v1` only for a vault that uses the supported syntax. |
 | `VAULT_SPLIT_SCAN_MAX_FILE_BYTES` | `16777216` | Maximum individual Markdown or Canvas scan size, from 1 to 67108864 bytes. |
 | `VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES` | `536870912` | Aggregate scan limit, from the per-file limit to 4294967296 bytes. |
 | `VAULT_SPLIT_SCAN_MAX_FILES` | `50000` | Scan at most this many Markdown and Canvas files, from 1 to 1000000. |
 | `VAULT_SOFT_DELETE_IS_PERMANENT` | `false` | `true` disables trash and requires explicit `permanent=true` |
-| `some_vault_some_mcp_OVERRIDES` | | Path to YAML override file |
+| `VAULT_MCP_OVERRIDES` | | Path to YAML override file. The legacy variable `some_vault_some_mcp_OVERRIDES` also works. |
 
 ## Docker
 
 ```bash
 docker build -t some-vault-some-mcp .
 
-docker run -p 3789:3789 \
+docker run -p 127.0.0.1:3789:3789 \
   -v /path/to/vault:/opt/vault:ro \
   -v /data:/opt/data \
+  -e VAULT_LOCK_DIR=/var/lib/vault-mcp/locks \
+  --mount type=bind,src=/var/lib/vault-mcp/locks,dst=/var/lib/vault-mcp/locks \
   some-vault-some-mcp
 ```
 
-Runs as non-root user (vault:vault, UID 1000). Index data persists in `/opt/data`. Vault mounted read-only. Container is self-contained — fastembed runs in-process, no Ollama sidecar needed.
+Before either launch, create `/var/lib/vault-mcp/locks` as a private directory writable by UID 1000. Use the same host directory for all instances, including launches outside Docker. Keep it separate from the vaults, `/data`, and the shared policy's `index_root` on the host and inside the container.
+
+The example runs the image in legacy mode as UID 1000, mounts the vault read-only at `/opt/vault` and persists the index under `/opt/data`. The service user needs read access to the vault and write access to the index directory. Fastembed runs in the container. For writable bind mounts, run the container as the vault file owner and group so replacements can preserve ownership. With a custom `--user`, also supply a writable home, index and host lock directory.
+
+For shared mode, set `VAULT_CONFIG` and mount the YAML read-only. Mount each vault and private writable index root at the paths in the YAML. Use the same `VAULT_LOCK_DIR` environment setting and bind mount as the legacy example. Shared mode reads its roots and index location from YAML.
+
+The shared network listener is loopback-only in the container's network namespace. Use host networking on Linux, or run the TLS reverse proxy in the same network namespace. A bridge-mode port publication alone cannot reach that listener. Shared container health checks the local service process. Check readiness with an authenticated MCP request.
 
 To use Ollama instead: `docker run ... -e EMBEDDING_PROVIDER=ollama -e OLLAMA_URL=http://ollama:11434 some-vault-some-mcp`
 
@@ -166,9 +267,11 @@ Find notes by text, meaning, or exact string.
 | `folder` | string | `null` | Pre-filter by folder path prefix |
 | `case_sensitive` | bool | `false` | Exact mode only - match case |
 
-Search reports `Truncated: true` when results are clipped. Narrow the query or folder. Exact mode shows at most 20 matching lines per file. Use `find_in_note` for more matches in one note. Ranked results require a discoverable live path and matching content hash.
+Legacy search reports `Truncated: true` when results are clipped. Narrow the query or folder. Exact mode shows at most 20 matching lines per file. Use `find_in_note` for more matches in one note. Ranked results require a discoverable live path and matching content hash.
 
 When available, a `Locator` line carries JSON. Call `get_note` with `path`, `expected_revision` set to `source_revision` and `start_byte` set to `match_start_byte` for exact hits or `source_start_byte` for indexed passages. The corresponding end offset is exclusive. A normalized snippet can differ from the original text. For line context, use `page_start_byte` when present. If the server cannot verify some indexed matches, it flags the search as partial. Retry after reindexing or use exact search.
+
+Shared search returns JSON with `hits`, `partial`, `unavailable` and `truncated`. Each hit identifies its vault and path. Use those fields with any revision and byte locator in a follow-up `get_note` call. A wildcard exact search orders notes by total matching lines and includes up to 20 previews per note. A wildcard ranked search omits exact-only vaults from ranking and reports them with reason `disabled`.
 
 ### Read
 
@@ -221,7 +324,7 @@ Enumerate vault notes with optional metadata filters. Index-backed fields (tags,
 
 ### Literal lookup and targeted editing
 
-`find_in_note` is read-only and available by default. Disable it independently with `disabled: [find_in_note]` in the override YAML. Set `VAULT_ENABLE_NOTE_EDITING=true` and restart to opt into `edit_note` and `patch_note`. These tools work with the live file during indexing.
+`find_in_note` is read-only and available by default. Disable it independently with `disabled: [find_in_note]` in the override YAML. In legacy mode, set `VAULT_ENABLE_NOTE_EDITING=true` and restart to opt into `edit_note` and `patch_note`. In shared mode, the `editing` feature enables both tools for authorized callers. These tools work with the live file during indexing.
 
 For example, add these entries to the MCP server's `env` object and restart to allow 32 KiB replies and 16 MiB notes.
 
@@ -295,14 +398,22 @@ The locked SSE transport limits each serialized JSON-RPC POST to 4 MiB, includin
 
 Use pagination for reading. A physical split changes the vault and is always explicit.
 
-1. Call `plan_note_split(path, destination_folder=None, max_bytes=32768)`. This makes no writes. Use an existing destination directory or omit it for siblings. The size is a target. The planner keeps lists, quotes, fences and other indivisible blocks together. Review the hub preview, generated fields, paths, references and blockers. Repeat the settings with `cursor` until `next_cursor` is null.
-2. For a quiescent, backed-up vault with compatible storage, opt into apply with both `VAULT_ENABLE_NOTE_SPLIT_APPLY=true` and `VAULT_NOTE_SPLIT_GRAMMAR=basic-v1`. Restart, recheck the plan, then call `apply_note_split` with the identical path and settings, `plan_id` and the plan’s `revision` as `expected_revision`. Replan on `STALE_PLAN`. The source becomes a hub linking to the children. The hub keeps the original frontmatter. Children may copy tags, projects, status and area.
+In v2, both split tools place children beside the source note. Remove `destination_folder` from client calls and regenerate any unapplied plans created by v1. Move children separately after splitting if needed.
+
+1. Call `plan_note_split(path, max_bytes=32768)`. This makes no writes. The size is a target. The planner keeps lists, quotes, fences and other indivisible blocks together. Review the hub preview, generated fields, paths, references and blockers. Repeat the settings with `cursor` until `next_cursor` is null.
+2. In legacy mode, enable apply with both `VAULT_ENABLE_NOTE_SPLIT_APPLY=true` and `VAULT_NOTE_SPLIT_GRAMMAR=basic-v1`, then restart. Shared mode requires the `splitting` feature, authorization for every change and equivalent source and child permissions for each identity. Recheck the plan, then call `apply_note_split` with the identical path and settings, `plan_id` and the plan’s `revision` as `expected_revision`. Replan on `STALE_PLAN`. The source becomes a hub linking to the children. The hub keeps the original frontmatter. Children may copy tags, projects, status and area.
 3. Save `split_id`. Use `get_note_split_status()` to discover outstanding operations after a lost reply, or supply the ID for paths, state and advice. Both forms support `cursor`. Normal startup attempts recovery before serving even if apply was disabled.
 4. `undo_note_split(split_id)` requires the unchanged published files and a safe scan of remaining links. `finalize_note_split(split_id)` permanently removes retained private copies and ends undo eligibility. Undo and finalize remain available after disabling apply. The hub and children share hard links with the journal until cleanup, which blocks targeted edits and previews. A replacement such as append can detach a file and prevent undo.
 
 The supported split grammar includes ATX headings, paragraphs, fenced code, lists, quotes, basic inline styling, ordinary links, images and wikilinks. The server cannot detect arbitrary plugin semantics. Unsupported syntax, ambiguous links, inbound anchors, embeds and Canvas file references can block a split. Scans include hidden and excluded folders, apart from Git, trash and transaction storage. Budgets must cover the original and children together. Review the findings before enabling apply.
 
-Split writes require a writable Linux x86-64 or ARM64 host with Landlock ABI 3+, `/proc` file descriptor information, exclusive rename, anonymous temporary files, hard links and directory sync on one mount. The source must be owner-readable, owned by the service account, without extra hard links, ACLs or extended attributes. Generated notes use mode `0600`. Unsupported storage refuses publication. The default read-only Docker mount supports reading and planning.
+Native targets are local Linux storage, macOS APFS on Apple Silicon and Windows x64 NTFS. Split publication needs private storage on the vault volume, stable file identities, exclusive rename and hard links. A filesystem or access control policy that cannot preserve those properties can block the operation. The default read-only Docker mount supports reading and planning. Keep a tested backup. These checks cover interrupted processes, without a power-loss guarantee.
+
+**Sync folders.** Use fully downloaded local files. Close editors and peer writers, let final changes converge, check every peer and pause sync before starting writable servers. Keep it paused through restarts and recovery. Before resuming, finish or undo and finalize splits, drain calls, stop servers and check the vault and lock directory for outstanding work. Keep sync paused on any discrepancy. Use `--navigation-only` for active sync on clean storage. A provider that uploads private staging files or blocks hard links needs separate qualification. Network shares and concurrent writers on multiple hosts are unsupported.
+
+**Upgrade and recovery.** Finish pending work with its creating version on the original storage first. Stop all instances, including legacy and container processes. Back up the vault, private service state, journals and lock directory together. Old enrollment records are unused. Indexes rebuild in a storage-specific location. Renew plans and cursors. A missing or changed lock volume cannot prove that a previous owner has stopped. Reconcile it offline before restart. Never use an empty lock directory to force a handoff.
+
+Preserve unidentified files in `.vault-mcp-stages` and any transaction evidence. Compare them with live notes and backups with writers stopped. Save divergent copies outside the sync tree and verify the final version before cleanup. Restoring files may change their identities. If automatic recovery refuses a restore or old journal, reconcile manually into a separate clean tree, rebuild its index, and check an allowed and a denied read before reopening it. Never edit recorded identities or run an older binary against unresolved journals.
 
 Pause other editors, sync services and writers with open handles during publication and recovery. The server coordinates its own writers only. For `RECOVERY_BLOCKED_READ_ONLY`, restart with the original writable mount. For `NEEDS_ATTENTION`, stop writers and preserve the vault and `.vault-mcp-transactions/<split_id>/` together. Inspect the journal, independent `backup`, moved original and any quarantined files. Compare them with live files and your external backup before restoring anything manually. Keep divergent copies. Never delete a pending journal to clear an error.
 
@@ -590,11 +701,13 @@ when the path is omitted.
 - `obsidian://tags` - all tags
 - `obsidian://daily` - today's daily note
 
+Shared mode also exposes vault-qualified forms such as `obsidian://vault/work/note/Research%2FPlan.md`, `obsidian://vault/work/tags` and `obsidian://vault/work/daily`. Use the same vault for a continuation.
+
 Large resources return the first page. Continue through the first tool in `read_tools` with the returned cursor. A whole-note continuation also requires `resolved_path` as `path`.
 
 ## Tool name overrides
 
-When you need to change the tool names and descriotions, a YAML file can be used. Create a YAML file, and set `some_vault_some_mcp_OVERRIDES` to its path:
+When you need to change the tool names and descriptions, a YAML file can be used. Create a YAML file, and set `some_vault_some_mcp_OVERRIDES` to its path:
 
 ```yaml
 tools:
@@ -618,7 +731,9 @@ Overrides apply at registration time. Useful for per-agent tool namespacing or d
 
 **Exact** - scans raw vault files for literal substring matches. Not index-backed. Optional case sensitivity.
 
-All search modes accept tag and folder pre-filters. Tags use SQL LIKE against comma-separated tag strings in the index. Folders use path prefix matching.
+All search modes accept tag and folder filters. Legacy ranked search uses the index for tag filtering.
+
+Shared ranked search verifies each eligible file's live revision before using indexed chunks. Semantic mode ranks those chunks by cosine similarity. Hybrid mode adds BM25 calculated across the combined eligible corpus using the same weights and boost as above. It ranks before clamping displayed scores to 1.0. Exact mode filters live files and needs no index. A partial result distinguishes incomplete coverage from truncation to fit the response budget.
 
 ## Chunking
 
@@ -641,7 +756,7 @@ First matching step wins.
   symlink-swap race described as SR-04 in `SECURITY_REVIEW.md`.
 - `.obsidian`, `.git`, `.trash` and `.vault-mcp-transactions` denied at the tool boundary and excluded from indexing
 - Any folder whose name starts with `.` (for example `.claude/`) is skipped by the indexer and by note listings. Add more folder names with `VAULT_EXCLUDED_DIRS=external,archive` or with an `excluded_dirs: [external, archive]` list in the override file. These folders are hidden, not denied: search, listings, backlinks and link rewrites skip them, but a tool call with the exact path still works. The reserved directories above remain inaccessible.
-- Optional Bearer token auth on SSE transport
+- Bearer token authentication on every shared network request. Legacy SSE can opt into API-key authentication.
 - Docker container runs as non-root
 - Frontmatter normalization rejects recursive aliases, excessive depth, excessive
   node or scalar-payload expansion, invalid timestamps, non-string mapping keys,
@@ -650,7 +765,9 @@ First matching step wins.
 
 ### Index recovery
 
-Full rebuilds retain the previous valid generation. If a newly published index
+Full rebuilds retain the previous valid generation. In shared mode, keep the service's private state and vault backups together and rebuild the affected index while preserving pending transactions.
+
+In legacy mode, if a newly published index
 must be rolled back, stop every server process using that `LANCE_DB_PATH`, back up
 the complete index directory, then swap the `active` and `previous` table names in
 `_index_manifest.json`. Write the edited JSON to a sibling temporary file and

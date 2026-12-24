@@ -2,6 +2,8 @@
 
 import base64
 import hashlib
+
+from .storage_identity import cursor_root
 import re
 from datetime import datetime
 
@@ -35,7 +37,7 @@ def parse_cursor(cursor):
 
 
 def _prefix(note, mode, section_id, descendants, clock, budget):
-    scope = json_text([mode, note.path, section_id, descendants, clock, budget]).encode()
+    scope = json_text([cursor_root.get(), mode, note.path, section_id, descendants, clock, budget]).encode()
     binding = _token(hashlib.sha256(scope).digest()[:16])
     digest = _token(bytes.fromhex(note.revision[7:]))
     return binding, digest

@@ -19,16 +19,15 @@ RUN mkdir -p /opt/data && chown -R vault:vault /opt/data
 USER vault
 
 ENV MCP_TRANSPORT=sse \
-    MCP_HOST=0.0.0.0 \
     MCP_PORT=3789 \
     EMBEDDING_PROVIDER=fastembed \
-    LANCE_DB_PATH=/opt/data/vault.lance \
-    VAULT_PATH=/opt/vault \
+    VAULT_CONTAINER_DEFAULTS=1 \
     PATH="/app/.venv/bin:$PATH"
 
 EXPOSE 3789
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:3789/', timeout=5)"
+    CMD if [ "${VAULT_CONFIG+x}" = x ]; then test -r /proc/1/stat; \
+        else python -c "import os, urllib.request; urllib.request.urlopen('http://localhost:' + os.getenv('MCP_PORT', '3789') + '/', timeout=5)"; fi
 
 ENTRYPOINT ["some-vault-some-mcp", "serve"]

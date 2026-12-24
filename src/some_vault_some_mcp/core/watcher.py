@@ -48,6 +48,22 @@ class _VaultEventHandler:
         self._journal: set[str] = set()
         self._cutover_locked = False
         self._observer = None
+        self.index_options = {}
+        self._stopped = False
+        self._flush_lock = threading.Lock()
+
+    def stop(self):
+        if self._observer:
+            self._observer.stop()
+            self._observer.join()
+        with self._lock:
+            self._stopped = True
+            if self._timer:
+                self._timer.cancel()
+        with self._flush_lock:
+            with _watchers_lock:
+                if _watchers.get(_watcher_key(self.db_path)) is self:
+                    _watchers.pop(_watcher_key(self.db_path))
 
     @property
     def is_buffering(self) -> bool:
@@ -103,13 +119,18 @@ class _VaultEventHandler:
             return
         # Drop excluded-dir events at the door (e.g. the .trash events every
         # soft-delete emits) so they don't trigger a scan + reindex to no-op.
-        if is_index_excluded(rel):
+        if is_index_excluded(rel, getattr(self.index_options.get("shared_config"), "excluded_dirs", None)):
             return
+        self._queue({rel})
+
+    def _queue(self, paths):
         with self._lock:
-            if self._mode == "buffering":
-                self._journal.add(rel)
+            if self._stopped:
                 return
-            self._pending.add(rel)
+            if self._mode == "buffering":
+                self._journal.update(paths)
+                return
+            self._pending.update(paths)
             now = time.monotonic()
             if self._first_pending is None:
                 self._first_pending = now
@@ -124,6 +145,11 @@ class _VaultEventHandler:
             self._timer.start()
 
     def _flush(self) -> None:
+        with self._flush_lock:
+            if not self._stopped:
+                self._flush_pending()
+
+    def _flush_pending(self):
         with self._lock:
             paths = set(self._pending)
             self._pending.clear()
@@ -133,10 +159,19 @@ class _VaultEventHandler:
             return
         try:
             # One batched call for the whole burst — one scan, one FTS rebuild.
-            result = incremental_index(
-                self.vault_path, self.db_path, self.provider,
-                only_files=paths,
-            )
+            from contextlib import ExitStack
+            options = self.index_options.copy()
+            config = options.pop("legacy_config", None)
+            with ExitStack() as stack:
+                if config:
+                    try:
+                        stack.enter_context(config.root_lock.legacy(config))
+                    except BlockingIOError:
+                        self._queue(paths)
+                        return
+                result = incremental_index(
+                    self.vault_path, self.db_path, self.provider, only_files=paths, **options,
+                )
             logger.info(f"Reindexed {len(paths)} file(s): {result}")
         except Exception as e:
             logger.error(f"Reindex failed for {sorted(paths)}: {e}")
@@ -162,6 +197,7 @@ def start_watcher(
     provider,
     *,
     buffering: bool = False,
+    index_options=None,
 ) -> _VaultEventHandler | None:
     """Start the watchdog filesystem watcher in a daemon thread.
 
@@ -175,6 +211,8 @@ def start_watcher(
         return None
 
     handler_obj = _VaultEventHandler(vault_path, db_path, provider, buffering=buffering)
+
+    handler_obj.index_options = index_options or {}
 
     class _WDHandler(FileSystemEventHandler):
         def on_created(self, event):

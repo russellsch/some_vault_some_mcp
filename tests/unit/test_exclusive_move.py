@@ -417,7 +417,7 @@ async def test_move_note_restores_requested_leaf_after_path_canonicalization(
     source.write_text("target", encoding="utf-8")
     seen = []
 
-    def canonicalizing_resolver(_vault, _relative):
+    def canonicalizing_resolver(_vault, _relative, **_options):
         return str(source)
 
     def capture_move(old, new, _vault):

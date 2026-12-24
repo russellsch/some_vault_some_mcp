@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PART="${1:?Usage: $0 <major|minor|patch>}"
+PART="${1:?Usage: $0 <major|minor|patch|publish REVIEWED_SHA>}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
@@ -28,6 +28,17 @@ fi
 
 git pull --ff-only origin main
 
+if [[ "$PART" == publish ]]; then
+    SHA="${2:?Supply the reviewed main SHA after native and manual checks pass}"
+    [[ "$(git rev-parse HEAD)" == "$SHA" ]] || { echo "main changed. Review the new commit."; exit 1; }
+    TAG="$(uv run --no-sync python -c 'import tomllib; print("v"+tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+    GITHUB_REF_NAME="$TAG" uv run --no-sync python scripts/verify_release.py
+    git tag "$TAG" "$SHA"
+    git push origin "refs/tags/$TAG"
+    gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+    exit 0
+fi
+
 VERSION="$(uv run python scripts/bump_version.py "$PART")"
 echo "Bumped to: v${VERSION}"
 
@@ -36,20 +47,5 @@ uv lock
 git add pyproject.toml uv.lock
 git commit -m "release: v${VERSION}"
 
-TAG="v${VERSION}"
-
-if git rev-parse "$TAG" >/dev/null 2>&1; then
-    echo "Error: tag $TAG already exists." >&2
-    exit 1
-fi
-
-git tag "$TAG"
-git push origin main "$TAG"
-
-gh release create "$TAG" \
-    --title "$TAG" \
-    --generate-notes
-
-echo ""
-echo "Release $TAG created. GitHub Actions will publish to PyPI."
-echo "Track progress: https://github.com/russellsch/some_obsidian_some_mcp/actions"
+git push origin main
+echo "Review native CI and manual evidence for $(git rev-parse HEAD) before running release.sh publish with that SHA."

@@ -8,6 +8,9 @@ from pathlib import Path
 import pytest
 
 from some_vault_some_mcp.core import atomic_write as atomic
+from some_vault_some_mcp.config import VaultMcpConfig
+from some_vault_some_mcp.core.note_source import EditError
+from some_vault_some_mcp.core.split_storage import Storage
 from some_vault_some_mcp.tools import write
 
 pytestmark = pytest.mark.asyncio
@@ -19,21 +22,21 @@ async def test_guarded_replacement_preserves_bytes_and_mode(tmp_path, monkeypatc
     target.chmod(0o640)
     original_mode = stat.S_IMODE(target.stat().st_mode)
     new = b"\xef\xbb\xbfabc\r\ndef\nxyz"
-    real_chmod = os.chmod
+    set_metadata = Storage._set_metadata
     events = []
 
-    def chmod(path, mode):
-        assert Path(path).read_bytes() == new
+    def apply_metadata(store, file, parent, leaf, metadata):
+        assert store.read_at(parent, leaf, len(new))[1] == new
         if os.name == "posix":
-            assert not os.stat(path).st_mode & 0o077
+            assert not os.fstat(file).st_mode & 0o077
         events.append("populated")
-        real_chmod(path, mode)
+        set_metadata(store, file, parent, leaf, metadata)
 
     def verify():
         assert target.read_bytes() == b"before"
         events.append("checked")
 
-    monkeypatch.setattr(atomic.os, "chmod", chmod)
+    monkeypatch.setattr(Storage, "_set_metadata", apply_metadata)
     await atomic.atomic_replace_bytes(str(target), new, verify)
     assert events == ["populated", "checked"]
     assert target.read_bytes() == new
@@ -41,25 +44,94 @@ async def test_guarded_replacement_preserves_bytes_and_mode(tmp_path, monkeypatc
     assert list(tmp_path.iterdir()) == [target]
 
 
-@pytest.mark.parametrize("failure", ["chmod", "verify", "replace"])
+@pytest.mark.parametrize("failure", ["metadata", "verify", "verify-readonly", "replace"])
 async def test_publication_failure_removes_only_own_stage(tmp_path, monkeypatch, failure):
     target = tmp_path / "old.md"
     target.write_bytes(b"before")
     other = tmp_path / ".someone.tmp"
     other.write_bytes(b"unrelated")
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError("injected")
 
-    if failure != "verify":
-        monkeypatch.setattr(atomic.os, failure, fail)
+    if failure == "verify-readonly":
+        target.chmod(stat.S_IREAD)
+    if failure in {"metadata", "replace"}:
+        method = "_set_metadata" if failure == "metadata" else "move_at"
+        monkeypatch.setattr(Storage, method, fail)
     with pytest.raises(OSError, match="injected"):
         await atomic.atomic_replace_bytes(
-            str(target), b"after", fail if failure == "verify" else lambda: None
+            str(target), b"after", fail if failure.startswith("verify") else lambda: None
         )
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
         "old.md": b"before", ".someone.tmp": b"unrelated"
     }
+
+
+@pytest.mark.parametrize("change", ["identity", "bytes", "metadata"])
+async def test_publication_preserves_a_divergent_stage(tmp_path, change):
+    target = tmp_path / "target.md"
+    target.write_bytes(b"before")
+    staging = tmp_path / atomic.STAGES
+    exchanged = staging / "exchanged"
+
+    def alter_stage():
+        staged, = staging.iterdir()
+        if change == "identity":
+            staged.rename(exchanged)
+            staged.write_bytes(b"after")
+        elif change == "bytes":
+            staged.write_bytes(b"other")
+        else:
+            staged.chmod(stat.S_IREAD)
+
+    with pytest.raises(EditError) as error:
+        await atomic.atomic_replace_bytes(str(target), b"after", alter_stage)
+    assert error.value.code == "WRITE_STAGE_CHANGED"
+    assert target.read_bytes() == b"before"
+    retained = [entry for entry in staging.iterdir() if entry != exchanged]
+    stage, = retained
+    assert stage.read_bytes() == (b"other" if change == "bytes" else b"after")
+    if change == "identity":
+        assert exchanged.read_bytes() == b"after"
+    if change == "metadata":
+        assert not stage.stat().st_mode & stat.S_IWRITE
+
+
+async def test_pinned_publication_does_not_touch_replacement_parent(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    parent = vault / "notes"
+    parent.mkdir(parents=True)
+    target = parent / "target.md"
+    target.write_bytes(b"before")
+    config = VaultMcpConfig(vault_path=str(vault), root_identity=vault.stat())
+    original = Storage.move_at
+    displaced = tmp_path / "displaced"
+
+    def substitute(store, *args, **kwargs):
+        if os.name == "nt":
+            # Windows pins ancestor names with a handle that denies deletion.
+            with pytest.raises(OSError):
+                parent.rename(displaced)
+        else:
+            parent.rename(displaced)
+            parent.mkdir()
+            target.write_bytes(b"replacement")
+        original(store, *args, **kwargs)
+
+    monkeypatch.setattr(Storage, "move_at", substitute)
+    token = atomic.write_root.set(config)
+    try:
+        if os.name == "nt":
+            await atomic.atomic_replace_bytes(str(target), b"after", lambda: None)
+            assert target.read_bytes() == b"after"
+        else:
+            with pytest.raises(EditError):
+                await atomic.atomic_replace_bytes(str(target), b"after", lambda: None)
+            assert target.read_bytes() == b"replacement"
+            assert (displaced / target.name).read_bytes() == b"before"
+    finally:
+        atomic.write_root.reset(token)
 
 
 @pytest.mark.parametrize("change", ["destination", "append", "recreate", "delete", "raw"])
@@ -168,7 +240,7 @@ async def test_move_without_inode_keeps_locks(tmp_path, monkeypatch):
         return info
 
     def check_locks(*args):
-        checks.append(atomic._locks[atomic._key(str(tmp_path / "ref.md"))].locked())
+        checks.append(atomic._locks[asyncio.get_running_loop(), atomic._key(str(tmp_path / "ref.md"))].locked())
         original(*args)
 
     monkeypatch.setattr(write, "exclusive_move", check_locks)

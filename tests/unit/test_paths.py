@@ -268,8 +268,8 @@ def test_is_index_excluded_does_not_change_mcp_boundary(tmp_path):
     configure_excluded_dirs(["external"])
 
     assert walk_vault(str(vault)) == ["kept.md"]
-    assert resolve_vault_path(str(vault), "external/a.md").endswith("external/a.md")
-    assert resolve_vault_path(str(vault), ".claude/b.md").endswith(".claude/b.md")
+    assert Path(resolve_vault_path(str(vault), "external/a.md")) == vault.resolve() / "external" / "a.md"
+    assert Path(resolve_vault_path(str(vault), ".claude/b.md")) == vault.resolve() / ".claude" / "b.md"
     with pytest.raises(VaultPathError):
         resolve_vault_path(str(vault), ".obsidian/app.json")
 
@@ -277,3 +277,34 @@ def test_is_index_excluded_does_not_change_mcp_boundary(tmp_path):
 def test_note_reference_lowercases_the_stem_without_its_extension():
     assert resolve_note_path("ος", ["ΟΣ.md"]) == "ΟΣ.md"
     assert resolve_note_path("ος", ["folder/ΟΣ.md"]) == "folder/ΟΣ.md"
+
+
+def test_file_symlink_read_does_not_allow_private_targets_or_directory_aliases(tmp_path):
+    note = tmp_path / "Note.md"
+    note.write_text("visible")
+    stages = tmp_path / ".vault-mcp-stages"
+    stages.mkdir()
+    hidden = stages / "Stage.md"
+    hidden.write_text("secret")
+    folder = tmp_path / "Folder"
+    folder.mkdir()
+    (folder / "Nested.md").write_text("visible")
+    (tmp_path / "alias.md").symlink_to(note)
+    (tmp_path / "secret.md").symlink_to(hidden)
+    (tmp_path / "dir-alias").symlink_to(folder, target_is_directory=True)
+
+    assert resolve_vault_path(str(tmp_path), "alias.md") == str(note.resolve())
+    assert "alias.md" in walk_vault(str(tmp_path))
+    for path in ("secret.md", ".vault-mcp-stages/Stage.md", "dir-alias/Nested.md"):
+        with pytest.raises(VaultPathError):
+            resolve_vault_path(str(tmp_path), path)
+        assert path not in walk_vault(str(tmp_path))
+    with pytest.raises(VaultPathError):
+        resolve_vault_path(str(tmp_path), "alias.md", allow_file_symlink=False)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path components")
+@pytest.mark.parametrize("path", ["Device/NUL.txt", "Note.md:stream", "Folder./note.md", "note.md "])
+def test_windows_rejects_redirecting_path_syntax(tmp_path, path):
+    with pytest.raises(VaultPathError):
+        resolve_vault_path(str(tmp_path), path)

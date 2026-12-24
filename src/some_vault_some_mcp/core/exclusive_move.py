@@ -69,7 +69,7 @@ def _raise_posix_failure(operation: str, source: Path, destination: Path) -> Non
     raise error
 
 
-def _linux_rename_noreplace(source: Path, destination: Path) -> None:
+def _linux_rename_noreplace(source: Path | str, destination: Path | str, src=-100, dst=-100) -> None:
     try:
         libc = ctypes.CDLL(None, use_errno=True)
         renameat2 = libc.renameat2
@@ -78,12 +78,11 @@ def _linux_rename_noreplace(source: Path, destination: Path) -> None:
 
     renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
     renameat2.restype = ctypes.c_int
-    at_fdcwd = -100
     rename_noreplace = 1
     result = renameat2(
-        at_fdcwd,
+        src,
         os.fsencode(source),
-        at_fdcwd,
+        dst,
         os.fsencode(destination),
         rename_noreplace,
     )
@@ -106,7 +105,19 @@ def _macos_rename_exclusive(source: Path, destination: Path) -> None:
         _raise_posix_failure("macOS renamex_np(RENAME_EXCL)", source, destination)
 
 
-def _windows_move_exclusive(source: Path, destination: Path) -> None:
+def _macos_rename_exclusive_at(src, source, dst, destination):
+    try:
+        renameatx_np = ctypes.CDLL(None, use_errno=True).renameatx_np
+    except (AttributeError, OSError) as error:
+        raise _unavailable("macOS renameatx_np(RENAME_EXCL)", error) from error
+
+    renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameatx_np.restype = ctypes.c_int
+    if renameatx_np(src, os.fsencode(source), dst, os.fsencode(destination), 0x00000004):
+        _raise_posix_failure("macOS renameatx_np(RENAME_EXCL)", source, destination)
+
+
+def _windows_move_exclusive(source: Path, destination: Path, flags=0) -> None:
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         move_file_ex = kernel32.MoveFileExW
@@ -115,7 +126,7 @@ def _windows_move_exclusive(source: Path, destination: Path) -> None:
 
     move_file_ex.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
     move_file_ex.restype = ctypes.c_int
-    if move_file_ex(str(source), str(destination), 0):
+    if move_file_ex(str(source), str(destination), flags):
         return
 
     code = ctypes.get_last_error()
@@ -125,6 +136,22 @@ def _windows_move_exclusive(source: Path, destination: Path) -> None:
     if code in {1, 17, 50, 120}:  # invalid function, cross-device, unsupported, not implemented
         raise _unavailable("Windows MoveFileExW(no replace)", error)
     raise error
+
+
+def exclusive_move_at(src, source, dst, destination, *, replace=False):
+    """Move entries relative to verified, held parent directories."""
+    if sys.platform == "win32":
+        # Storage holds every ancestor open without FILE_SHARE_DELETE.
+        flags = 0x8 | int(replace)  # WRITE_THROUGH | optional REPLACE_EXISTING
+        _windows_move_exclusive(Path(src) / source, Path(dst) / destination, flags)
+    elif replace:
+        os.replace(source, destination, src_dir_fd=src, dst_dir_fd=dst)
+    elif sys.platform.startswith("linux"):
+        _linux_rename_noreplace(source, destination, src, dst)
+    elif sys.platform == "darwin":
+        _macos_rename_exclusive_at(src, source, dst, destination)
+    else:
+        raise _unavailable(f"unsupported platform {sys.platform!r}")
 
 
 def _native_exclusive_move(source: Path, destination: Path) -> None:

@@ -30,11 +30,23 @@ from some_vault_some_mcp.core.indexer import (
 pytestmark = pytest.mark.integration
 
 HOSTILE = [
-    "my_note.md", "pct%.md", 'has"quote.md', "plain.md",
+    "my_note.md", "pct%.md", "plain.md",
     "it's note.md",       # apostrophe: must be doubled inside the literal
     "with space.md",      # space: breaks an unquoted identifier
     "notes_50%.md",       # both LIKE wildcards in one name
 ]
+
+
+if os.name != "nt":
+    HOSTILE.append('has"quote.md')
+
+
+def test_double_quote_filename(tmp_path):
+    name = 'has"quote.md'
+    assert escape_string(name) == name
+    if os.name == "nt":
+        with pytest.raises(OSError):
+            (tmp_path / name).touch()
 
 
 def _write(vault, name, body, mtime):

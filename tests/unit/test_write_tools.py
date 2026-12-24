@@ -340,7 +340,8 @@ async def test_move_rejects_ambiguous_wikilink_destination(tmp_path, destination
     (tmp_path / "new.md").write_text("other")
     ref = tmp_path / "ref.md"
     ref.write_text("[[ old#Part | label ]]")
-    with pytest.raises(ValueError, match="wikilink"):
+    reason = "Invalid vault-relative path" if os.name == "nt" and "|" in destination else "wikilink"
+    with pytest.raises(ValueError, match=reason):
         await move_note(str(tmp_path), "old", destination)
     assert (tmp_path / "old.md").read_text() == "source"
     assert (tmp_path / "new.md").read_text() == "other"
@@ -367,9 +368,14 @@ async def test_move_reports_unsafe_yaml_without_damaging_metadata(tmp_path, quot
     ref = tmp_path / "ref.md"
     raw = f"---\r\nref: {quote}[[ old ]]{quote}\r\ntags: [important]\r\n---\r\nBody\n".encode()
     ref.write_bytes(raw)
-    result = await move_note(str(tmp_path), "old", destination)
-    assert result["updated_referrers"] == []
-    assert [item["path"] for item in result["failed_referrers"]] == ["ref.md"]
+    if os.name == "nt" and '"' in destination:
+        with pytest.raises(ValueError, match="Invalid vault-relative path"):
+            await move_note(str(tmp_path), "old", destination)
+        assert (tmp_path / "old.md").read_text() == "source"
+    else:
+        result = await move_note(str(tmp_path), "old", destination)
+        assert result["updated_referrers"] == []
+        assert [item["path"] for item in result["failed_referrers"]] == ["ref.md"]
     assert ref.read_bytes() == raw
     await update_note_frontmatter(str(tmp_path), "ref", {"status": "done"})
     assert parse_frontmatter(ref.read_text())[0] == {"ref": "[[ old ]]", "tags": ["important"], "status": "done"}

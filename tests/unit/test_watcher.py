@@ -73,7 +73,7 @@ def test_error_recovery_retains_events_for_candidate_rebuild(tmp_path):
     def fake_incremental(*args, **kwargs):
         call_count[0] += 1
         if call_count[0] == 1:
-            raise RuntimeError("Simulated indexer failure")
+            raise BlockingIOError("Simulated indexer failure")
         call_log.append(kwargs.get("only_files"))
         return {"files_indexed": 1, "chunks_created": 1, "files_removed": 0, "duration_seconds": 0.0}
 
