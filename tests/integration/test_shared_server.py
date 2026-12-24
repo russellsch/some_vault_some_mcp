@@ -595,3 +595,29 @@ async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monke
     detached.rename(work)
     with pytest.raises(ValueError, match="shared recovery"):
         RootLock(work, shared=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [True, False])
+async def test_renamed_parent_cannot_redirect_staged_creation(setup, monkeypatch, replacement):
+    import tempfile
+    from some_vault_some_mcp.shared_server import Gateway
+
+    work, _, _, start = setup
+    inbox = work / "Incoming"
+    inbox.mkdir()
+    create = tempfile.mkstemp
+
+    def stage(**kwargs):
+        fd, name = create(**kwargs)
+        inbox.rename(work / "Archive")
+        if replacement:
+            inbox.mkdir()
+        return fd, name
+
+    with start() as service:
+        gateway = Gateway(service, "user", {"create_note": "create_note"})
+        monkeypatch.setattr(tempfile, "mkstemp", stage)
+        result = await gateway.result("create_note", {"path": "Incoming/P.md", "content": "sensitive"})
+        assert result["kind"] == "error"
+        assert not list((work / "Archive").iterdir()) and not (inbox / "P.md").exists()

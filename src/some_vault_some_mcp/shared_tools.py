@@ -231,11 +231,18 @@ async def write_file(ctx, name, args):
                     or ctx.read_for_write(rel) != before):
                 raise ValueError("STALE_REVISION")
         ctx.check_change(rel, before, raw)
+        # A local rename must not redirect a staged create to a different audience.
+        store.check_root()
+        with store.parent(rel) as (current_fd, _):
+            if not os.path.samestat(os.fstat(parent_fd), os.fstat(current_fd)):
+                raise ValueError("STALE_REVISION")
 
     # Stage and publish through the same verified directory, even if the mount changes.
     stack = ExitStack()
+    store = parent_fd = None
 
     def anchor(path):
+        nonlocal store, parent_fd
         from .core.split_storage import Storage
         if Path(path) != target:
             raise ValueError("NOT_FOUND")
@@ -245,8 +252,8 @@ async def write_file(ctx, name, args):
                 if folder.parts and not store.stat(str(folder)):
                     store.check_root()
                     store.mkdir(str(folder))
-        fd, leaf = stack.enter_context(store.parent(rel))
-        return Path(f"/proc/self/fd/{fd}") / leaf
+        parent_fd, leaf = stack.enter_context(store.parent(rel))
+        return Path(f"/proc/self/fd/{parent_fd}") / leaf
 
     token = write_guard.set((check, anchor))
     try:
