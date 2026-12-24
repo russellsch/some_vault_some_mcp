@@ -334,11 +334,13 @@ async def test_close_drains_cancelled_search_and_prevents_lease_reopening(tmp_pa
 
     @contextmanager
     def hold(*args):
-        with reader(*args) as generation:
-            entered.set()
-            assert release.wait(10)
-            yield generation
-        exited.set()
+        try:
+            with reader(*args) as generation:
+                entered.set()
+                assert release.wait(10)
+                yield generation
+        finally:
+            exited.set()
 
     monkeypatch.setattr(shared_search, "shared_generation_reader", hold)
     search_task = asyncio.create_task(find([view]))
