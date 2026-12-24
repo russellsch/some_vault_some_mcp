@@ -34,8 +34,10 @@ with TemporaryDirectory() as folder:
     if os.name == "nt":
         assert cpu == "amd64" and topology[-1] == "NTFS"
     report = path / "required.xml"
-    subprocess.run([sys.executable, "-m", "pytest", "-q", "-k", " or ".join(required),
+    selection = [] if "--full" in sys.argv else ["-k", " or ".join(required)]
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=short", *selection,
                     "tests/unit", "tests/integration", f"--junitxml={report}"], check=True)
     cases = list(ElementTree.parse(report).iter("testcase"))
     assert set(required) <= {case.get("name").split("[")[0] for case in cases}
-    assert not any(case.find("skipped") is not None for case in cases)
+    assert not any(case.find("skipped") is not None for case in cases
+                   if case.get("name").split("[")[0] in required)

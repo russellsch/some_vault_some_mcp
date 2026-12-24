@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from some_vault_some_mcp import shared_search
+from some_vault_some_mcp import shared_runtime, shared_search
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import indexer, paths
 from some_vault_some_mcp.core.note_source import fits
@@ -81,6 +81,32 @@ class View:
 
 async def find(views, mode="hybrid", query="apple", **kwargs):
     return await shared_search.search(views, {"mode": mode, "query": query, **kwargs}, wildcard=len(views) > 1)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_shared_read_distinguishes_windows_timestamps_from_live_changes(tmp_path, monkeypatch, changed):
+    view = View(tmp_path, "a", Provider())
+    view.write("note.md", "apple")
+    before = (view.root / "note.md").lstat()
+    calls = 0
+
+    def handle_stat(fd):
+        nonlocal calls
+        info = os.fstat(fd)
+        calls += 1
+        # Windows path stat can report creation time where fstat reports change time.
+        return SimpleNamespace(
+            st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
+            st_mtime_ns=info.st_mtime_ns,
+            st_ctime_ns=before.st_ctime_ns + 100 * (calls if changed else 1),
+        )
+
+    monkeypatch.setattr(shared_runtime, "os", SimpleNamespace(**{**vars(os), "fstat": handle_stat}))
+    if changed:
+        with pytest.raises(OSError, match="File changed during read"):
+            shared_runtime.read_bytes(view.config, "note.md")
+    else:
+        assert shared_runtime.read_bytes(view.config, "note.md") == b"apple"
 
 
 @pytest.mark.asyncio

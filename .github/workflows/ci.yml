@@ -28,12 +28,10 @@ jobs:
       - uses: astral-sh/setup-uv@v4
       - run: uv python install ${{ matrix.python }}
       - run: uv sync --frozen --no-editable --python ${{ matrix.python }}
-      - name: Exercise installed package
+      - name: Run suite against installed package
         run: |
           uv run --no-sync some-vault-some-mcp --help
-          uv run --no-sync python scripts/native_checks.py
-      - name: Run suite
-        run: uv run --no-sync python -m pytest -q tests/unit tests/integration
+          uv run --no-sync python scripts/native_checks.py --full
       - name: Exercise case-sensitive APFS
         if: runner.os == 'macOS'
         run: |

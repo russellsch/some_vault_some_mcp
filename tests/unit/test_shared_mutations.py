@@ -499,8 +499,11 @@ async def test_shared_split_initial_intent_can_be_retired_before_publication(vie
 async def test_move_rejects_unrecoverable_referrer_before_writing(view):
     original = view.root / "A.md"
     original.write_text("source")
-    private = view.root / "Team: Notes.md"
+    private = view.root / ("Team Notes.md" if os.name == "nt" else "Team: Notes.md")
     private.write_text("[[A|private]]")
+    if os.name == "nt":
+        # A colon would create an alternate data stream, invisible to the note scan.
+        private.with_suffix(".bak").hardlink_to(private)
     view.grants["owner", private.name] = frozenset()
 
     with pytest.raises(EditError) as error:
@@ -521,15 +524,15 @@ async def test_move_recovery_syncs_already_replaced_referrer_parent(view, monkey
     referrer = private / "referrer.md"
     referrer.write_text("[[A]]")
     before = private.stat()
-    fsync = os.fsync
+    sync = Storage.sync
 
-    def crash_after_replacement(fd):
-        if os.path.samestat(os.fstat(fd), before) and referrer.read_text() == "[[B]]":
+    def crash_after_replacement(parent):
+        if os.path.samestat(Storage.parent_stat(parent), before) and referrer.read_text() == "[[B]]":
             raise Crash
-        fsync(fd)
+        sync(parent)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", crash_after_replacement)
+        patch.setattr(Storage, "sync", staticmethod(crash_after_replacement))
         with pytest.raises(Crash):
             await mutate(view, "move_note", {"old_path": "A", "new_path": "B"})
         assert referrer.read_text() == "[[B]]"

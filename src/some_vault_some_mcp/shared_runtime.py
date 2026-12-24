@@ -59,10 +59,17 @@ def read_bytes(config, rel):
         raise OSError("Source limit exceeded")
     with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as stream:
         opened = os.fstat(stream.fileno())
-        if not os.path.samestat(before, opened):
+        if (not os.path.samestat(before, opened)
+                or (before.st_size, before.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns)):
             raise OSError("File replaced during read")
         raw = stream.read(opened.st_size + 1)
-        if len(raw) != opened.st_size or os.fstat(stream.fileno()).st_ctime_ns != before.st_ctime_ns:
+        # Windows path and handle ctime can mean creation and change time
+        # respectively. Compare each with its own earlier sample.
+        def stamp(info):
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        if (len(raw) != opened.st_size or stamp(os.fstat(stream.fileno())) != stamp(opened)
+                or stamp(path.lstat()) != stamp(before)):
             raise OSError("File changed during read")
     return raw
 

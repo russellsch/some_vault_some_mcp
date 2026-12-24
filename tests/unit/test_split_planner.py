@@ -1,6 +1,7 @@
 """Read-only split planning and the same reference checks during recovery."""
 
 import json
+import os
 
 import pytest
 
@@ -333,6 +334,11 @@ def test_nested_yaml_escaped_links_block_apply_and_undo(vault, tmp_path):
 @pytest.mark.parametrize("fragment", ["", "#Topic", "?query#Topic"])
 def test_escaped_destinations_apply_and_undo(vault, tmp_path, suffix, literal, escaped, fragment):
     path = f"Topic{literal}A.md"
+    if os.name == "nt" and literal == "?":
+        with pytest.raises(EditError) as error:
+            build_plan(vault, path)
+        assert error.value.code == "INVALID_PATH"
+        return
     (tmp_path / path).write_text("# Topic\n")
     plan = build_plan(vault, path)
     assert not plan.blockers
@@ -357,11 +363,12 @@ def test_encoded_anchor_ambiguity_and_literal_query(vault, tmp_path):
     assert "UNSAFE_REFERENCE" in build_plan(vault, "Long").blockers
     (tmp_path / "Long.md#Topic.md").write_text("body")
     assert "UNSAFE_REFERENCE" in build_plan(vault, "Long").blockers
-    (tmp_path / "A?B.md").write_text("body")
-    ref.write_text("[link](A%3FB.md?query#Topic)")
-    assert "UNSAFE_REFERENCE" in build_plan(vault, "A?B.md").blockers
-    ref.write_text("[link](A%3FB.md?query)")
-    assert build_plan(vault, "A?B.md").findings[0]["outcome"] == "hub"
+    path, escaped = ("A#B.md", "A%23B.md") if os.name == "nt" else ("A?B.md", "A%3FB.md")
+    (tmp_path / path).write_text("body")
+    ref.write_text(f"[link]({escaped}?query#Topic)")
+    assert "UNSAFE_REFERENCE" in build_plan(vault, path).blockers
+    ref.write_text(f"[link]({escaped}?query)")
+    assert build_plan(vault, path).findings[0]["outcome"] == "hub"
 
 
 @pytest.mark.parametrize("suffix", ["md", "canvas"])
@@ -482,6 +489,11 @@ def test_plan_never_issues_cursor_to_oversized_finding(vault, tmp_path):
 
 @pytest.mark.parametrize(("path", "prefix"), [("#Lead.md", b"./%23Lead"), ("?Q.md", b"./%3FQ")])
 def test_encoded_leading_delimiters_in_hub_links(vault, tmp_path, path, prefix):
+    if os.name == "nt" and path.startswith("?"):
+        with pytest.raises(EditError) as error:
+            build_plan(vault, path)
+        assert error.value.code == "INVALID_PATH"
+        return
     (tmp_path / path).write_text("# Topic\n")
     plan = build_plan(vault, path)
     assert not plan.blockers

@@ -953,7 +953,15 @@ def test_staged_creation_matches_native_parent_metadata(vault):
     with storage.Storage(root) as store:
         store.mkdir(storage.ROOT)
         metadata = store.metadata_for_create(store.fd)
-        assert metadata == store.metadata("native.md")
+        native = store.metadata("native.md")
+        if os.name == "nt":
+            # ID marks an inherited ACE without changing its access on this file.
+            # The published ACL must still preserve the exact staged descriptor below.
+            assert {**metadata, "security": metadata["security"].replace(";ID;", ";;")} == {
+                **native, "security": native["security"].replace(";ID;", ";;")
+            }
+        else:
+            assert metadata == native
         stage = f"{storage.ROOT}/stage"
         store.create(stage, b"staged", metadata=metadata)
         store.move(stage, "published.md")

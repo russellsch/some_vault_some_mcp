@@ -550,6 +550,10 @@ def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
                 if not path.resolve().is_relative_to(vault_root):
                     continue
                 info = entry.stat(follow_symlinks=True)
+                # Windows DirEntry caches a zero link count. Check the file
+                # itself before deciding whether a legacy link is managed.
+                if not shared and not info.st_nlink:
+                    info = path.stat()
                 if not shared and (info.st_nlink != 1 or entry.is_symlink()):
                     try:
                         actual = canonical_relative(vault_root, rel, allow_hardlinks=True, allow_file_symlink=True,

@@ -89,8 +89,8 @@ def _get_daily_note_config(vault_path: str) -> dict:
 
 
 def _join_daily_path(config: dict, formatted: str) -> str:
-    folder = config.get("folder", "").strip()
-    return (folder.rstrip("/") + "/" if folder else "") + ensure_md_extension(formatted)
+    folder = config.get("folder", "").strip().replace("\\", "/")
+    return (folder.rstrip("/") + "/" if folder else "") + ensure_md_extension(formatted.replace("\\", "/"))
 
 
 def _daily_path(config: dict, captured: datetime) -> tuple[str, str]:

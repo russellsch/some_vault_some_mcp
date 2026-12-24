@@ -1,6 +1,7 @@
 """Exercise shared dispatch through MCP, including the low-level SDK path."""
 
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -210,18 +211,20 @@ async def test_ranked_runtime_and_distinct_admin_grants(setup):
 
 
 @pytest.mark.asyncio
-async def test_daily_template_permissions_and_edits(setup):
+@pytest.mark.parametrize("folder", ["Daily/", "Journal\\Daily\\"])
+async def test_daily_template_permissions_and_edits(setup, folder):
     work, _, _, start = setup
     (work / ".obsidian").mkdir()
-    (work / ".obsidian/daily-notes.json").write_text('{"folder":"Daily/"}')
+    (work / ".obsidian/daily-notes.json").write_text(json.dumps({"folder": folder}))
+    daily_folder = folder.replace("\\", "/").rstrip("/")
     date = "2026-04-03"
     with start() as service:
         async with Client(build_shared_server(service, "user")) as user:
             assert (await user.call_tool_mcp("create_daily_note", {
                 "date": date, "template_path": "Hidden.md"})).is_error
-            assert not (work / "Daily").exists()
+            assert not (work / daily_folder).exists()
             created = await call(user, "create_daily_note", date=date, template_path="Folder/A.md")
-            assert created["path"] == f"Daily/{date}.md"
+            assert created["path"] == f"{daily_folder}/{date}.md"
             before = await call(user, "get_daily_note", date=date)
             assert "hello work" in before["content"]
             await call(user, "edit_note", path=created["path"], old_string="hello", new_string="today",
@@ -431,33 +434,45 @@ async def test_case_distinct_vault_mutations_use_separate_worker_locks(setup):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [1, 2])
+@pytest.mark.parametrize("failure", ["mark-record", "begin-record", *(
+    ["mark-directory"] if os.name != "nt" else []
+)])
 async def test_failed_marker_sync_stops_writes_until_restart(setup, monkeypatch, failure):
-    import os
     from some_vault_some_mcp.shared_server import Gateway
 
     work, _, data, start = setup
     data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
     sync = os.fsync
-    calls = 0
-
-    def fail_once(fd):
-        nonlocal calls
-        calls += 1
-        if calls == failure:
-            raise OSError("simulated sync failure")
-        sync(fd)
+    injected = False
 
     with start() as service:
+        runtime = service.runtimes["work"]
+        lock = runtime.lock
+
+        def fail_once(fd):
+            nonlocal injected
+            if failure == "mark-directory":
+                target = os.path.samestat(os.fstat(fd), lock.folder.stat())
+            else:
+                target = fd == lock.file.fileno() and bool(lock.ids) == (failure == "begin-record")
+            if target and not injected:
+                injected = True
+                raise OSError("simulated sync failure")
+            sync(fd)
+
         gateway = Gateway(service, "user", {"move_note": "move_note"})
         args = {"old_path": "Folder/A", "new_path": "Moved"}
-        monkeypatch.setattr(os, "fsync", fail_once)
-        assert (await gateway.result("move_note", args))["kind"] == "error"
-        runtime = service.runtimes["work"]
-        assert runtime.offline
-        assert (await gateway.result("move_note", args))["code"] == "VAULT_NOT_AVAILABLE"
-        assert not (work / "Moved.md").exists()
-        runtime.lock.mark(True)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", fail_once)
+            assert (await gateway.result("move_note", args))["kind"] == "error"
+            assert injected
+            assert (work / "Folder/A.md").is_file()
+            assert not (work / "Moved.md").exists()
+            if failure == "begin-record":
+                assert not lock.ids and lock.path.read_bytes() == b""
+            else:
+                assert runtime.offline
+                assert (await gateway.result("move_note", args))["code"] == "VAULT_NOT_AVAILABLE"
     with start() as service:
         assert service.runtimes["work"].ready
     RootLock(work, shared=False).close()
@@ -595,11 +610,19 @@ async def test_renamed_parent_cannot_redirect_staged_creation(setup, monkeypatch
     work, _, _, start = setup
     inbox = work / "Incoming"
     inbox.mkdir()
+    archive = work / "Archive"
     create = Storage.create
+    attempted = False
 
     def stage(*args, **kwargs):
+        nonlocal attempted
         create(*args, **kwargs)
-        inbox.rename(work / "Archive")
+        attempted = True
+        if os.name == "nt":
+            with pytest.raises(PermissionError):
+                inbox.rename(archive)
+            return
+        inbox.rename(archive)
         if replacement:
             inbox.mkdir()
 
@@ -607,8 +630,14 @@ async def test_renamed_parent_cannot_redirect_staged_creation(setup, monkeypatch
         gateway = Gateway(service, "user", {"create_note": "create_note"})
         monkeypatch.setattr(Storage, "create", stage)
         result = await gateway.result("create_note", {"path": "Incoming/P.md", "content": "sensitive"})
-        assert result["kind"] == "error"
-        assert not list((work / "Archive").iterdir()) and not (inbox / "P.md").exists()
+        assert attempted
+        if os.name == "nt":
+            assert result["kind"] == "created"
+            assert (inbox / "P.md").read_text() == "sensitive"
+            assert not archive.exists()
+        else:
+            assert result["kind"] == "error"
+            assert not list(archive.iterdir()) and not (inbox / "P.md").exists()
 
 
 async def test_native_crash_recovery(setup):

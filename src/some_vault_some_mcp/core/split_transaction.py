@@ -41,15 +41,15 @@ def _create_journal_directory(store, lock, key, folder, *other_artifacts):
     artifacts = (folder, *other_artifacts)
     if not creating_root:
         require(all(store.stat(path) is None for path in artifacts))
-    if lock is not None:
-        lock.begin(key)
     try:
+        if lock is not None:
+            lock.begin(key)
         if creating_root:
             store.mkdir(ROOT)
             creating_root = False
         store.mkdir(folder)
     except OSError:
-        # Only this call can prove the failed mkdir preceded any journal writes.
+        # Only this call can prove setup failed before any journal writes.
         if lock is not None:
             store.check_root()
             root = store.stat(ROOT)

@@ -595,7 +595,7 @@ async def test_empty_note_and_publication_failure(tmp_path, monkeypatch, bom, fn
         raise OSError("publication failed")
 
     with monkeypatch.context() as context:
-        context.setattr(os, "replace", fail)
+        context.setattr(Storage, "move_at", fail)
         with pytest.raises(OSError, match="publication failed"):
             await fn(str(tmp_path), "empty", arg)
     assert path.read_bytes() == bom
@@ -618,7 +618,8 @@ async def test_zero_file_ids_cannot_turn_a_directory_collision_into_success(tmp_
     def without_id(fn):
         def masked(*args, **kwargs):
             info = fn(*args, **kwargs)
-            return os.stat_result((info.st_mode, 0, *info[2:]))
+            values, extra_fields = info.__reduce__()[1]
+            return os.stat_result((values[0], 0, *values[2:]), extra_fields)
         return masked
 
     with monkeypatch.context() as context:

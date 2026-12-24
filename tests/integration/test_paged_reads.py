@@ -126,7 +126,7 @@ async def test_paging_keeps_bytes_and_requires_same_path(tmp_path):
 
 async def test_lookup_seek_outline_edit(tmp_path):
     note = tmp_path / "one.md"
-    note.write_text("Intro\n# Parent\nfoo\n## Child\nfoo\n# Sibling\nbar\n" + "x"*5000)
+    note.write_text("Intro\n# Parent\nfoo\n## Child\nfoo\n# Sibling\nbar\n" + "x"*5000, newline="\n")
     async with Client(server(tmp_path, enable_note_editing=True, max_read_response_bytes=1024)) as client:
         lookup = await call(client, "find_in_note", path="one", query="foo", context_lines=0)
         hit = lookup["matches"][0]

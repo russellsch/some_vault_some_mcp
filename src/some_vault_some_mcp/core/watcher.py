@@ -121,11 +121,16 @@ class _VaultEventHandler:
         # soft-delete emits) so they don't trigger a scan + reindex to no-op.
         if is_index_excluded(rel, getattr(self.index_options.get("shared_config"), "excluded_dirs", None)):
             return
+        self._queue({rel})
+
+    def _queue(self, paths):
         with self._lock:
-            if self._mode == "buffering":
-                self._journal.add(rel)
+            if self._stopped:
                 return
-            self._pending.add(rel)
+            if self._mode == "buffering":
+                self._journal.update(paths)
+                return
+            self._pending.update(paths)
             now = time.monotonic()
             if self._first_pending is None:
                 self._first_pending = now
@@ -154,18 +159,20 @@ class _VaultEventHandler:
             return
         try:
             # One batched call for the whole burst — one scan, one FTS rebuild.
-            from contextlib import nullcontext
+            from contextlib import ExitStack
             options = self.index_options.copy()
             config = options.pop("legacy_config", None)
-            with config.root_lock.legacy(config) if config else nullcontext():
+            with ExitStack() as stack:
+                if config:
+                    try:
+                        stack.enter_context(config.root_lock.legacy(config))
+                    except BlockingIOError:
+                        self._queue(paths)
+                        return
                 result = incremental_index(
                     self.vault_path, self.db_path, self.provider, only_files=paths, **options,
                 )
             logger.info(f"Reindexed {len(paths)} file(s): {result}")
-        except BlockingIOError:
-            # A concurrent multi-file operation is still publishing.
-            for rel in paths:
-                self._on_event(str(Path(self.vault_path) / rel))
         except Exception as e:
             logger.error(f"Reindex failed for {sorted(paths)}: {e}")
             # Do not discard evidence of changes after a failed mutation. A

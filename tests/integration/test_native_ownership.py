@@ -152,8 +152,9 @@ def test_native_unbound_journal_preserved(vault, monkeypatch):
         store.move(plan.path, f"{folder}/original")
         files["original"] = dict(inode=identity(source), hash=plan.revision, size=len(ORIGINAL))
         # Renderer-v2 record fields used at f93be86, before storage witness and owner ID tracking.
-        journal = dict(version=2, id=split_id, state="SOURCE_MOVED", seq=12,
-                       paths=[plan.path, *plan.children], files=files, count=len(plan.children), pending=None,
+        journal = dict(version=2, id=split_id, state="SOURCE_MOVED", seq=15,
+                       paths=[plan.path, *plan.children], files=files, count=len(plan.children),
+                       pending=None, creating=None,
                        plan=plan.plan_id, manifest=plan.manifest, target=19, dirs=dict(store.directories),
                        source=files["original"], metadata=[source.st_uid, source.st_gid, source.st_mode],
                        xattrs={}, owner=None)

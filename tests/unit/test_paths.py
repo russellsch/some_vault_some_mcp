@@ -268,8 +268,8 @@ def test_is_index_excluded_does_not_change_mcp_boundary(tmp_path):
     configure_excluded_dirs(["external"])
 
     assert walk_vault(str(vault)) == ["kept.md"]
-    assert resolve_vault_path(str(vault), "external/a.md").endswith("external/a.md")
-    assert resolve_vault_path(str(vault), ".claude/b.md").endswith(".claude/b.md")
+    assert Path(resolve_vault_path(str(vault), "external/a.md")) == vault.resolve() / "external" / "a.md"
+    assert Path(resolve_vault_path(str(vault), ".claude/b.md")) == vault.resolve() / ".claude" / "b.md"
     with pytest.raises(VaultPathError):
         resolve_vault_path(str(vault), ".obsidian/app.json")
 
