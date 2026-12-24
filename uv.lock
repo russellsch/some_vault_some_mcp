@@ -2513,7 +2513,7 @@ wheels = [
 
 [[package]]
 name = "some-vault-some-mcp"
-version = "2.1.1"
+version = "2.1.2"
 source = { editable = "." }
 dependencies = [
     { name = "fastembed" },
