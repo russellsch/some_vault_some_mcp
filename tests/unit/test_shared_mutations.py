@@ -9,7 +9,9 @@ import pytest
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core.note_source import EditError, fits
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
-from some_vault_some_mcp.shared_mutations import managed_link, mutate, needs_recovery, outstanding, recover_shared
+from some_vault_some_mcp.shared_mutations import (
+    delete_shared, managed_link, mutate, needs_recovery, outstanding, recover_shared,
+)
 from some_vault_some_mcp.shared_runtime import checked_path, logical_path
 from some_vault_some_mcp.tools.write import move_note
 
@@ -394,3 +396,107 @@ async def test_split_plan_reports_undo_only_when_registered(view):
     _, plan = await _plan(view)
     assert plan["applicable"] is True
     assert plan["undo_available"] is False
+
+
+def _delete_snapshot(view, path):
+    view.config.root_identity = view.root.stat()
+    target = view.root / path
+    return target.stat(), target.read_bytes()
+
+
+async def test_shared_delete_preserves_trash_collisions_and_permanent_mode(view):
+    folder = view.root / "nested"
+    folder.mkdir()
+    source = folder / "A.md"
+    trash = view.root / ".trash" / "nested"
+    for raw in ("first", "second"):
+        source.write_text(raw)
+        await delete_shared(view, "nested/A.md", _delete_snapshot(view, "nested/A.md"), False)
+        assert not source.exists()
+    assert (trash / "A.md").read_text() == "first"
+    assert sorted(path.read_text() for path in trash.iterdir()) == ["first", "second"]
+
+    source.write_text("permanent")
+    await delete_shared(view, "nested/A.md", _delete_snapshot(view, "nested/A.md"), True)
+    assert not source.exists()
+    assert sorted(path.read_text() for path in trash.iterdir()) == ["first", "second"]
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_shared_delete_rejects_substitute_root(view, permanent):
+    (view.root / "A.md").write_text("source")
+    review = _delete_snapshot(view, "A.md")
+    original = view.root.rename(view.root.with_name("original"))
+    view.root.mkdir()
+    (view.root / "A.md").write_text("source")
+
+    with pytest.raises((ValueError, EditError)):
+        await delete_shared(view, "A.md", review, permanent)
+
+    assert (original / "A.md").read_text() == "source"
+    assert (view.root / "A.md").read_text() == "source"
+    assert not (original / ".trash").exists()
+    assert not (view.root / ".trash").exists()
+
+
+@pytest.mark.parametrize("trash_link", [".trash", ".trash/nested"])
+async def test_shared_delete_rejects_linked_trash_directories(view, trash_link):
+    (view.root / "nested").mkdir()
+    source = view.root / "nested" / "A.md"
+    source.write_text("source")
+    review = _delete_snapshot(view, "nested/A.md")
+    outside = view.root.with_name("outside")
+    outside.mkdir()
+    target = view.root / trash_link
+    target.parent.mkdir(exist_ok=True)
+    target.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="INVALID_ARGUMENT"):
+        await delete_shared(view, "nested/A.md", review, False)
+
+    assert source.read_text() == "source"
+    assert not list(outside.iterdir())
+
+
+async def test_shared_delete_rejects_replaced_trash_before_publication(view, monkeypatch):
+    (view.root / "nested").mkdir()
+    source = view.root / "nested" / "A.md"
+    source.write_text("source")
+    trash = view.root / ".trash" / "nested"
+    original = trash.with_name("original")
+    original_move = Storage.move
+
+    def replace_trash(store, *args, **kwargs):
+        trash.rename(original)
+        trash.mkdir()
+        original_move(store, *args, **kwargs)
+
+    monkeypatch.setattr(Storage, "move", replace_trash)
+    with pytest.raises(EditError, match="Preserve the journal"):
+        await delete_shared(view, "nested/A.md", _delete_snapshot(view, "nested/A.md"), False)
+
+    assert source.read_text() == "source"
+    assert not list(original.iterdir())
+    assert not list(trash.iterdir())
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_shared_delete_rejects_same_bytes_replacement_at_publication(view, monkeypatch, permanent):
+    source = view.root / "A.md"
+    source.write_text("source")
+    operation = "remove" if permanent else "move"
+    deleted = getattr(Storage, operation)
+
+    def replace_source(store, *args, **kwargs):
+        source.rename(view.root / "original.md")
+        source.write_text("source")
+        deleted(store, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Storage, operation, replace_source)
+        with pytest.raises(ValueError, match="STALE_REVISION"):
+            await delete_shared(view, "A.md", _delete_snapshot(view, "A.md"), permanent)
+
+    assert source.read_text() == "source"
+    assert (view.root / "original.md").read_text() == "source"
+    assert not (view.root / ".trash" / "A.md").exists()
