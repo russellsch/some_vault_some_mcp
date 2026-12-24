@@ -54,6 +54,23 @@ def configured(settings):
     return load_shared(str(path))
 
 
+def test_systemd_example_permissions(settings):
+    data, path = settings
+    example = Path(shared_storage.__file__).parent / "systemd" / "vaults.example.yaml"
+    policy_data = yaml.safe_load(example.read_text(encoding="utf-8"))
+    policy_data["index_root"] = data["index_root"]
+    for name, vault in policy_data["vaults"].items():
+        vault["path"] = data["vaults"][name]["path"]
+    policy = configured((policy_data, path))
+    for identity in ("codex", "claude"):
+        assert policy.resolve(identity, None) == "work"
+        assert policy.actions(identity, "work", "Private/Plan.md") == set()
+    assert policy.actions("codex", "work", "Projects/Plan.md") == {"discover", "read", "create", "edit"}
+    assert policy.actions("claude", "work", "Projects/Plan.md") == {"discover", "read"}
+    assert policy.actions("codex", "personal", "Inbox.md") == set()
+    assert policy.actions("claude", "personal", "Inbox.md") == {"append"}
+
+
 def test_policy_and_operator_explain_agree(settings, monkeypatch, capsys):
     policy = configured(settings)
     assert policy.actions("researcher", "work", "Research/Plan.md") == {"discover", "read", "edit", "append"}

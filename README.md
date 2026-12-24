@@ -31,6 +31,8 @@ Warning: This is a hot vibe coded mess, user beware
 
 ## Quick start
 
+For multiple agents on a Linux workstation, [run one shared service with systemd](SYSTEMD.md). The setup below starts a single-vault server for one client.
+
 Add this to your MCP client config (Cursor, Windsurf, Claude Code, etc.):
 
 ```json
@@ -109,6 +111,8 @@ The first run with schema v4 rebuilds older indexes to record source offsets and
 CLI flags override environment variables. Streamable HTTP requires shared mode.
 
 ## Shared vaults
+
+The [Linux systemd guide](SYSTEMD.md) includes an installable user unit, a two-vault policy, token generation and client examples for Codex and Claude Code.
 
 Set `VAULT_CONFIG` to an operator-controlled YAML file to serve one or more vaults with path-level permissions. Each vault keeps its own index. Use `VAULT_PATH` for the single-vault setup above.
 
@@ -801,6 +805,8 @@ First matching step wins.
   body remains indexable.
 
 ### Index recovery
+
+For systemd deployments, [stop the user service and preserve its private state](SYSTEMD.md#operations-and-upgrades) before manual recovery.
 
 Full rebuilds retain the previous valid generation. In shared mode, keep the service's private state and vault backups together and rebuild the affected index while preserving pending transactions.
 

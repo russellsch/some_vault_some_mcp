@@ -1,0 +1,28 @@
+# Replace all three paths with absolute paths on this host.
+index_root: /home/alex/.local/share/some-vault-mcp/indexes
+default_vault: work
+vaults:
+  work:
+    path: /home/alex/Notes/Work
+  personal:
+    path: /home/alex/Notes/Personal
+
+profiles:
+  work_reader:
+    work:
+      - {folder: "/", allow: [read]}
+      - {folder: "Private/", deny: ["*"]}
+
+identities:
+  codex:
+    token_env: CODEX_VAULT_TOKEN
+    profiles: [work_reader]
+    access:
+      work:
+        - {folder: "Projects/", allow: [create, edit]}
+  claude:
+    token_env: CLAUDE_VAULT_TOKEN
+    profiles: [work_reader]
+    access:
+      personal:
+        - {note: "Inbox.md", allow: [append]}
