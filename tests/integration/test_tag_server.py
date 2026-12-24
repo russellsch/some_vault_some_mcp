@@ -1,7 +1,6 @@
 """Hidden tags through real MCP dispatch, with live and indexed data."""
 
 import json
-import platform
 from contextlib import asynccontextmanager
 
 import pytest
@@ -204,11 +203,10 @@ async def test_shared_index_and_diagnostics_follow_live_classifications(setup):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(platform.system() != "Linux", reason="Linux split storage")
 async def test_single_vault_privacy_preserves_split_ownership_and_hidden_maintenance(tmp_path):
     root = tmp_path / "vault"
     root.mkdir()
-    (root / "A.md").write_text("".join(f"# Part {i}\n\nBody.\n\n" for i in range(4)))
+    (root / "A.md").write_text("".join(f"# Part {i}\n\nBody.\n\n" for i in range(4)), newline="\n")
     hidden = root / "Hidden.md"
     hidden.write_text("#private\n[[A]]")
     async with legacy(root, enable_note_split_apply=True, note_split_grammar="basic-v1") as user:

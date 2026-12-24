@@ -1,6 +1,5 @@
 """Split privacy and recovery on disposable vaults."""
 
-import platform
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +15,6 @@ from some_vault_some_mcp.shared_mutations import mutate
 from some_vault_some_mcp.shared_policy import ACTIONS
 from some_vault_some_mcp.shared_view import View
 
-pytestmark = pytest.mark.skipif(platform.system() != "Linux", reason="Linux split storage")
 NAMES = {key: key for key in (
     "plan_note_split", "apply_note_split", "get_note_split_status", "undo_note_split", "finalize_note_split"
 )}
@@ -29,16 +27,18 @@ class Crash(BaseException):
 
 
 def view(root, *, protected=frozenset({"private"}), excluded=frozenset(), legacy=False, budget=4096):
-    config = VaultMcpConfig(vault_path=str(root), protected_tags=protected,
+    config = VaultMcpConfig(vault_path=str(root), protected_tags=protected, shared_vault=None if legacy else "work",
                             excluded_tags=excluded if legacy else frozenset(),
                             enable_note_split_apply=True, note_split_grammar="basic-v1",
                             max_read_response_bytes=budget)
     policy = None if legacy else SimpleNamespace(
         identities=["owner", "guest"], actions=lambda *_: ACTIONS, permits_tool=lambda *_: True,
+        action_bounds=lambda *_: (ACTIONS, ACTIONS),
         exclusions=lambda user, _: excluded if user == "owner" else protected,
     )
     runtime = SimpleNamespace(policy=policy, vault="local" if legacy else "work", config=config,
-                              state_dir=None, features={}, provider=None, ready=True)
+                              state_dir=None, features={}, provider=None, ready=True,
+                              activation="test", valid=root.is_dir)
     return View(runtime, "owner", NAMES)
 
 
@@ -119,7 +119,7 @@ def test_tag_merge_refuses_to_change_aliased_unrelated_metadata(tmp_path):
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_hidden_child_revokes_status_cursor_and_mutations(tmp_path, legacy):
     source = tmp_path / "A.md"
-    source.write_text("".join(f"# Topic {i}\n\nPublic words.\n\n" for i in range(45)))
+    source.write_text("".join(f"# Topic {i}\n\nPublic words.\n\n" for i in range(45)), newline="\n")
     owner = view(tmp_path, excluded=frozenset({"private"}), legacy=legacy, budget=1024)
     args = {"path": source.name, "max_bytes": 25}
     plan = await mutate(owner, "plan_note_split", args)
@@ -150,7 +150,7 @@ async def test_hidden_child_revokes_status_cursor_and_mutations(tmp_path, legacy
 async def test_hidden_findings_preserve_plan_and_cursor_until_a_blocker(tmp_path, legacy):
     source = tmp_path / "A.md"
     original = "".join(f"# Topic {i}\n\nPublic words.\n\n" for i in range(19))
-    source.write_text(original)
+    source.write_text(original, newline="\n")
     hidden = tmp_path / "Hidden.md"
     hidden.write_text("#private [[A]]\n")
     owner = view(tmp_path, excluded=frozenset({"private"}), legacy=legacy,

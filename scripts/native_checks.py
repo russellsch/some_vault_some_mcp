@@ -19,7 +19,9 @@ required = [
 ]
 
 if Path("tests/integration/test_tag_server.py").is_file():
-    required.append("test_shared_privacy_overrides_path_permissions_and_blind_append")
+    required.extend(["test_shared_privacy_overrides_path_permissions_and_blind_append",
+                     "test_single_vault_privacy_preserves_split_ownership_and_hidden_maintenance",
+                     "test_restart_uses_recorded_renderer_after_handoff"])
 
 with TemporaryDirectory() as folder:
     path = Path(folder).resolve()

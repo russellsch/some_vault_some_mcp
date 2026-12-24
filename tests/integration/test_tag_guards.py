@@ -2,6 +2,9 @@
 
 import json
 from types import SimpleNamespace
+from contextlib import closing
+
+from some_vault_some_mcp.core.ownership import RootLock
 
 import pytest
 from fastmcp import Client
@@ -84,7 +87,9 @@ def test_failed_upgrade_does_not_mark_old_index_ready(tmp_path, monkeypatch):
     gates = []
     monkeypatch.setattr(server, "build_server", lambda cfg, provider, gate: gates.append(gate))
     monkeypatch.setattr(cli, "_run_legacy_transport", lambda *a: None)
-    cli._serve_legacy(SimpleNamespace(), config)
+    monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
+    with closing(RootLock(root, shared=False)) as config.root_lock:
+        cli._serve_legacy(SimpleNamespace(), config)
     assert gates[0].error and not gates[0].is_ready
 
 
@@ -106,7 +111,9 @@ def test_filtered_index_uses_the_validated_location(tmp_path, monkeypatch):
     monkeypatch.setattr(embeddings, "get_provider", Provider)
     monkeypatch.setattr(watcher, "start_watcher", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "_run_legacy_transport", lambda *a: None)
-    cli._serve_legacy(SimpleNamespace(), config)
+    monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
+    with closing(RootLock(root, shared=False)) as config.root_lock:
+        cli._serve_legacy(SimpleNamespace(), config)
     assert (home / "index").is_dir()
     assert not (root / "~").exists()
 
@@ -222,7 +229,7 @@ def test_missing_scan_entries_do_not_change_filtered_search_coverage(setup, monk
     data["privacy"] = {"excluded_tags": ["private"]}
     scan = indexer.VaultScan(skipped={"Gone.md", "Inbox.md"}, uncertain_prefixes={"Folder"})
     monkeypatch.setattr(shared_search, "_scan_vault_complete", lambda *a, **kw: scan)
-    filters = shared_search._Filters("", frozenset(), True)
+    filters = shared_search._Filters("", frozenset())
     config = VaultMcpConfig(vault_path=str(root), excluded_tags=PRIVATE, protected_tags=PRIVATE)
     local = Runtime(None, "local", config, None, True)
     try:

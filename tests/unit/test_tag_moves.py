@@ -17,16 +17,17 @@ TAGS = frozenset({"private"})
 
 
 def _view(root, *, legacy=False, protected=TAGS, trusted=False):
-    config = VaultMcpConfig(vault_path=str(root), protected_tags=protected,
+    config = VaultMcpConfig(vault_path=str(root), protected_tags=protected, shared_vault=None if legacy else "work",
                            excluded_tags=protected if legacy else frozenset())
     policy = None if legacy else SimpleNamespace(
         identities=("owner",),
         actions=lambda *args: ACTIONS,
+        action_bounds=lambda *_: (ACTIONS, ACTIONS),
         exclusions=lambda *args: frozenset() if trusted else protected,
-        _comparisons=lambda vault: [SimpleNamespace(case_sensitive=True)],
     )
     runtime = SimpleNamespace(config=config, vault="work", policy=policy, features={},
-                              state_dir=root.parent / "work" / "state", provider=None, ready=True)
+                              state_dir=root.parent / "work" / "state", provider=None, ready=True,
+                              activation="test", valid=root.is_dir)
     return View(runtime, "owner", {})
 
 
