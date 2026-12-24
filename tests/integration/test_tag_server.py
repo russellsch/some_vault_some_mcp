@@ -215,8 +215,50 @@ async def test_single_vault_privacy_preserves_split_ownership_and_hidden_mainten
         assert plan["applicable"] and "Hidden" not in str(plan)
         receipt = await call(user, "apply_note_split", **args, plan_id=plan["plan_id"],
                              expected_revision=plan["revision"])
+        status = await call(user, "get_note_split_status", split_id=receipt["split_id"])
+        assert status["backup"] == f".vault-mcp-transactions/{receipt['split_id']}/backup"
         await call(user, "undo_note_split", split_id=receipt["split_id"])
         await call(user, "finalize_note_split", split_id=receipt["split_id"])
         result = await call(user, "move_note", old_path="A", new_path="B")
         assert result["moved"] and "Hidden" not in str(result)
         assert hidden.read_text() == "#private\n[[B]]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_filtered_delete_retains_a_newly_private_revision(tmp_path, monkeypatch, permanent):
+    from some_vault_some_mcp.core.split_storage import Storage
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    note = root / "A.md"
+    note.write_bytes(b"public")
+    enter = Storage.__enter__
+
+    def retag(store):
+        note.write_bytes(b"#private")
+        return enter(store)
+
+    async with legacy(root) as user:
+        monkeypatch.setattr(Storage, "__enter__", retag)
+        await refuse(user, "delete_note", path="A", permanent=permanent)
+        assert note.read_bytes() == b"#private"
+        assert not (root / ".trash").exists()
+
+
+@pytest.mark.asyncio
+async def test_access_explain_reads_authorized_managed_split_outputs(setup):
+    root, _, data, start = setup
+    data["privacy"] = {"excluded_tags": ["private"]}
+    (root / "Project.md").write_bytes(b"# One\n\nFirst.\n\n# Two\n\nSecond.\n")
+    params = dict(path="Project.md", max_bytes=16)
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            plan = await call(user, "plan_note_split", **params)
+            receipt = await call(user, "apply_note_split", **params, plan_id=plan["plan_id"],
+                                 expected_revision=plan["revision"])
+            status = await call(user, "get_note_split_status", split_id=receipt["split_id"])
+            assert "backup" not in status
+            for path in status["paths"]:
+                report = service.policy.explain("user", "work", path)
+                assert report["privacy"] == "visible" and "read" in report["actions"]

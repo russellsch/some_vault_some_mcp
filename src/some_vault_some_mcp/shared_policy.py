@@ -459,16 +459,17 @@ class Policy:
         from .core.privacy import classify, hidden
         from .shared_runtime import checked_path, read_bytes
 
-        root = self.vaults[vault_id].path
         try:
-            claim = os.stat(root, follow_symlinks=False)
-        except OSError:
+            root = shared_storage.physical_root(self.vaults[vault_id].path)
+            claim = root.stat()
+        except (OSError, ValueError):
             return "unavailable"
         if not shared_storage.verify_root(self, vault_id):
             return "unavailable"
 
         config = load_config()
-        config.vault_path = root
+        config.vault_path = str(root)
+        config.shared_vault = vault_id
         config.root_identity = claim
         try:
             path = checked_path(config, rel_path, prospective=True, managed=True)

@@ -290,12 +290,8 @@ async def write_file(ctx, name, args):
             return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits,
                                              protected_tags=ctx.config.protected_tags)
         if name == "delete_note":
-            if ctx.legacy:
-                check(target, before)
-                await write.delete_note(ctx.root, **args)
-            else:
-                from .shared_mutations import delete_shared
-                await delete_shared(ctx, rel, (original, before), args.get("permanent", False))
+            from .shared_mutations import delete_shared
+            await delete_shared(ctx, rel, (original, before), args.get("permanent", False))
         elif is_canvas:
             for field in ("nodes", "edges", "node_ids", "edge_ids"):
                 if args.get(field) is not None:

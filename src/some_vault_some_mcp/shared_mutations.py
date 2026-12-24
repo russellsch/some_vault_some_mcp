@@ -98,14 +98,16 @@ def _journal_visible(ctx, owner, data, tx):
     with suppress(EditError, OSError, ValueError):
         for index, path in enumerate(data["paths"]):
             if tx.s.stat(path) is None and data["state"] == "UNDONE" and index:
-                raw = tx.read(f"q{index}")
-            else:
-                ctx.path(path, managed=True)
-                _, raw = tx.s.read(path, ctx.config.max_source_bytes)
+                continue
+            ctx.path(path, managed=True)
+            _, raw = tx.s.read(path, ctx.config.max_source_bytes)
             if hidden(classify(raw, protected), excluded):
                 return False
-        for key in ("backup", "original"):
-            if key in tx.files and hidden(classify(tx.read(key), protected), excluded):
+        for key in tx.files:
+            # A resized output returns None only when it is still the live
+            # file checked above. Detached and quarantined copies stand alone.
+            raw = tx.read(key, allow_live_edit=True)
+            if raw is not None and hidden(classify(raw, protected), excluded):
                 return False
         return True
     return False
@@ -119,7 +121,7 @@ async def _split(ctx, name, args):
     legacy = ctx.config.shared_vault is None
     owner = None if legacy else [ctx.vault, ctx.identity]
     excluded = getattr(ctx, "excluded_tags", frozenset())
-    scope = _handle(ctx, "status")
+    scope = None if legacy else _handle(ctx, "status")
     if name in {"plan_note_split", "apply_note_split"}:
         source = _source(ctx, args["path"])
         target = args.get("max_bytes")
@@ -156,7 +158,8 @@ async def _split(ctx, name, args):
         raise EditError("NOT_FOUND", "Split journal not found.")
     journals = await to_thread.run_sync(_owned_journals, ctx, owner)
     if name == "get_note_split_status":
-        return status_page(journals, split_id, args.get("cursor"), ctx.budget, scope=scope)
+        return status_page(journals, split_id, args.get("cursor"), ctx.budget, scope=scope,
+                           activation=ctx.activation if legacy else "")
     if split_id not in journals:
         raise EditError("NOT_FOUND", "Split journal not found.")
     action = "undo" if name == "undo_note_split" else "finalize"
