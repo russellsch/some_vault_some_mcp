@@ -223,7 +223,7 @@ def _json(value, expected):
     return parsed
 
 
-async def write_file(ctx, name, args):
+async def write_file(ctx, name, args, *, retry_from=None):
     if name == "create_daily_note":
         if args.get("content") is not None and args.get("template_path") is not None:
             raise ValueError("INVALID_ARGUMENT")
@@ -253,6 +253,8 @@ async def write_file(ctx, name, args):
     args = {**args, key: rel}
     original = None if creating else target.lstat()
     before = None if creating else ctx.read_for_write(rel)
+    if retry_from is not None and not before.startswith(retry_from):
+        raise ValueError("STALE_REVISION")
     result = {"kind": "created" if creating else "updated", "path": rel}
     if name == "append_to_note":
         result = {"appended": True}
@@ -275,7 +277,7 @@ async def write_file(ctx, name, args):
             current = target.lstat()
             if (not os.path.samestat(current, original) or current.st_ctime_ns != original.st_ctime_ns
                     or ctx.read_for_write(rel) != before):
-                raise ValueError("STALE_REVISION")
+                raise EditError("STALE_REVISION", "The note changed before saving.")
         ctx.check_change(rel, before, raw)
 
     root_token = write_root.set(ctx.config)
@@ -325,9 +327,15 @@ async def write_file(ctx, name, args):
         else:
             raise ValueError("NOT_FOUND")
         return result
+    except EditError as exc:
+        # Only a pre-publication conflict is safe to replay. Recheck access and
+        # the protected tags against the new bytes before appending once.
+        if name != "append_to_note" or exc.code != "STALE_REVISION" or retry_from is not None or not before:
+            raise
     finally:
         write_guard.reset(token)
         write_root.reset(root_token)
+    return await write_file(ctx, name, args, retry_from=before)
 
 
 async def index_tool(ctx, name, args):

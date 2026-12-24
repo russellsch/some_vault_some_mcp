@@ -21,6 +21,7 @@ from some_vault_some_mcp.core.atomic_write import (
     file_locks,
     mark_mutation,
     with_file_lock,
+    write_guard,
     write_root,
 )
 from some_vault_some_mcp.core.exclusive_move import _has_exact_leaf, exclusive_move
@@ -98,10 +99,14 @@ async def _rewrite_note(vault_path, path, transform):
 
             def verify():
                 if _scan_note(vault_path, rel) != note:
-                    raise ValueError("Note changed. Retry the write.")
+                    raise EditError("STALE_REVISION", "Note changed. Retry the write.")
 
             await atomic_replace_bytes(target, output, verify)
     except (VaultPathError, EditError) as exc:
+        if write_guard.get() is not None and isinstance(exc, EditError) and exc.code in {
+            "STALE_REVISION", "WRITE_OUTCOME_UNCERTAIN", "WRITE_STAGE_CHANGED"
+        }:
+            raise
         raise ValueError(str(exc)) from None
     except UnicodeDecodeError:
         raise ValueError("The note is not valid UTF-8.") from None

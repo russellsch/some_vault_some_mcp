@@ -697,28 +697,52 @@ class Storage:
             mark_mutation(os.path.join(self.path, path))
             self.sync(dst)
 
-    def move_at(self, src, name, dst, leaf, *, replace=False):
+    def check_entry(self, parent, leaf, before):
+        # Directory scans and content validation can take time. Narrow the remaining
+        # race to the final stat and syscall. Other processes do not hold our locks.
+        current = self.stat_at(parent, leaf)
+        if (before is None or current is None or not os.path.samestat(current, before)
+                or current.st_size != before.st_size or current.st_mtime_ns != before.st_mtime_ns
+                or current.st_ctime_ns != before.st_ctime_ns or current.st_nlink != before.st_nlink):
+            raise EditError("STALE_REVISION", "The file changed before publication.")
+
+    def move_at(self, src, name, dst, leaf, *, replace=False, verify=None):
         require(_parts(name) == [name] and _parts(leaf) == [leaf])
-        require(name in os.listdir(src))
+        exact = name in os.listdir(src)
         self.check_parent(src)
         self.check_parent(dst)
+        if verify:
+            verify()
+        require(exact)
         exclusive_move_at(src, name, dst, leaf, replace=replace)
 
     def move(self, source, target, *, replace_journal=False, verify_source=None):
         with self.parent(source) as (src, name), self.parent(target) as (dst, leaf):
             self.check_root()
             if verify_source:
+                source_info = self.stat_at(src, name)
+                target_info = self.stat_at(dst, leaf) if replace_journal else None
                 verify_source(src, name)
-            self.move_at(src, name, dst, leaf, replace=replace_journal)
+
+            def recheck():
+                self.check_entry(src, name, source_info)
+                if replace_journal:
+                    self.check_entry(dst, leaf, target_info)
+
+            self.move_at(src, name, dst, leaf, replace=replace_journal, verify=recheck if verify_source else None)
             for path in (source, target):
                 if _parts(path)[0] != ROOT:
                     mark_mutation(os.path.join(self.path, path))
             self.sync(dst)
             self.sync(src)
 
-    def remove_at(self, fd, name, *, directory=False):
-        require(_parts(name) == [name] and name in os.listdir(fd))
+    def remove_at(self, fd, name, *, directory=False, source_stat=None):
+        require(_parts(name) == [name])
+        exact = name in os.listdir(fd)
         self.check_parent(fd)
+        if source_stat is not None:
+            self.check_entry(fd, name, source_stat)
+        require(exact)
         remove = os.rmdir if directory else os.unlink
         if os.name == "nt":
             remove(os.path.join(fd, name))
@@ -728,9 +752,11 @@ class Storage:
     def remove(self, path, *, directory=False, verify_source=None):
         with self.parent(path) as (fd, name):
             self.check_root()
+            before = self.stat_at(fd, name) if verify_source else None
             if verify_source:
                 verify_source(fd, name)
-            self.remove_at(fd, name, directory=directory)
+                require(before is not None)
+            self.remove_at(fd, name, directory=directory, source_stat=before)
             if verify_source and _parts(path)[0] != ROOT:
                 mark_mutation(os.path.join(self.path, path))
             self.sync(fd)

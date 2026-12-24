@@ -162,14 +162,23 @@ def _publish(full_path, raw, *, create=False, verify=None):
                     store.check_root()
 
                     try:
+                        stage_info = store.stat_at(src, stage)
                         unchanged = matches_prepared(src, stage)
                     except (OSError, EditError):
                         unchanged = False
                     if not unchanged:
                         raise EditError("WRITE_STAGE_CHANGED", "Preserve the staged file and inspect the vault.")
 
+                    def recheck():
+                        try:
+                            store.check_entry(src, stage, stage_info)
+                        except (OSError, EditError):
+                            raise EditError("WRITE_STAGE_CHANGED", "Preserve the staged file and inspect the vault.") from None
+                        if before is not None:
+                            store.check_entry(dst, leaf, before)
+
                     try:
-                        store.move_at(src, stage, dst, leaf, replace=before is not None)
+                        store.move_at(src, stage, dst, leaf, replace=before is not None, verify=recheck)
                     except OSError:
                         remaining = store.stat_at(src, stage)
                         if remaining is not None and identity(remaining) == staged_id:
@@ -197,7 +206,7 @@ def _publish(full_path, raw, *, create=False, verify=None):
                                 and (not staged_complete or matches_prepared(src, stage))):
                             if os.name == "nt" and remaining.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
                                 os.chmod(os.path.join(src, stage), stat.S_IWRITE)
-                            store.remove_at(src, stage)
+                            store.remove_at(src, stage, source_stat=remaining)
                             store.sync(src)
 
 
