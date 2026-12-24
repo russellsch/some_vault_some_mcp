@@ -331,3 +331,35 @@ async def test_read_error_during_exact_search_marks_coverage_partial(setup, monk
             monkeypatch.setattr(shared_storage, "_directory_flags", read_flags)
             result = await call(user, "search", query="prior", mode="exact")
             assert result["partial"] and result["hits"][0]["path"] == "Inbox.md"
+
+
+@pytest.mark.asyncio
+async def test_mcp_split_restart_ownership_and_move(setup):
+    work, _, data, start = setup
+    source = work / "Project.md"
+    original = "".join(f"# Part {i}\n\nBody.\n\n" for i in range(4))
+    source.write_text(original)
+    data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
+    params = dict(path="Project.md", max_bytes=14)
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            plan = await call(user, "plan_note_split", **params)
+            assert plan["applicable"] and plan["undo_available"]
+            receipt = await call(user, "apply_note_split", **params, plan_id=plan["plan_id"],
+                                 expected_revision=plan["revision"])
+            assert receipt["state"] == "HUB_COMMITTED"
+    with pytest.raises(ValueError):
+        RootLock(work, shared=False)
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            split = {"split_id": receipt["split_id"]}
+            status = await call(user, "get_note_split_status", **split)
+            assert status["state"] == "HUB_COMMITTED"
+            await call(user, "undo_note_split", **split)
+            await call(user, "finalize_note_split", **split)
+            assert source.read_text() == original
+            (work / "Hidden.md").write_text("[[Project]]")
+            assert await call(user, "move_note", old_path="Project", new_path="Renamed") == {
+                "moved": True, "vault": "work"}
+            assert (work / "Hidden.md").read_text() == "[[Renamed]]"
+    RootLock(work, shared=False).close()

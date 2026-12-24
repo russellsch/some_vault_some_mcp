@@ -1,6 +1,7 @@
 import argparse
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -179,6 +180,7 @@ def test_network_credentials_and_strict_overrides(settings, monkeypatch):
     policy = configured(settings)
     assert policy.disabled_tools == {"get_note"}
     assert policy.path_validation["blocked_suffixes"] == [".bak"]
+    assert policy.blocked_suffixes == [".bak"]
     assert policy.discovery_exclusions == ["private"]
 
 
@@ -232,7 +234,7 @@ def test_daily_discovery_respects_configured_folder(settings):
     data["identities"]["bot"]["access"]["personal"] = [{"note": "Inbox.md", "allow": ["read", "create"]}]
     config = root / ".obsidian" / "daily-notes.json"
     config.parent.mkdir()
-    config.write_text('{"folder":"Daily"}')
+    config.write_text('{"folder":"Daily/"}')
     policy = configured(settings)
     assert not policy.permits_tool("bot", "personal", "get_daily_note")
     assert not policy.permits_tool("bot", "personal", "create_daily_note")
@@ -240,6 +242,11 @@ def test_daily_discovery_respects_configured_folder(settings):
     policy = configured(settings)
     assert policy.permits_tool("bot", "personal", "get_daily_note")
     assert policy.permits_tool("bot", "personal", "create_daily_note")
+    from some_vault_some_mcp.shared_tools import daily_target
+
+    assert daily_target(SimpleNamespace(root=str(root)), "1984-02-29")[:2] == (
+        "Daily/1984-02-29.md", "1984-02-29",
+    )
 
 
 def test_move_scope_needs_distinct_destination_and_authorized_audience(settings):
@@ -322,3 +329,69 @@ def test_shared_lock_path_cannot_overlap_any_vault_or_index(settings, monkeypatc
     monkeypatch.setenv("VAULT_LOCK_DIR", str(separate))
     configured(settings)
     assert not separate.exists()
+
+
+def test_strict_blocked_suffixes_take_precedence_and_env_is_loaded_once(settings, monkeypatch):
+    _, path = settings
+    monkeypatch.setenv("VAULT_BLOCKED_PATH_SUFFIXES", " .backup , .tmp ")
+    env_policy = configured(settings)
+    assert env_policy.blocked_suffixes == [".backup", ".tmp"]
+
+    override = path.with_name("overrides.yaml")
+    override.write_text("path_validation: {blocked_suffixes: [off]}")
+    monkeypatch.setenv("VAULT_MCP_OVERRIDES", str(override))
+    yaml_policy = configured(settings)
+    assert yaml_policy.path_validation["blocked_suffixes"] == ["off"]
+    assert yaml_policy.blocked_suffixes == ["off"]
+    monkeypatch.setenv("VAULT_BLOCKED_PATH_SUFFIXES", ".new")
+    assert env_policy.blocked_suffixes == [".backup", ".tmp"]
+    assert yaml_policy.blocked_suffixes == ["off"]
+
+
+@pytest.mark.parametrize("selector, allowed", [
+    ({"note": "Daily/1984/02/29.md"}, True),
+    ({"note": "Daily/1983/02/29.md"}, False),
+    ({"folder": "Daily/1984/02/"}, True),
+])
+def test_daily_custom_historical_grants_match_reachable_dates(settings, selector, allowed):
+    from some_vault_some_mcp.shared_tools import daily_target
+
+    data, _ = settings
+    data["identities"]["bot"]["access"]["personal"] = [
+        {**selector, "allow": ["read", "create"]},
+        {"note": "Daily/1984/02/01.md", "deny": ["*"]},
+    ]
+    policy = configured(settings)
+    root = Path(policy.vaults["personal"].path)
+    try:
+        shared_storage._root_details(root)
+    except (OSError, ValueError, AttributeError):
+        pytest.skip("Test filesystem provides no supported root identity")
+    shared_storage.enroll_root(policy, "personal")
+    config = root / ".obsidian" / "daily-notes.json"
+    config.parent.mkdir()
+    config.write_text('{"folder":"Daily/","format":"YYYY/MM/DD"}')
+    assert policy.permits_tool("bot", "personal", "get_daily_note") is allowed
+    assert policy.permits_tool("bot", "personal", "create_daily_note") is allowed
+    if allowed:
+        assert daily_target(SimpleNamespace(root=str(root)), "1984-02-29")[:2] == (
+            "Daily/1984/02/29.md", "1984/02/29",
+        )
+    else:
+        with pytest.raises(ValueError, match="Invalid date"):
+            daily_target(SimpleNamespace(root=str(root)), "1983-02-29")
+
+
+def test_daily_blocked_suffix_disables_create_only(settings, monkeypatch):
+    data, _ = settings
+    data["identities"]["bot"]["access"]["personal"] = [{"folder": "/", "allow": ["read", "create"]}]
+    monkeypatch.setenv("VAULT_BLOCKED_PATH_SUFFIXES", ".md")
+    policy = configured(settings)
+    try:
+        shared_storage._root_details(Path(policy.vaults["personal"].path))
+    except (OSError, ValueError, AttributeError):
+        pytest.skip("Test filesystem provides no supported root identity")
+    shared_storage.enroll_root(policy, "personal")
+
+    assert policy.permits_tool("bot", "personal", "get_daily_note")
+    assert not policy.permits_tool("bot", "personal", "create_daily_note")
