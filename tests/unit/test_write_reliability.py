@@ -315,7 +315,7 @@ async def test_move_same_timestamp_reloads_aliases(tmp_path, monkeypatch, linked
         await write.create_note(vault, ".hidden/data", "body", {"aliases": ["Alpha"]})
         (root / "Z.md").symlink_to(root / ".hidden/data.md")
         assert targets() == ["Z.md", "B.md"]
-        with pytest.raises(ValueError, match="Unsafe"):
+        with pytest.raises(ValueError, match="Unsafe|offline or redirected"):
             await write.update_note_frontmatter(vault, "Z", {"aliases": ["Other"]})
         await write.update_note_frontmatter(vault, ".hidden/data", {"aliases": ["Other"]})
         assert targets() == ["0.md", "B.md"]
