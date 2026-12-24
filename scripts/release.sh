@@ -33,8 +33,24 @@ if [[ "$PART" == publish ]]; then
     [[ "$(git rev-parse HEAD)" == "$SHA" ]] || { echo "main changed. Review the new commit."; exit 1; }
     TAG="$(uv run --no-sync python -c 'import tomllib; print("v"+tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
     GITHUB_REF_NAME="$TAG" uv run --no-sync python scripts/verify_release.py
-    git tag "$TAG" "$SHA"
-    git push origin "refs/tags/$TAG"
+    REF="refs/tags/$TAG"
+    check_tag_target() {
+        [[ "$(git rev-parse "$1^{commit}")" == "$SHA" ]] || {
+            echo "Tag $TAG points to a different commit. Refusing to move it." >&2
+            exit 1
+        }
+    }
+    if git show-ref --verify --quiet "$REF"; then
+        check_tag_target "$REF"
+    fi
+    REMOTE_TAG="$(git ls-remote --refs origin "$REF")"
+    if [[ -n "$REMOTE_TAG" ]]; then
+        git fetch --no-tags origin "$REF"
+        check_tag_target FETCH_HEAD
+    else
+        git show-ref --verify --quiet "$REF" || git tag "$TAG" "$SHA"
+        git push origin "$REF"
+    fi
     gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
     exit 0
 fi
