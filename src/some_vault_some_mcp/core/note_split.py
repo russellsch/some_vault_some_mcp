@@ -12,6 +12,7 @@ from pathlib import Path
 
 import yaml
 
+from .frontmatter import frontmatter_boundary
 from .note_source import EditError, NoteLimits, fits, read_snapshot, revision
 from .paths import EXCLUDED_DIRS, check_blocked_suffixes, ensure_md_extension, is_index_excluded
 from .privacy import classify, hidden
@@ -149,14 +150,76 @@ def _frontmatter(fields, newline):
             + b"---\n").replace(b"\n", newline)
 
 
+def _tag_field(fields):
+    return "tags" if "tags" in fields else next(
+        (name for name in fields if name.casefold() in {"tags", "tag"}), "tags")
+
+
 def _merge_tags(fields, names):
     if not names:
         return fields
-    key = next((name for name in fields if name.casefold() in {"tags", "tag"}), "tags")
+    key = _tag_field(fields)
     values = fields.get(key, [])
     if isinstance(values, str):
         values = [value.strip() for value in values.split(",")]
     return {**fields, key: [*values, *sorted(names)]}
+
+
+def _hub_frontmatter(prefix, fields, names, newline):
+    key = _tag_field(fields)
+    added = sorted(names)
+    merged = _merge_tags(fields, names)
+    bom = BOM_UTF8 if prefix.startswith(BOM_UTF8) else b""
+    text = prefix[len(bom):].decode()
+    if not text:
+        return bom + _frontmatter(merged, newline), merged
+
+    header, _ = frontmatter_boundary(text)
+    root = yaml.compose(header, Loader=yaml.SafeLoader)
+    tokens = list(yaml.scan(header))
+    eol = newline.decode()
+
+    def flow(values):
+        return yaml.safe_dump(values, allow_unicode=True, default_flow_style=True, width=float("inf")).strip()
+
+    # Splice the tag value without reserializing unrelated YAML or discarding comments.
+    if key not in fields:
+        if root and root.flow_style:
+            opening = next(token for token in tokens if isinstance(token, yaml.tokens.FlowMappingStartToken))
+            start = end = opening.end_mark.index
+            insertion = f"{key}: {flow(added)}, "
+        else:
+            opening = next((token for token in tokens
+                            if isinstance(token, yaml.tokens.BlockMappingStartToken)), None)
+            indent = " " * opening.start_mark.column if opening else ""
+            start = end = len(header)
+            insertion = f"{indent}{key}: {flow(added)}{eol}"
+    else:
+        key_node, value = next((k, v) for k, v in root.value if k.value == key)
+        start, end = value.start_mark.index, value.end_mark.index
+        if start < key_node.end_mark.index:
+            raise EditError("SPLIT_REFUSED", "The split cannot preserve frontmatter.")
+        if isinstance(value, yaml.ScalarNode):
+            if "\n" in header[start:end]:
+                raise EditError("SPLIT_REFUSED", "The split cannot preserve frontmatter.")
+            insertion = flow(merged[key])
+        else:
+            sequence = yaml.tokens.FlowSequenceStartToken if value.flow_style else yaml.tokens.BlockEntryToken
+            opening = next(token for token in tokens if start <= token.start_mark.index < end and
+                           isinstance(token, sequence))
+            merged[key] = added + fields[key]
+            if value.flow_style:
+                start = end = opening.end_mark.index
+                insertion = flow(added)[1:-1] + (", " if fields[key] else "")
+            else:
+                start = end = opening.start_mark.index
+                pad = eol + " " * opening.start_mark.column
+                insertion = pad.join(f"- {flow([name])[1:-1]}" for name in added) + pad
+    offset = text.index("\n") + 1
+    result = bom + (text[:offset + start] + insertion + text[offset + end:]).encode()
+    if metadata(result) != (len(result), merged):
+        raise EditError("SPLIT_REFUSED", "The split cannot preserve frontmatter.")
+    return result, merged
 
 
 def build_plan(config, path, max_bytes=None, *, shared=False, original=None, published=None,
@@ -257,8 +320,10 @@ def _build_plan(config, path, max_bytes=None, *, shared=False, original=None, pu
         raise EditError("STALE_PLAN", "The published paths differ from the plan.")
     hub_prefix = original[:start]
     if missing:
-        fields = _merge_tags(fields, missing)
-        hub_prefix = (BOM_UTF8 if hub_prefix.startswith(BOM_UTF8) else b"") + _frontmatter(fields, newline)
+        try:
+            hub_prefix, fields = _hub_frontmatter(hub_prefix, fields, missing, newline)
+        except (EditError, StopIteration, yaml.YAMLError, ValueError):
+            block("SPLIT_REFUSED")
     if hub_prefix.endswith(b"---"):
         hub_prefix += newline
     hub = _render_hub(path, hub_prefix, children, newline)

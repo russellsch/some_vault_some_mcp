@@ -20,6 +20,7 @@ pytestmark = pytest.mark.skipif(platform.system() != "Linux", reason="Linux spli
 NAMES = {key: key for key in (
     "plan_note_split", "apply_note_split", "get_note_split_status", "undo_note_split", "finalize_note_split"
 )}
+SOURCE_HEADER = b"---\nstatus: on  # Ask Zoe before release\n---\n"
 SOURCE = "# First\n\nA paragraph with #old and #new.\n\n# Second\n\nAnother paragraph.\n"
 
 
@@ -47,7 +48,8 @@ def apply_args(args, plan):
 
 async def test_inline_classification_is_propagated_and_authorized_undo_restores_bytes(tmp_path):
     source = tmp_path / "A.md"
-    original = b"\xef\xbb\xbf---\r\nTags: work, family\r\nstatus: current\r\n---\r\n" + (
+    status_line = b"status: on  # Ask Zoe before release\r\n"
+    original = b"\xef\xbb\xbf---\r\nTags: work, family  # Existing tags\r\n" + status_line + b"---\r\n" + (
         "# First\r\n\r\nCurrent notes (#Private/Medical).\r\n\r\n# Second\r\n\r\nMore notes.\r\n"
     ).encode()
     source.write_bytes(original)
@@ -73,6 +75,8 @@ async def test_inline_classification_is_propagated_and_authorized_undo_restores_
         recorded = Transaction(store, owner.config, receipt["split_id"]).load().d
     assert recorded["manifest"]["propagation"] == ["private/medical"]
     assert plan["plan_id"] != recorded["plan"]
+    assert source.read_bytes().startswith(b"\xef\xbb\xbf---\r\n")
+    assert b"  # Existing tags\r\n" + status_line in source.read_bytes()
     for path in status["paths"]:
         raw = (tmp_path / path).read_bytes()
         assert metadata(raw)[1]["Tags"] == ["work", "family", "private/medical"]
@@ -82,6 +86,34 @@ async def test_inline_classification_is_propagated_and_authorized_undo_restores_
     assert source.read_bytes() == original
     assert all(not (tmp_path / path).exists() for path in status["paths"][1:])
     assert (await mutate(owner, "finalize_note_split", status_args))["state"] == "FINALIZED"
+
+
+@pytest.mark.parametrize(("header", "preserved"), [
+    (b"---\n{status: ON, tags: [work, family]} # preserved\n---\n",
+     b"{status: ON, tags: [private, work, family]} # preserved"),
+    (b"---\nstatus: True\ntags:\n  - work # preserved\n  - family\n---\n",
+     b"status: True\ntags:\n  - private\n  - work # preserved\n  - family"),
+    (b"---\ntags:\n- work # preserved\n- family\nstatus: True\n---\n",
+     b"tags:\n- private\n- work # preserved\n- family\nstatus: True"),
+    (b"---\n  status: ON # keep indentation\n---\n",
+     b"  status: ON # keep indentation\n  tags: [private]"),
+    (b"---\nstatus: ON # already classified\ntags: [work, private]\n---\n",
+     b"---\nstatus: ON # already classified\ntags: [work, private]\n---\n"),
+])
+def test_hub_keeps_yaml_spelling_whitespace_and_comments(tmp_path, header, preserved):
+    source = tmp_path / "A.md"
+    source.write_bytes(header + b"Inline #private.\n")
+    plan = build_plan(view(tmp_path).config, source.name, shared=True)
+    assert not plan.blockers
+    assert preserved in plan.hub
+    assert classify(plan.hub, frozenset({"private"})) == {"private"}
+
+
+def test_tag_merge_refuses_to_change_aliased_unrelated_metadata(tmp_path):
+    source = tmp_path / "A.md"
+    source.write_bytes(b"---\ntags: &shared [work]\nstatus: *shared\n---\nInline #private.\n")
+    plan = build_plan(view(tmp_path).config, source.name, shared=True)
+    assert plan.blockers == ["SPLIT_REFUSED"]
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -149,7 +181,8 @@ async def test_hidden_findings_preserve_plan_and_cursor_until_a_blocker(tmp_path
 @pytest.mark.parametrize("prior", [frozenset(), frozenset({"old"})])
 async def test_restart_uses_recorded_renderer_after_handoff(tmp_path, monkeypatch, prior):
     source = tmp_path / "A.md"
-    source.write_text(SOURCE)
+    original = SOURCE_HEADER + SOURCE.encode()
+    source.write_bytes(original)
     owner = view(tmp_path, protected=prior)
     args = {"path": source.name, "max_bytes": 43}
     plan = await mutate(owner, "plan_note_split", args)
@@ -170,6 +203,7 @@ async def test_restart_uses_recorded_renderer_after_handoff(tmp_path, monkeypatc
     after = view(tmp_path, protected=frozenset({"new"}), excluded=frozenset({"new"}))
     recover_note_splits(after.config, "work")
     assert source.read_bytes() == private.hub
+    assert SOURCE_HEADER.splitlines()[1] in source.read_bytes()
     assert {path: (tmp_path / path).read_bytes() for path in private.children} == private.children
     hidden, visible = private.children
     assert not after.visible(hidden)
@@ -184,4 +218,4 @@ async def test_restart_uses_recorded_renderer_after_handoff(tmp_path, monkeypatc
     with pytest.raises(EditError) as error:
         await mutate(after, "finalize_note_split", {"split_id": split_id.name})
     assert error.value.code == "NOT_FOUND"
-    assert (split_id / "backup").read_bytes() == SOURCE.encode()
+    assert (split_id / "backup").read_bytes() == original
