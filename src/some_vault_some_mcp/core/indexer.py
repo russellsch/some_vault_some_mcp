@@ -748,7 +748,8 @@ def _scan_for_index(vault_path, shared_config, verify_root):
     _verify_index_root(verify_root)
     scan = (_scan_vault_complete(vault_path, excluded_dirs=shared_config.excluded_dirs)
             if shared_config is not None else _scan_vault_complete(vault_path))
-    if not scan.complete and (shared_config is None or "" in scan.uncertain_prefixes):
+    # Filtered single-vault indexes track coverage but still require complete enumeration.
+    if not scan.complete and (shared_config is None or shared_config.excluded_tags or "" in scan.uncertain_prefixes):
         raise RuntimeError("Vault scan incomplete: " + "; ".join(scan.errors))
     return scan
 

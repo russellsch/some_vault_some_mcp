@@ -26,6 +26,7 @@ async def check_edits(client, note):
     assert json.loads(await refuse(client, "edit_note", **args))["code"] == "INVALID_ARGUMENT"
     stale = await refuse(client, "edit_note", **args, expected_revision=outline["revision"])
     assert json.loads(stale)["code"] == "STALE_REVISION"
+    assert json.loads(stale)["current_revision"] == revision(reordered)
     assert note.read_bytes() == reordered
     await call(client, "edit_note", **args, expected_revision=revision(reordered))
     assert note.read_bytes() == b"# B\nx\n# A\ny\n"
@@ -135,3 +136,62 @@ def test_filtered_server_refuses_index_uri_before_open(tmp_path):
     with pytest.raises(SystemExit, match="local filesystem path"):
         cli._serve_legacy(SimpleNamespace(), config)
     assert not index.exists()
+
+
+def test_index_refuses_another_spelling_of_same_vault(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    vault = tmp_path / "Vault"
+    alias = tmp_path / "vault"
+    vault.mkdir()
+    original = Path.samefile
+
+    def samefile(path, other):
+        return path == alias and other == vault or original(path, other)
+
+    monkeypatch.setattr(Path, "samefile", samefile)
+    cfg = VaultMcpConfig(vault_path=str(vault), db_path=str(alias / "index"), excluded_tags=PRIVATE)
+    with pytest.raises(ValueError, match="outside"):
+        server.build_server(cfg, None)
+    assert not (alias / "index").exists()
+
+
+@pytest.mark.asyncio
+async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch):
+    from some_vault_some_mcp.shared_view import View
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "Open.md").write_text("[[Changed]]")
+    changed = root / "Changed.md"
+    paths = View.paths
+
+    def retag(view, *args, **kwargs):
+        for rel in paths(view, *args, **kwargs):
+            if rel == changed.name:
+                changed.write_text("#private")
+            yield rel
+
+    monkeypatch.setattr(View, "paths", retag)
+    async with legacy(root) as client:
+        changed.write_text("public")
+        listing = await call(client, "list_notes")
+        assert listing["total"] == 1 and listing["notes"][0]["path"] == "Open.md"
+        changed.write_text("public")
+        graph = await call(client, "get_outlinks", path="Open")
+        assert graph["broken"][0]["target"] == "Changed"
+
+
+@pytest.mark.asyncio
+async def test_filtered_canvas_read_defaults_to_summary(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    detail = "a" * 100 + "tail"
+    node = dict(id="n", type="text", text=detail, x=0, y=0, width=100, height=100)
+    (root / "Board.canvas").write_text(json.dumps(dict(nodes=[node], edges=[])))
+    async with legacy(root) as client:
+        result = await client.call_tool_mcp("read_canvas", {"path": "Board"})
+        assert not result.is_error
+        summary = result.content[0].text
+        assert "Nodes: 1 | Edges: 0" in summary and "tail" not in summary
+        assert (await call(client, "read_canvas", path="Board", node_id="n"))["node"]["text"] == detail

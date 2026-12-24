@@ -246,10 +246,13 @@ def test_every_scanned_file_failure_aborts_publication(tmp_path, monkeypatch):
     assert _read_manifest(str(db_path)) == before
 
 
-def test_incomplete_directory_enumeration_aborts_without_deletions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("filtered", [False, True])
+def test_incomplete_directory_enumeration_aborts_without_deletions(tmp_path, monkeypatch, filtered):
+    from some_vault_some_mcp.config import VaultMcpConfig
     vault = _vault(tmp_path, **{"ok.md": "# OK", "locked/hidden.md": "# Hidden"})
     db_path = tmp_path / "db.lance"
-    full_index(str(vault), str(db_path), MockProvider())
+    config = VaultMcpConfig(vault_path=str(vault), excluded_tags=frozenset({"private"})) if filtered else None
+    full_index(str(vault), str(db_path), MockProvider(), shared_config=config)
     before = _read_manifest(str(db_path))
 
     real_scandir = os.scandir
@@ -261,7 +264,7 @@ def test_incomplete_directory_enumeration_aborts_without_deletions(tmp_path, mon
 
     monkeypatch.setattr(os, "scandir", fail_locked)
     with pytest.raises(RuntimeError, match="scan incomplete"):
-        full_index(str(vault), str(db_path), MockProvider())
+        full_index(str(vault), str(db_path), MockProvider(), shared_config=config)
     assert _read_manifest(str(db_path)) == before
 
 

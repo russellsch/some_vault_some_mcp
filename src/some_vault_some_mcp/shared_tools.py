@@ -9,7 +9,7 @@ from pathlib import Path
 from anyio import to_thread
 
 from .core.atomic_write import write_guard, write_root
-from .core.canvas import find_edge, find_node, parse_canvas
+from .core.canvas import canvas_summary, find_edge, find_node, parse_canvas
 from .core.frontmatter import extract_all_tags, parse_frontmatter
 from .core.note_navigation import find_in_note
 from .core.note_pages import page, parse_cursor
@@ -90,7 +90,10 @@ def _values(value):
 def _entry(ctx, rel, args):
     result = {"path": rel, "type": "markdown"}
     prop, wanted = args.get("frontmatter_property"), args.get("frontmatter_value")
-    if not ctx.visible(rel):
+    actions = ctx.actions(rel)
+    if "discover" not in actions:
+        return None
+    if "read" not in actions:
         if prop is not None or any(args.get(k) for k in ("tags", "projects", "status", "area")):
             return None
         return result
@@ -163,23 +166,33 @@ def browse(ctx, name, args, uri):
         node, edge = args.get("node_id"), args.get("edge_id")
         if node is not None and edge is not None:
             raise ValueError("INVALID_ARGUMENT")
+        scope = [name, rel, node, edge]
+        if ctx.legacy and node is None and edge is None:
+            report = canvas_summary(data, args["path"])
+            result = text_page(report, args.get("cursor"), ctx.budget, scope)
+            return report if result == report else json.loads(result)
         item = find_node(data, node) if node is not None else find_edge(data, edge) if edge is not None else data
         if item is None:
             raise ValueError("NOT_FOUND")
         key = "node" if node is not None else "edge" if edge is not None else "canvas"
         report = json_text({key: item.model_dump(mode="json", by_alias=True, exclude_none=True)})
-        return json.loads(text_page(report, args.get("cursor"), ctx.budget, [name, rel, node, edge]))
+        return json.loads(text_page(report, args.get("cursor"), ctx.budget, scope))
     if name in GRAPH:
-        paths = list(ctx.paths(action="discover"))
+        candidates = set(ctx.paths(action="discover"))
         if "path" in args:
             rel = ctx.resolve(args["path"])
             args["path"] = rel
-            if rel not in paths:
-                paths.append(rel)
-        paths.sort()
+            candidates.add(rel)
+        paths = []
         contents = {}
-        for rel in paths:
-            if ctx.visible(rel):
+        for rel in sorted(candidates):
+            actions = ctx.actions(rel)
+            if "discover" not in actions:
+                if rel == args.get("path"):
+                    raise ValueError("NOT_FOUND")
+                continue
+            paths.append(rel)
+            if "read" in actions:
                 try:
                     contents[rel] = ctx.read(rel).decode().replace("\r\n", "\n").replace("\r", "\n")
                 except (OSError, UnicodeError):
@@ -263,7 +276,8 @@ async def write_file(ctx, name, args):
                     raise ValueError("INVALID_ARGUMENT")
                 expected = revision(before)
                 if args.get("expected_revision") not in (None, expected):
-                    raise ValueError("STALE_REVISION")
+                    return {"kind": "error", "code": "STALE_REVISION", "message": "The note changed.",
+                            "current_revision": expected}
                 args["expected_revision"] = expected
             return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits,
                                              protected_tags=ctx.config.protected_tags)

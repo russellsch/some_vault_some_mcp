@@ -1,8 +1,13 @@
+import argparse
+import json
+from pathlib import Path
+
 import pytest
 import yaml
 
+from some_vault_some_mcp import shared_storage
 from some_vault_some_mcp.config import VaultMcpConfig, load_config
-from some_vault_some_mcp.shared_policy import load_shared
+from some_vault_some_mcp.shared_policy import configure_operator_commands, load_shared
 
 
 @pytest.fixture
@@ -70,6 +75,48 @@ def test_shared_privacy_combines_scopes_across_grants(shared_file):
     assert policy.protected("personal") == {"secret", "medical", "private", "finance", "café"}
     assert policy.protected("work") == {"secret", "private", "finance", "café"}
     assert "edit" in policy.actions("local", "personal", "Inbox.md")
+
+
+def test_access_explain_checks_live_privacy(shared_file, monkeypatch, capsys):
+    settings, config_path = shared_file
+    settings["identities"]["assistant"]["privacy"] = {"excluded_tags": ["private"]}
+    root = Path(settings["vaults"]["personal"]["path"])
+    root.mkdir()
+    note = root / "Inbox.md"
+    load(shared_file)
+    monkeypatch.setenv("VAULT_CONFIG", str(config_path))
+    monkeypatch.setattr(shared_storage, "verify_root", lambda policy, vault: False)
+    parser = argparse.ArgumentParser()
+    configure_operator_commands(parser.add_subparsers(dest="command"))
+
+    def explain(identity="assistant"):
+        args = parser.parse_args(["access", "explain", "--identity", identity,
+                                  "--vault", "personal", "--path", "Inbox.md"])
+        args.func(args)
+        output = capsys.readouterr().out
+        assert "private/medical" not in output
+        assert "private body" not in output
+        return json.loads(output)
+
+    grants = ["discover", "edit", "read"]
+    report = explain()
+    assert (report["actions"], report["privacy"]) == ([], "unavailable")
+    monkeypatch.setattr(shared_storage, "verify_root", lambda policy, vault: True)
+    report = explain()
+    assert (report["actions"], report["privacy"]) == (grants, "prospective")
+    note.write_text("Public body", encoding="utf-8")
+    report = explain()
+    assert (report["actions"], report["privacy"]) == (grants, "visible")
+    note.write_text("private body #private/medical", encoding="utf-8")
+    report = explain()
+    assert (report["actions"], report["privacy"]) == ([], "excluded")
+    assert report["trace"][0]["actions"] == grants
+    report = explain("local")
+    assert report["actions"] == grants
+    assert "privacy" not in report
+    note.write_bytes(b"\xff")
+    report = explain()
+    assert (report["actions"], report["privacy"]) == ([], "indeterminate")
 
 
 @pytest.mark.parametrize("privacy", [

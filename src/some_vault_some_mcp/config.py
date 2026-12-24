@@ -66,14 +66,25 @@ class VaultMcpConfig:
 
     def private_index_path(self) -> str:
         from urllib.parse import urlsplit
+        from .shared_storage import validate_layout
 
         # LanceDB accepts URIs, but generation manifests use local filesystem paths.
         raw = Path(self.db_path)
         if not self.db_path or (not raw.drive and urlsplit(str(self.db_path)).scheme):
             raise ValueError("Set LANCE_DB_PATH to a local filesystem path outside the vault")
         path = raw.expanduser().resolve()
-        if path.is_relative_to(Path(self.vault_path).resolve()):
-            raise ValueError("Set LANCE_DB_PATH outside the vault when VAULT_EXCLUDED_TAGS is enabled")
+        root = Path(self.vault_path).resolve(strict=True)
+        # Resolve mount aliases as well as filesystem-specific case and Unicode aliases.
+        try:
+            validate_layout(str(path), [str(root)])
+            for parent in (path, *path.parents):
+                try:
+                    if parent.samefile(root):
+                        raise ValueError("Overlapping directories")
+                except FileNotFoundError:
+                    continue
+        except ValueError as exc:
+            raise ValueError("Set LANCE_DB_PATH outside the vault when VAULT_EXCLUDED_TAGS is enabled") from exc
         return str(path)
 
     def __post_init__(self):

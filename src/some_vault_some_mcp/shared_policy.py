@@ -442,8 +442,48 @@ class Policy:
                 "implications": implications,
                 "actions": sorted(actions),
             })
-        return {"identity": identity_id, "vault": vault_id, "path": rel_path,
-                "actions": sorted(self.actions(identity_id, vault_id, rel_path)), "trace": trace}
+        actions = self.actions(identity_id, vault_id, rel_path)
+        report = {"identity": identity_id, "vault": vault_id, "path": rel_path,
+                  "actions": sorted(actions), "trace": trace}
+        excluded = self.exclusions(identity_id, vault_id)
+        if actions and excluded and rel_path.lower().endswith(".md"):
+            privacy = self._explain_privacy(vault_id, rel_path, excluded)
+            report["privacy"] = privacy
+            if privacy not in {"visible", "prospective"}:
+                report["actions"] = []
+        return report
+
+    def _explain_privacy(self, vault_id: str, rel_path: str, excluded: frozenset[str]) -> str:
+        from .config import load_config
+        from .core.note_source import EditError
+        from .core.privacy import classify, hidden
+        from .shared_runtime import checked_path, read_bytes
+
+        root = self.vaults[vault_id].path
+        try:
+            claim = os.stat(root, follow_symlinks=False)
+        except OSError:
+            return "unavailable"
+        if not shared_storage.verify_root(self, vault_id):
+            return "unavailable"
+
+        config = load_config()
+        config.vault_path = root
+        config.root_identity = claim
+        try:
+            path = checked_path(config, rel_path, prospective=True, managed=True)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                if not os.path.samestat(claim, os.stat(root, follow_symlinks=False)):
+                    return "unavailable"
+                return "prospective"
+            tags = classify(read_bytes(config, rel_path), self.protected(vault_id))
+        except (OSError, ValueError, EditError):
+            return "indeterminate"
+        if tags is None:
+            return "indeterminate"
+        return "excluded" if hidden(tags, excluded) else "visible"
 
 
 class _StrictLoader(yaml.SafeLoader):
