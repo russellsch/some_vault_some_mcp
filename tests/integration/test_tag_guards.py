@@ -157,7 +157,8 @@ def test_index_refuses_another_spelling_of_same_vault(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch):
+@pytest.mark.parametrize("final_read", [False, True])
+async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch, final_read):
     from some_vault_some_mcp.shared_view import View
 
     root = tmp_path / "vault"
@@ -172,14 +173,28 @@ async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch):
                 changed.write_text("#private")
             yield rel
 
-    monkeypatch.setattr(View, "paths", retag)
+    read = View.read
+
+    def retag_before_read(view, rel):
+        if rel == changed.name:
+            changed.write_text("#private")
+        return read(view, rel)
+
+    if final_read:
+        monkeypatch.setattr(View, "read", retag_before_read)
+    else:
+        monkeypatch.setattr(View, "paths", retag)
     async with legacy(root) as client:
         changed.write_text("public")
         listing = await call(client, "list_notes")
         assert listing["total"] == 1 and listing["notes"][0]["path"] == "Open.md"
         changed.write_text("public")
+        assert (await call(client, "get_tags"))["total"] == 0
+        changed.write_text("public")
         graph = await call(client, "get_outlinks", path="Open")
         assert graph["broken"][0]["target"] == "Changed"
+        changed.write_text("public")
+        assert "NOT_FOUND" in await refuse(client, "get_outlinks", path="Changed")
 
 
 @pytest.mark.asyncio
@@ -195,3 +210,27 @@ async def test_filtered_canvas_read_defaults_to_summary(tmp_path):
         summary = result.content[0].text
         assert "Nodes: 1 | Edges: 0" in summary and "tail" not in summary
         assert (await call(client, "read_canvas", path="Board", node_id="n"))["node"]["text"] == detail
+
+
+def test_missing_scan_entries_do_not_change_filtered_search_coverage(setup, monkeypatch):
+    import threading
+    from some_vault_some_mcp import shared_search
+    from some_vault_some_mcp.shared_runtime import Runtime
+    from some_vault_some_mcp.shared_view import View
+
+    root, _, data, start = setup
+    data["privacy"] = {"excluded_tags": ["private"]}
+    scan = indexer.VaultScan(skipped={"Gone.md", "Inbox.md"}, uncertain_prefixes={"Folder"})
+    monkeypatch.setattr(shared_search, "_scan_vault_complete", lambda *a, **kw: scan)
+    filters = shared_search._Filters("", frozenset(), True)
+    config = VaultMcpConfig(vault_path=str(root), excluded_tags=PRIVATE, protected_tags=PRIVATE)
+    local = Runtime(None, "local", config, None, True)
+    try:
+        with start() as service:
+            for runtime in (local, service.runtimes["work"]):
+                view = View(runtime, "user", {})
+                _, uncertain, skipped = filters.inventory(view, threading.Event())
+                assert skipped == {"Inbox.md"}
+                assert uncertain == {"Folder"}
+    finally:
+        local.close()

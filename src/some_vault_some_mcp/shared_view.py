@@ -96,6 +96,15 @@ class View:
         self.check_visible(rel, raw)
         return raw
 
+    def read_sibling(self, rel):
+        """Omit a note that became hidden between enumeration and the final read."""
+        try:
+            return self.read(rel)
+        except ValueError as exc:
+            if self.excluded_tags and str(exc) == "NOT_FOUND":
+                return None
+            raise
+
     def listed(self, rel):
         return not is_index_excluded(rel, self.config.excluded_dirs)
 

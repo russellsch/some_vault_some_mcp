@@ -122,6 +122,8 @@ class _Filters:
             raise _Unavailable("unreadable")
         uncertain = {prefix for prefix in scan.uncertain_prefixes if self.prefix(ctx, prefix)}
         skipped = {path for path in scan.skipped if path.lower().endswith(".md") and self.file(ctx, path)}
+        if getattr(ctx, "excluded_tags", None):
+            skipped = {path for path in skipped if ctx.read_sibling(path) is not None}
         return sorted(scan.files), uncertain, skipped
 
     def live(self, ctx, path):

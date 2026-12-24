@@ -97,7 +97,10 @@ def _entry(ctx, rel, args):
         if prop is not None or any(args.get(k) for k in ("tags", "projects", "status", "area")):
             return None
         return result
-    text = ctx.read(rel).decode()
+    raw = ctx.read_sibling(rel)
+    if raw is None:
+        return None
+    text = raw.decode()
     fm, _ = parse_frontmatter(text)
     tags = sorted(extract_all_tags(text))
     if prop is not None:
@@ -136,7 +139,9 @@ def browse(ctx, name, args, uri):
         counts = Counter()
         for rel in ctx.paths():
             try:
-                counts.update(set(extract_all_tags(ctx.read(rel).decode())))
+                raw = ctx.read_sibling(rel)
+                if raw is not None:
+                    counts.update(set(extract_all_tags(raw.decode())))
             except (OSError, UnicodeError):
                 partial = True
         tags = sorted(counts, key=lambda t: (0 if args.get("sort_by") == "name" else -counts[t], t))
@@ -191,14 +196,17 @@ def browse(ctx, name, args, uri):
                 if rel == args.get("path"):
                     raise ValueError("NOT_FOUND")
                 continue
-            paths.append(rel)
             if "read" in actions:
                 try:
-                    contents[rel] = ctx.read(rel).decode().replace("\r\n", "\n").replace("\r", "\n")
+                    raw = ctx.read(rel) if rel == args.get("path") else ctx.read_sibling(rel)
+                    if raw is None:
+                        continue
+                    contents[rel] = raw.decode().replace("\r\n", "\n").replace("\r", "\n")
                 except (OSError, UnicodeError):
                     if rel == args.get("path"):
                         raise ValueError("LIMIT_EXCEEDED") from None
                     partial = True
+            paths.append(rel)
         result = getattr(links, name)((paths, contents), **args)
         if isinstance(result, list):
             return _bounded(ctx, "results", result, partial=partial)
