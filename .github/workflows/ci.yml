@@ -35,8 +35,8 @@ jobs:
       - name: Exercise case-sensitive APFS
         if: runner.os == 'macOS'
         run: |
-          hdiutil create -size 1g -type SPARSE -fs APFSX -volname NativeNotes "$RUNNER_TEMP/notes"
-          hdiutil attach "$RUNNER_TEMP/notes.sparseimage"
+          hdiutil create -size 1g -type SPARSE -fs 'Case-sensitive APFS' -volname NativeNotes "$RUNNER_TEMP/notes"
+          hdiutil attach -owners on "$RUNNER_TEMP/notes.sparseimage"
           trap 'hdiutil detach /Volumes/NativeNotes' EXIT
           TMPDIR=/Volumes/NativeNotes uv run --no-sync python scripts/native_checks.py --case-sensitive
       - name: Exercise Docker
