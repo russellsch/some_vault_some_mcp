@@ -1076,6 +1076,38 @@ def cleanup_inactive_generations(db_path: str) -> None:
             _cleanup_inactive_generations_unlocked(db_path, db)
 
 
+def get_shared_index_status(config, provider) -> dict:
+    from ..shared_runtime import read_bytes
+
+    with shared_generation_reader(config.db_path, provider) as (table, _, coverage):
+        if table is None:
+            return {"search": "unavailable"}
+        chunks = table.count_rows()
+
+    files = coverage["files"]
+    scan = _scan_vault_complete(config.vault_path, excluded_dirs=config.excluded_dirs)
+    uncertain = set(coverage["uncertain_prefixes"]) | scan.uncertain_prefixes
+    missing = (set(files) | set(coverage["pending"])) - scan.files.keys()
+    pending = missing | {path for path in scan.skipped if path.lower().endswith(".md")}
+    for path in scan.files:
+        if under_uncertain(path, uncertain):
+            continue
+        previous = files.get(path)
+        if previous is not None:
+            try:
+                if hashlib.sha256(read_bytes(config, path)).hexdigest() == previous[0]:
+                    continue
+            except (OSError, ValueError):
+                pass
+        pending.add(path)
+
+    # A failed enumeration represents an unknown number of files in that region.
+    uncertain_roots = {prefix for prefix in uncertain if not under_uncertain(prefix, uncertain - {prefix})}
+    pending_count = len(uncertain_roots) + sum(not under_uncertain(path, uncertain_roots) for path in pending)
+    return {"search": "ready", "files": len(files), "chunks": chunks, "pending": pending_count,
+            "degraded": _get_runtime_state(config.db_path).serving_degraded}
+
+
 def get_index_status(vault_path: str, db_path: str, provider_dims: int | None = None) -> dict:
     with active_table_reader(db_path, provider_dims) as (_, table, _, degraded):
         indexed = _indexed_hashes(table) if table is not None else {}

@@ -9,7 +9,7 @@ import pytest
 
 from some_vault_some_mcp import shared_search
 from some_vault_some_mcp.config import VaultMcpConfig
-from some_vault_some_mcp.core import indexer
+from some_vault_some_mcp.core import indexer, paths
 from some_vault_some_mcp.core.note_source import fits
 
 
@@ -149,6 +149,33 @@ async def test_current_coverage_is_reader_scoped_and_records_empty_files(tmp_pat
     assert [hit["path"] for hit in (await find([a], mode="exact", tags=["new"]))["hits"]] == ["search.md"]
 
 
+def test_index_diagnostics_uses_shared_exclusions_and_generation_coverage(tmp_path, monkeypatch):
+    provider = Provider()
+    view = View(tmp_path, "diagnostics", provider)
+    view.config.excluded_dirs = ["skip-shared"]
+    monkeypatch.setattr(paths, "_extra_excluded", frozenset({"skip-legacy"}))
+    view.write("skip-shared/excluded.md", "apple excluded")
+    view.write("skip-legacy/included.md", "apple included")
+    view.write("empty.md", "---\ntitle: empty\n---\n")
+    view.index()
+
+    def status():
+        return indexer.get_shared_index_status(view.config, provider)
+
+    assert status() == {"search": "ready", "files": 2, "chunks": 1, "pending": 0, "degraded": False}
+
+    view.write("empty.md", "---\ntitle: changed\n---\n")
+    view.write("fresh.md", "apple fresh")
+    view.write("invalid.md", "apple underflows")
+    view.index(incremental=True, single_file="invalid.md")
+    assert status() == {"search": "ready", "files": 2, "chunks": 1, "pending": 3, "degraded": False}
+
+    (view.root / "skip-legacy/included.md").unlink()
+    assert status()["pending"] == 4
+    view.index(incremental=True)
+    assert status() == {"search": "ready", "files": 2, "chunks": 1, "pending": 1, "degraded": False}
+
+
 @pytest.mark.asyncio
 async def test_failed_subtree_retains_rows_and_marks_only_eligible_readers(tmp_path, monkeypatch):
     provider = Provider()
@@ -177,16 +204,21 @@ async def test_failed_subtree_retains_rows_and_marks_only_eligible_readers(tmp_p
     with indexer.shared_generation_reader(a.config.db_path, provider) as (table, _, coverage):
         assert table.count_rows() == 2
         assert coverage["uncertain_prefixes"] == ["private"]
+    assert indexer.get_shared_index_status(a.config, provider)["pending"] == 1
     for mode in ("exact", "hybrid"):
         visible = await find([a], mode=mode)
         assert visible["partial"] and [hit["path"] for hit in visible["hits"]] == ["public.md"]
         a.private = False
         assert not (await find([a], mode=mode))["partial"]
         a.private = True
+    a.write("public.md", "apple ahead of the index")
+    assert indexer.get_shared_index_status(a.config, provider)["pending"] == 2
     locked = False
     assert (await find([a]))["partial"]
+    assert indexer.get_shared_index_status(a.config, provider)["pending"] == 2
     a.index(incremental=True)
     assert not (await find([a]))["partial"]
+    assert indexer.get_shared_index_status(a.config, provider)["pending"] == 0
 
 
 @pytest.mark.asyncio

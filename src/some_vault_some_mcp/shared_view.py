@@ -15,11 +15,15 @@ class View:
         self.policy, self.vault, self.identity = runtime.policy, runtime.vault, identity
         self.config, self.features = runtime.config, runtime.features
         self.root = self.config.vault_path
-        self.state_dir, self.provider, self.gate = runtime.state_dir, runtime.provider, runtime.gate
+        self.state_dir, self.provider = runtime.state_dir, runtime.provider
         self.names = {k: v for k, v in names.items() if self.permits(k)}
         self.budget = self.config.max_read_response_bytes
         self.limits = NoteLimits(self.budget, self.config.max_source_bytes)
         self.overhead = wire_size(json_text({"vault": self.vault})) - wire_size("{}") + 1
+
+    @property
+    def gate(self):
+        return self.runtime.gate
 
     @property
     def case_sensitive(self):

@@ -9,6 +9,8 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
+from anyio import CapacityLimiter, to_thread
+
 from .core.paths import EXCLUDED_DIRS
 from .server import IndexGate
 
@@ -81,7 +83,7 @@ def checked_path(config, rel, *, prospective=False, managed=False):
     from .shared_storage import path_is_safe
     logical_path(rel)
     root = Path(config.vault_path)
-    if not path_is_safe(root, rel, prospective=prospective, allow_hardlinks=managed):
+    if not path_is_safe(root, rel, prospective=prospective, allow_hardlinks=managed, raise_io=True):
         raise ValueError("NOT_FOUND")
     path = root / rel
     try:
@@ -130,6 +132,8 @@ class Runtime:
         self.lock = None
         self.gate = IndexGate()
         self.mutations = asyncio.Lock()
+        # A blocked drive must not consume the worker pool serving other vaults.
+        self.io_limit = CapacityLimiter(1)
         self.index_lock = threading.Lock()
         self.watcher = self.worker = None
         self.ready = False
@@ -137,15 +141,25 @@ class Runtime:
 
     def valid(self):
         from .shared_storage import verify_root
-        return self.lock is not None and not self.offline and verify_root(self.policy, self.vault)
+        if self.lock is None or self.offline:
+            return False
+        if not verify_root(self.policy, self.vault):
+            self.ready = False
+            self.gate.set_failed("Storage disconnected")
+            return False
+        return self.ready
+
+    async def io(self, function, *args):
+        return await to_thread.run_sync(function, *args, limiter=self.io_limit)
 
     def activate(self, *, force=False):
         from .shared_storage import verify_root
         from .shared_mutations import needs_recovery, recover_shared, outstanding
         if not verify_root(self.policy, self.vault):
             return
-        self.lock = RootLock(self.config.vault_path, shared=True, state_dir=self.state_dir)
-        if not self.valid():
+        if self.lock is None:
+            self.lock = RootLock(self.config.vault_path, shared=True, state_dir=self.state_dir)
+        if not verify_root(self.policy, self.vault):
             raise ValueError("VAULT_NOT_AVAILABLE")
         if self.navigation_only:
             if needs_recovery(self.config, self.state_dir, self.vault):
@@ -197,12 +211,18 @@ class Runtime:
         finally:
             self.index_lock.release()
 
-    def close(self):
-        self.ready = False
+    def stop_index(self):
         if self.worker:
             self.worker.join()
-        if self.watcher:
-            self.watcher.stop()
+            self.worker = None
+        with self.index_lock:
+            if self.watcher:
+                self.watcher.stop()
+                self.watcher = None
+
+    def close(self):
+        self.ready = False
+        self.stop_index()
         if self.lock:
             self.lock.close()
             self.lock = None
@@ -212,6 +232,9 @@ class Runtime:
         if self.ready or self.offline:
             return
         try:
+            if self.lock:
+                self.stop_index()
+                self.gate = IndexGate()
             self.activate(force=force)
         except Exception:
             log.exception("Vault unavailable: %s", self.vault)
@@ -220,13 +243,14 @@ class Runtime:
 
     async def reconnect(self):
         if not self.ready and not self.offline:
-            from anyio import to_thread
             async with self.mutations:
-                await to_thread.run_sync(self.connect)
+                await self.io(self.connect)
 
 
 class Service:
     def __init__(self, policy, base, provider=None, *, navigation_only=False, force=False):
+        base = replace(base, excluded_dirs=policy.discovery_exclusions,
+                       blocked_path_suffixes=policy.blocked_suffixes)
         self.policy, self.config = policy, base
         self.navigation_only = navigation_only
         self.runtimes = {v: Runtime(policy, v, base, provider, navigation_only) for v in policy.vaults}

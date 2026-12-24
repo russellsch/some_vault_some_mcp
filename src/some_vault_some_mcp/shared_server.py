@@ -47,7 +47,7 @@ class Gateway:
             raise ValueError("INVALID_CURSOR")
         return self.cursors[token][1]
 
-    def inventory(self, cursor):
+    async def inventory(self, cursor):
         try:
             default = self.policy.resolve(self.identity, None)
         except ValueError:
@@ -62,7 +62,8 @@ class Gateway:
             view = self.views[v]
             enabled = {feature for key in view.names if key in _REQUIREMENTS
                        if (feature := _REQUIREMENTS[key][0])}
-            available = view.available
+            await view.runtime.reconnect()
+            available = await view.runtime.io(view.runtime.valid)
             entry = dict(vault=v, default=default == v, available=available)
             if "search" in view.names or "vault_index_status" in view.names:
                 ranked = view.features["semantic_search"]
@@ -87,9 +88,7 @@ class Gateway:
     async def run(self, name, params, uri=None):
         args = params.copy()
         if name == "list_vaults":
-            for view in self.views.values():
-                await view.runtime.reconnect()
-            return self.inventory(args.get("cursor"))
+            return await self.inventory(args.get("cursor"))
         vault = args.pop("vault", None)
         if vault == "*" and name == "search":
             from .shared_search import search
@@ -107,8 +106,7 @@ class Gateway:
         if ctx is None or name not in ctx.names:
             raise ValueError("NOT_FOUND")
         await ctx.runtime.reconnect()
-        ctx.ensure_available()
-        if not ctx.permits(name):
+        if not await ctx.runtime.io(ctx.permits, name):
             raise ValueError("NOT_FOUND")
         if name == "search":
             from .shared_search import search

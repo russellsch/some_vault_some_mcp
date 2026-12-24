@@ -235,12 +235,16 @@ docker build -t some-vault-some-mcp .
 docker run -p 127.0.0.1:3789:3789 \
   -v /path/to/vault:/opt/vault:ro \
   -v /data:/opt/data \
+  -e VAULT_LOCK_DIR=/var/lib/vault-mcp/locks \
+  --mount type=bind,src=/var/lib/vault-mcp/locks,dst=/var/lib/vault-mcp/locks \
   some-vault-some-mcp
 ```
 
+Before either launch, create `/var/lib/vault-mcp/locks` as a private directory writable by UID 1000. Use the same host directory for all instances, including launches outside Docker. Keep it separate from the vaults, `/data`, and the shared policy's `index_root` on the host and inside the container.
+
 The example runs the image in legacy mode as UID 1000, mounts the vault read-only at `/opt/vault` and persists the index under `/opt/data`. The service user needs read access to the vault and write access to the index directory. Fastembed runs in the container.
 
-For shared mode, set `VAULT_CONFIG` and mount the YAML read-only. Mount each vault and private writable index root at the paths in the YAML. Bind-mount the common `VAULT_LOCK_DIR` and ensure the service UID can access it. Use the same mounts and environment for enrollment with `--entrypoint some-vault-some-mcp` and arguments such as `vault enroll work`. Shared mode reads its roots and index location from YAML.
+For shared mode, set `VAULT_CONFIG` and mount the YAML read-only. Mount each vault and private writable index root at the paths in the YAML. Use the same `VAULT_LOCK_DIR` environment setting and bind mount as the legacy example. Use the same mounts and environment for enrollment with `--entrypoint some-vault-some-mcp` and arguments such as `vault enroll work`. Shared mode reads its roots and index location from YAML.
 
 The shared network listener is loopback-only in the container's network namespace. Use host networking on Linux, or run the TLS reverse proxy in the same network namespace. A bridge-mode port publication alone cannot reach that listener. Shared container health checks the local service process. Check readiness with an authenticated MCP request.
 

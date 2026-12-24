@@ -8,6 +8,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 
 import yaml
@@ -153,6 +154,7 @@ class Policy:
     tool_overrides: dict[str, ToolOverride]
     disabled_tools: frozenset[str]
     path_validation: dict
+    blocked_suffixes: list[str]
     discovery_exclusions: list[str]
     private_files: tuple[str, ...]
 
@@ -289,13 +291,12 @@ class Policy:
     def _permits_mutation(self, identity_id: str, vault_id: str, required: frozenset[str], *, move: bool) -> bool:
         scopes = {key: self._rules(key, vault_id) for key in self.identities}
         combined = tuple(rule for rules in scopes.values() for rule in rules)
-        blocked = tuple(suffix.lower() for suffix in self.path_validation.get("blocked_suffixes") or [
-            suffix.strip() for suffix in os.getenv("VAULT_BLOCKED_PATH_SUFFIXES", "").split(",") if suffix.strip()
-        ])
+        blocked = tuple(suffix.lower() for suffix in self.blocked_suffixes)
 
         def valid(parts):
-            return (parts and len(parts[-1].encode()) <= 255 and len("/".join(parts)) <= 4096
-                    and not parts[-1].lower().endswith(blocked))
+            path = "/".join(parts)
+            return (parts and len(parts[-1].encode()) <= 255 and len(path) <= 4096
+                    and not path.lower().endswith(blocked))
 
         def permitted(comparison):
             paths = {parts for parts in self._witnesses(combined, comparison, ".md", (), count=2) if valid(parts)}
@@ -334,33 +335,31 @@ class Policy:
         return all(permitted(comparison) for comparison in self._comparisons(vault_id))
 
     def _permits_daily(self, identity_id: str, vault_id: str, required: frozenset[str]) -> bool:
-        from .core.dates import parse_date_str
-        from .tools.daily import _get_daily_note_config, _resolve_daily_note_path
+        from .tools.daily import _daily_path, _daily_rule_dates, _shared_daily_settings
 
         if not shared_storage.verify_root(self, vault_id):
             return False
-        vault = self.vaults[vault_id]
-        if not shared_storage.path_is_safe(vault.path, ".obsidian/daily-notes.json", prospective=True):
+        try:
+            config = _shared_daily_settings(self.vaults[vault_id].path)
+        except ValueError:
             return False
-        config = _get_daily_note_config(vault.path)
-        dates: set[str | None] = {None}
-        if config["format"] == "YYYY-MM-DD":
-            # A standard daily filename determines its own supported date.
-            for rule in self._rules(identity_id, vault_id):
-                if not rule.folder and rule.parts[-1][-3:].lower() == ".md":
-                    try:
-                        dates.add(parse_date_str(rule.parts[-1][:-3]).strftime("%Y-%m-%d"))
-                    except ValueError:
-                        pass
-            dates.update(f"2000-01-{day:02d}" for day in range(1, 32))
-        # shortcut: unusual daily formats use a current target witness, expand if
-        # callers need discovery based only on grants for historical custom dates.
-        for date in dates:
+        rules = self._rules(identity_id, vault_id)
+        comparisons = self._comparisons(vault_id)
+        blocked = tuple(suffix.lower() for suffix in self.blocked_suffixes)
+        witnesses = chain(
+            (datetime.now(),),
+            (datetime(2000, 1, day) for day in range(1, 32)),
+            *(_daily_rule_dates(config, rule.parts, folder=rule.folder) for rule in rules if rule.allow),
+        )
+        for captured in witnesses:
+            target, _ = _daily_path(config, captured)
             try:
-                target, _ = _resolve_daily_note_path(vault.path, date, captured=datetime.now())
+                parts = path_parts(target)
             except ValueError:
                 continue
-            if required <= self.actions(identity_id, vault_id, target):
+            if len(target) > 4096 or "create" in required and target.lower().endswith(blocked):
+                continue
+            if all(required <= _at_path(rules, parts, comparison) for comparison in comparisons):
                 return True
         return False
 
@@ -633,8 +632,11 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
     exclusions = validation.get("excluded_dirs", [
         name.strip().lower() for name in os.getenv("VAULT_EXCLUDED_DIRS", "").split(",") if name.strip()
     ])
+    blocked_suffixes = validation.get("blocked_suffixes") or [
+        suffix.strip() for suffix in os.getenv("VAULT_BLOCKED_PATH_SUFFIXES", "").split(",") if suffix.strip()
+    ]
     policy = Policy(vaults, identities, default_for(settings), index_root, overrides, disabled, validation,
-                    exclusions, tuple(private_files))
+                    blocked_suffixes, exclusions, tuple(private_files))
     if require_tokens:
         token_values(policy)
     return policy

@@ -59,7 +59,8 @@ def _directory_flags(fd: int) -> int:
     return data[0]
 
 
-def path_is_safe(root: str, relative: str, *, prospective: bool = False, allow_hardlinks: bool = False) -> bool:
+def path_is_safe(root: str, relative: str, *, prospective: bool = False, allow_hardlinks: bool = False,
+                 raise_io: bool = False) -> bool:
     """Reject aliases, casefold directories, special files, and mount crossings."""
     if not sys.platform.startswith("linux"):
         return False
@@ -90,7 +91,11 @@ def path_is_safe(root: str, relative: str, *, prospective: bool = False, allow_h
             return not (_directory_flags(fd) & _FS_CASEFOLD_FL)
         finally:
             os.close(fd)
-    except (OSError, ValueError):
+    except OSError:
+        if raise_io:
+            raise
+        return False
+    except ValueError:
         return False
 
 

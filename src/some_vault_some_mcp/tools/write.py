@@ -315,7 +315,7 @@ def _check_yaml_links(view, rewritten, changes, target_name):
         raise ValueError("Cannot safely rewrite a frontmatter link. Update this referrer manually.")
 
 
-_HUB_LINK = re.compile(r"(?m)^- \[Part [1-9][0-9]*\]\((?P<target>[^\s()]+)\)\r?$")
+_HUB_LINK = re.compile(r"(?m)^(?:\A\ufeff)?(?P<bullet>- )\[Part [1-9][0-9]*\]\((?P<target>[^\s()]+)\)\r?$")
 
 
 def _hub_links(text):
@@ -329,7 +329,7 @@ def _hub_links(text):
     live = {start + lines[token.map[0]] for token in _PARSER.parse(body)
             if token.type == "inline" and any(item.type == "link_open" for item in token.children or ())}
     for match in matches:
-        if match.start() in live:
+        if match.start("bullet") in live:
             yield match
 
 

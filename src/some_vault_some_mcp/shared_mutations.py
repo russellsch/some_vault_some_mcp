@@ -83,7 +83,8 @@ async def _split(ctx, name, args):
         if name == "plan_note_split":
             plan = await to_thread.run_sync(lambda: build_plan(ctx.config, source, target, shared=True))
             _split_children(ctx, plan)
-            undo = all("delete" in ctx.actions(child) for child in plan.children)
+            undo = ("undo_note_split" in ctx.names and
+                    all("delete" in ctx.actions(child) for child in plan.children))
             return plan_page(_review(ctx, plan), args.get("cursor"), ctx.budget,
                              handle=_handle(ctx, plan.plan_id), undo_available=undo)
         if "get_note_split_status" not in ctx.names:
@@ -187,6 +188,11 @@ def _image(info, raw):
             "metadata": [info.st_uid, info.st_gid, info.st_mode]}
 
 
+def _check_move_path(path, config=None):
+    check_split_path(path, config, shared=True)
+    require(path.lower().endswith(".md"))
+
+
 class _MoveJournal:
     def __init__(self, store):
         self.s = store
@@ -199,8 +205,7 @@ class _MoveJournal:
         require(data["version"] == 1)
         source, destination = data["source"], data["destination"]
         for path in (source, destination, *(step["path"] for step in data["repairs"])):
-            check_split_path(path, shared=True)
-            require(path.lower().endswith(".md"))
+            _check_move_path(path)
         require(source != destination and isinstance(data["case_only"], bool))
         require(not data["case_only"] or
                 (os.path.dirname(source) == os.path.dirname(destination)
@@ -284,13 +289,15 @@ class _MoveJournal:
 
         repairs = []
         for path in rewrites:
+            repair_path = new if path == old else path
+            _check_move_path(repair_path)
             before, links = images[path]
             physical = Path(config.vault_path) / path
             require(links == 1 and before["metadata"][0] == os.geteuid() and
                     os.access(physical, os.W_OK) and os.access(physical.parent, os.W_OK | os.X_OK))
             if path != old:
                 self._sync(path)
-            repairs.append({"path": new if path == old else path, "before": before, "after": None})
+            repairs.append({"path": repair_path, "before": before, "after": None})
 
         root = Path(config.vault_path)
         parent = root
@@ -368,6 +375,8 @@ class _MoveJournal:
                     require(self._matches(path, step["after"]))
             elif not old:
                 require(self._matches(path, step["after"]))
+                # A visible replacement may precede its directory sync.
+                self._sync(path)
         self.s.remove(f"{_MOVE}/journal")
         self.s.remove(_MOVE, directory=True)
 
@@ -403,8 +412,8 @@ async def _move(ctx, old_path, new_path, update_links=True):
     config = ctx.config
     check_blocked_suffixes(new_path, config.blocked_path_suffixes)
     old, new = ensure_md_extension(old_path), ensure_md_extension(new_path)
-    check_split_path(old, config, shared=True)
-    check_split_path(new, config, shared=True)
+    _check_move_path(old, config)
+    _check_move_path(new, config)
     ctx.require(old, "read", "move")
     ctx.require(new, "create")
     if not update_links:

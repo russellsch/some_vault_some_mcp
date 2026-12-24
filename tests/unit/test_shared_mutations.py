@@ -1,5 +1,6 @@
 """Shared transaction authorization and recovery on a disposable vault."""
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ from some_vault_some_mcp.core.note_source import EditError, fits
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
 from some_vault_some_mcp.shared_mutations import managed_link, mutate, needs_recovery, outstanding, recover_shared
 from some_vault_some_mcp.shared_runtime import checked_path, logical_path
+from some_vault_some_mcp.tools.write import move_note
 
 
 ALL = frozenset(("read", "discover", "create", "edit", "delete", "move", "share", "operator"))
@@ -27,7 +29,7 @@ class View:
         self.identity = "owner"
         self.case_sensitive = True
         self.config = VaultMcpConfig(vault_path=str(root), excluded_dirs=["unlisted"])
-        self.names = {"get_note_split_status": "split_report"}
+        self.names = {"get_note_split_status": "split_report", "undo_note_split": "reverse_split"}
         self.budget = 490
         self.grants = {("owner", "/"): ALL, ("guest", "/"): frozenset()}
         self.policy = SimpleNamespace(identities=["owner", "guest"], actions=self.effective_actions)
@@ -311,3 +313,84 @@ async def test_shared_split_initial_intent_can_be_retired_before_publication(vie
         recover_shared(view.config, view.state_dir)
         assert not outstanding(view.config, view.state_dir)
         assert source.read_text() == "original"
+
+
+async def test_move_rejects_unrecoverable_referrer_before_writing(view):
+    original = view.root / "A.md"
+    original.write_text("source")
+    private = view.root / "Team: Notes.md"
+    private.write_text("[[A|private]]")
+    view.grants["owner", private.name] = frozenset()
+
+    with pytest.raises(EditError) as error:
+        await mutate(view, "move_note", {"old_path": "A", "new_path": "new-folder/B"})
+
+    assert error.value.code == "MOVE_REFUSED"
+    assert private.name not in str(error.value)
+    assert original.read_text() == "source"
+    assert private.read_text() == "[[A|private]]"
+    assert not (view.root / "new-folder").exists()
+    assert not outstanding(view.config, view.state_dir)
+
+
+async def test_move_recovery_syncs_already_replaced_referrer_parent(view, monkeypatch):
+    (view.root / "A.md").write_text("source")
+    private = view.root / "private"
+    private.mkdir()
+    referrer = private / "referrer.md"
+    referrer.write_text("[[A]]")
+    before = private.stat()
+    fsync = os.fsync
+
+    def crash_after_replacement(fd):
+        if os.path.samestat(os.fstat(fd), before) and referrer.read_text() == "[[B]]":
+            raise Crash
+        fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", crash_after_replacement)
+        with pytest.raises(Crash):
+            await mutate(view, "move_note", {"old_path": "A", "new_path": "B"})
+        assert referrer.read_text() == "[[B]]"
+        assert outstanding(view.config, view.state_dir)
+
+        with pytest.raises(Crash):
+            recover_shared(view.config, view.state_dir)
+        assert outstanding(view.config, view.state_dir)
+
+    recover_shared(view.config, view.state_dir)
+    assert not outstanding(view.config, view.state_dir)
+    assert referrer.read_text() == "[[B]]"
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("move_hub", [False, True])
+async def test_move_rewrites_first_hub_bullet_after_bom(view, shared, move_hub):
+    root = view.root
+    hub = root / "Hub.md"
+    hub.write_bytes(b"\xef\xbb\xbf- [Part 1](First.md)\r\n- [Part 2](Second.md)\r\n")
+    (root / "First.md").write_text("first")
+    (root / "Second.md").write_text("second")
+    if move_hub:
+        old, new = "Hub", "folder/Hub"
+        expected_bullets = b"- [Part 1](../First.md)\r\n- [Part 2](../Second.md)\r\n"
+        hub = root / "folder" / "Hub.md"
+    else:
+        old, new = "First", "Renamed"
+        expected_bullets = b"- [Part 1](Renamed.md)\r\n- [Part 2](Second.md)\r\n"
+    if shared:
+        await mutate(view, "move_note", {"old_path": old, "new_path": new})
+    else:
+        await move_note(str(root), old, new)
+    assert hub.read_bytes() == b"\xef\xbb\xbf" + expected_bullets
+
+
+async def test_split_plan_reports_undo_only_when_registered(view):
+    (view.root / "A.md").write_text("source")
+    _, plan = await _plan(view)
+    assert plan["undo_available"] is True
+
+    del view.names["undo_note_split"]
+    _, plan = await _plan(view)
+    assert plan["applicable"] is True
+    assert plan["undo_available"] is False

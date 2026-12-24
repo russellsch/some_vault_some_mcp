@@ -1,4 +1,5 @@
 """Authorized adapters for the existing tool schemas."""
+import asyncio
 import json
 from collections import Counter
 from datetime import datetime
@@ -24,14 +25,15 @@ SPLITS = {"plan_note_split", "apply_note_split", "get_note_split_status", "undo_
 
 
 def daily_target(ctx, date=None, clock=None):
+    from .shared_policy import path_parts
+
     captured = datetime.strptime(clock, "%Y%m%d%H%M%S") if clock else (
         daily.parse_date_str(date) if date else datetime.now())
     if clock and date and daily.parse_date_str(date).date() != captured.date():
         raise ValueError("INVALID_CURSOR")
-    config = daily._get_daily_note_config(ctx.root)
-    formatted = daily.format_moment_date(captured, config["format"])
-    folder = config.get("folder", "").strip()
-    path = (folder + "/" if folder else "") + ensure_md_extension(formatted)
+    config = daily._shared_daily_settings(ctx.root)
+    path, formatted = daily._daily_path(config, captured)
+    path_parts(path)
     return logical_path(path), formatted, f"{captured.year:04d}" + captured.strftime("%m%d%H%M%S")
 
 
@@ -87,13 +89,13 @@ def _entry(ctx, rel, args):
             return None
     result.update(tags=tags, title=str(fm.get("title") or Path(rel).stem),
                   status=str(fm.get("status") or ""), area=str(fm.get("area") or ""))
-    if args.get("include_content"):
-        result["content"] = text
     return result
 
 
-def _bounded(ctx, key, items, limit=None, uri=None):
+def _bounded(ctx, key, items, limit=None, uri=None, partial=False):
     result = {key: [], "total": len(items), "truncated": False}
+    if partial:
+        result["partial"] = True
     for item in items:
         if limit and len(result[key]) >= limit:
             result["truncated"] = True
@@ -107,12 +109,16 @@ def _bounded(ctx, key, items, limit=None, uri=None):
 
 
 def browse(ctx, name, args, uri):
+    partial = False
     if name == "get_tags":
         counts = Counter()
         for rel in ctx.paths():
-            counts.update(set(extract_all_tags(ctx.read(rel).decode())))
+            try:
+                counts.update(set(extract_all_tags(ctx.read(rel).decode())))
+            except (OSError, UnicodeError):
+                partial = True
         tags = sorted(counts, key=lambda t: (0 if args.get("sort_by") == "name" else -counts[t], t))
-        return _bounded(ctx, "tags", [{"tag": t, "count": counts[t]} for t in tags], uri=uri)
+        return _bounded(ctx, "tags", [{"tag": t, "count": counts[t]} for t in tags], uri=uri, partial=partial)
     if name in ("list_notes", "list_canvases"):
         prop, value = args.get("frontmatter_property"), args.get("frontmatter_value")
         if (prop is None) != (value is None) or prop is not None and not prop.strip():
@@ -121,10 +127,17 @@ def browse(ctx, name, args, uri):
         items = []
         for rel in ctx.paths(".md" if md else ".canvas", action="discover"):
             if _folder(rel, args.get("folder")):
-                entry = _entry(ctx, rel, args) if md else {"path": rel, "type": "canvas"}
+                try:
+                    entry = _entry(ctx, rel, args) if md else {"path": rel, "type": "canvas"}
+                except (OSError, UnicodeError):
+                    partial = True
+                    if prop is not None or any(args.get(k) for k in ("tags", "projects", "status", "area")):
+                        continue
+                    entry = {"path": rel, "type": "markdown"}
                 if entry:
                     items.append(entry)
-        return _bounded(ctx, "notes" if md else "canvases", items, args.get("limit", 50 if md else None))
+        return _bounded(ctx, "notes" if md else "canvases", items, args.get("limit", 50 if md else None),
+                        partial=partial)
     if name == "read_canvas":
         rel = ensure_canvas_extension(logical_path(args["path"]))
         data = parse_canvas(ctx.read(rel).decode())
@@ -144,11 +157,20 @@ def browse(ctx, name, args, uri):
             args["path"] = rel
             if rel not in paths:
                 paths.append(rel)
-        contents = {rel: ctx.read(rel).decode().replace("\r\n", "\n").replace("\r", "\n")
-                    for rel in paths if ctx.visible(rel)}
+        contents = {}
+        for rel in paths:
+            if ctx.visible(rel):
+                try:
+                    contents[rel] = ctx.read(rel).decode().replace("\r\n", "\n").replace("\r", "\n")
+                except (OSError, UnicodeError):
+                    if rel == args.get("path"):
+                        raise ValueError("LIMIT_EXCEEDED") from None
+                    partial = True
         result = getattr(links, name)((paths, contents), **args)
         if isinstance(result, list):
-            return _bounded(ctx, "results", result)
+            return _bounded(ctx, "results", result, partial=partial)
+        if partial:
+            result["partial"] = True
         return result
     raise ValueError("NOT_FOUND")
 
@@ -257,45 +279,52 @@ async def index_tool(ctx, name, args):
     ctx.require("/", "diagnostics")
     if not ctx.features["semantic_search"]:
         return {"search": "exact_only"}
-    state = "ready" if ctx.gate.is_ready else "unavailable" if ctx.gate.error else "indexing"
     if not ctx.gate.is_ready:
-        return {"search": state}
-    from .tools.index import vault_index_status
-    status = await to_thread.run_sync(vault_index_status, ctx.root, ctx.config.db_path, ctx.provider.dimensions)
-    return {"search": state, "files": status.total_files, "chunks": status.total_chunks,
-            "pending": status.pending_reindex, "degraded": status.serving_degraded}
+        return {"search": "unavailable" if ctx.gate.error else "indexing"}
+    from .core.indexer import get_shared_index_status
+    return await to_thread.run_sync(get_shared_index_status, ctx.config, ctx.provider)
 
 
 async def execute(ctx, name, args, uri=None):
-    ctx.ensure_available()
-    if name in READERS:
-        return await to_thread.run_sync(note_page, ctx, name, args, uri)
-    if name in GRAPH or name in {"get_tags", "list_notes", "read_canvas", "list_canvases"}:
-        return await to_thread.run_sync(browse, ctx, name, args, uri)
+    runtime = ctx.runtime
+    if name in READERS or name in GRAPH or name in {"get_tags", "list_notes", "read_canvas", "list_canvases"}:
+        def read():
+            ctx.ensure_available()
+            return (note_page if name in READERS else browse)(ctx, name, args, uri)
+        return await runtime.io(read)
+    # The existing write adapters also do synchronous I/O between awaits.
+    def run():
+        ctx.ensure_available()
+        return asyncio.run(_change(ctx, name, args))
+    if name in {"vault_reindex", "vault_index_status"}:
+        return await runtime.io(run)
+    async with runtime.mutations:
+        return await runtime.io(run)
+
+
+async def _change(ctx, name, args):
+    runtime = ctx.runtime
     if name in {"vault_reindex", "vault_index_status"}:
         return await index_tool(ctx, name, args)
-    runtime = ctx.runtime
-    async with runtime.mutations:
-        ctx.ensure_available()
-        if name in SPLITS or name == "move_note":
-            from .shared_mutations import mutate, outstanding, needs_recovery
-            writes = name not in {"plan_note_split", "get_note_split_status"}
-            if writes:
-                runtime.lock.mark(True)
-            try:
-                return await mutate(ctx, name, args)
-            except EditError as exc:
-                if exc.code == "MOVE_RECOVERY_REQUIRED":
-                    runtime.offline = True
-                raise
-            finally:
-                if writes and not runtime.offline:
-                    try:
-                        if not ctx.available or needs_recovery(ctx.config, ctx.state_dir, ctx.vault):
-                            runtime.offline = True
-                        elif not outstanding(ctx.config, ctx.state_dir):
-                            runtime.lock.mark(False)
-                    except Exception:
+    if name in SPLITS or name == "move_note":
+        from .shared_mutations import mutate, outstanding, needs_recovery
+        writes = name not in {"plan_note_split", "get_note_split_status"}
+        if writes:
+            runtime.lock.mark(True)
+        try:
+            return await mutate(ctx, name, args)
+        except EditError as exc:
+            if exc.code == "MOVE_RECOVERY_REQUIRED":
+                runtime.offline = True
+            raise
+        finally:
+            if writes and not runtime.offline:
+                try:
+                    if not ctx.available or needs_recovery(ctx.config, ctx.state_dir, ctx.vault):
                         runtime.offline = True
-                        raise
-        return await write_file(ctx, name, args)
+                    elif not outstanding(ctx.config, ctx.state_dir):
+                        runtime.lock.mark(False)
+                except Exception:
+                    runtime.offline = True
+                    raise
+    return await write_file(ctx, name, args)

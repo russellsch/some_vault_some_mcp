@@ -50,7 +50,7 @@ def setup(tmp_path, monkeypatch):
     )
     config = tmp_path / "config.yml"
 
-    def start(budget=12000):
+    def start(budget=12000, provider=None):
         config.write_text(yaml.safe_dump(data))
         policy = load_shared(str(config))
         for vault in policy.vaults:
@@ -60,7 +60,7 @@ def setup(tmp_path, monkeypatch):
                 if "identity" in str(exc) or "identities" in str(exc) or "storage" in str(exc):
                     pytest.skip(f"Test volume lacks stable identifiers ({exc})")
                 raise
-        return Service(policy, VaultMcpConfig(max_read_response_bytes=budget))
+        return Service(policy, VaultMcpConfig(max_read_response_bytes=budget), provider)
 
     return work, other, data, start
 
@@ -188,3 +188,146 @@ def test_legacy_shared_handoff(tmp_path, monkeypatch):
     recovery.mark(False)
     recovery.close()
     RootLock(root, shared=False).close()
+
+
+@pytest.mark.asyncio
+async def test_ranked_runtime_and_distinct_admin_grants(setup):
+    from tests.integration.test_shared_search import Provider
+
+    work, other, data, start = setup
+    data["features"]["semantic_search"] = True
+    data["identities"]["user"]["access"]["work"].append({"folder": "/", "allow": ["diagnostics"]})
+    data["identities"]["viewer"]["access"]["other"].append({"folder": "/", "allow": ["reindex"]})
+    provider = Provider()
+    with start(provider=provider) as service:
+        for runtime in service.runtimes.values():
+            runtime.worker.join(30)
+            assert runtime.gate.is_ready
+        async with (Client(build_shared_server(service, "user")) as user,
+                    Client(build_shared_server(service, "viewer")) as viewer):
+            assert "vault_reindex" not in {t.name for t in await user.list_tools()}
+            assert "vault_index_status" not in {t.name for t in await viewer.list_tools()}
+            status = await call(user, "vault_index_status")
+            assert status["files"] and status["search"] == "ready"
+            hits = await call(user, "search", query="hello", vault="*")
+            assert not hits["partial"] and provider.queries == 1
+            assert {hit["vault"] for hit in hits["hits"]} == {"work", "other"}
+            assert "classified" not in str(hits)
+            assert (await call(viewer, "vault_reindex", path="A")) == {"accepted": True, "vault": "other"}
+    with start(provider=provider) as service:
+        for runtime in service.runtimes.values():
+            runtime.worker.join(30)
+            assert runtime.gate.is_ready and not runtime.watcher.is_buffering
+
+
+@pytest.mark.asyncio
+async def test_daily_template_permissions_and_edits(setup):
+    work, _, _, start = setup
+    (work / ".obsidian").mkdir()
+    (work / ".obsidian/daily-notes.json").write_text('{"folder":"Daily/"}')
+    date = "2026-04-03"
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            assert (await user.call_tool_mcp("create_daily_note", {
+                "date": date, "template_path": "Hidden.md"})).is_error
+            assert not (work / "Daily").exists()
+            created = await call(user, "create_daily_note", date=date, template_path="Folder/A.md")
+            assert created["path"] == f"Daily/{date}.md"
+            before = await call(user, "get_daily_note", date=date)
+            assert "hello work" in before["content"]
+            await call(user, "edit_note", path=created["path"], old_string="hello", new_string="today",
+                       expected_revision=before["revision"])
+            assert "today work" in (await call(user, "get_daily_note", date=date))["content"]
+            await call(user, "delete_note", path=created["path"])
+            assert (work / ".trash" / created["path"]).is_file()
+
+
+@pytest.mark.asyncio
+async def test_restored_drive_restarts_watcher_and_reconciles(setup):
+    from tests.integration.test_shared_search import Provider
+
+    work, _, data, start = setup
+    data["vaults"]["work"]["features"] = {"semantic_search": True}
+    with start(provider=Provider()) as service:
+        runtime = service.runtimes["work"]
+        runtime.worker.join(30)
+        old = runtime.watcher
+        assert runtime.gate.is_ready
+        async with Client(build_shared_server(service, "user")) as user:
+            original = work.rename(work.parent / "detached")
+            work.mkdir()
+            assert (await user.call_tool_mcp("get_note", {"path": "Inbox"})).is_error
+            assert not runtime.ready and not runtime.gate.is_ready
+            (original / "Inbox.md").write_text("restored contents")
+            work.rename(work.parent / "empty")
+            original.rename(work)
+            assert "restored" in (await call(user, "get_note", path="Inbox"))["content"]
+            runtime.worker.join(30)
+            assert runtime.gate.is_ready and runtime.watcher is not old and old._stopped
+            assert not (await call(user, "search", query="restored"))["partial"]
+
+
+@pytest.mark.asyncio
+async def test_slow_root_verification_does_not_hold_mcp_event_loop(setup, monkeypatch):
+    import asyncio
+    import threading
+    from some_vault_some_mcp import shared_storage
+
+    _, _, _, start = setup
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            entered, release = threading.Event(), threading.Event()
+            verify = shared_storage.verify_root
+
+            def blocked(policy, vault):
+                if vault == "work":
+                    entered.set()
+                    release.wait(5)
+                return verify(policy, vault)
+
+            monkeypatch.setattr(shared_storage, "verify_root", blocked)
+            waiting = asyncio.create_task(call(user, "list_vaults"))
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                healthy = await asyncio.wait_for(call(user, "get_note", vault="other", path="A"), 2)
+                assert healthy["vault"] == "other" and not waiting.done()
+            finally:
+                release.set()
+                await waiting
+
+
+@pytest.mark.asyncio
+async def test_browse_keeps_readable_neighbors_when_a_note_exceeds_the_limit(setup):
+    work, _, _, start = setup
+    (work / "Oversized.md").write_text("x" * 128)
+    with start() as service:
+        service.runtimes["work"].config.max_source_bytes = 80
+        async with Client(build_shared_server(service, "user")) as user:
+            listing = await call(user, "list_notes", include_content=True)
+            assert listing["partial"] and all("content" not in entry for entry in listing["notes"])
+            assert {"path": "Oversized.md", "type": "markdown"} in listing["notes"]
+            tags = await call(user, "get_tags")
+            assert tags["partial"] and "allowed" in str(tags)
+            edges = await call(user, "get_outlinks", path="Folder/A.md")
+            assert edges["partial"] and "Name.md" in str(edges["valid"])
+
+
+@pytest.mark.asyncio
+async def test_read_error_during_exact_search_marks_coverage_partial(setup, monkeypatch):
+    from some_vault_some_mcp import shared_storage
+
+    work, _, _, start = setup
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            original = shared_storage._directory_flags
+            broken = (work / "Folder").stat()
+
+            def read_flags(fd):
+                import os
+                if os.path.samestat(os.fstat(fd), broken):
+                    raise OSError("unreadable folder")
+                return original(fd)
+
+            monkeypatch.setattr(shared_storage, "_directory_flags", read_flags)
+            result = await call(user, "search", query="prior", mode="exact")
+            assert result["partial"] and result["hits"][0]["path"] == "Inbox.md"
