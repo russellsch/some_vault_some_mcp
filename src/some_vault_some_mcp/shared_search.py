@@ -28,6 +28,7 @@ _COLUMN_NAMES = (
     "tags", "projects", "area", "source_start_byte", "source_end_byte", "section_id",
 )
 _workers: dict[str, ThreadPoolExecutor] = {}
+_retiring: set[ThreadPoolExecutor] = set()
 _worker_lock = threading.Lock()
 
 
@@ -44,19 +45,41 @@ def _check_cancelled(cancelled):
         raise asyncio.CancelledError
 
 
+def drain_search(root: str) -> None:
+    """Drain search work before the caller releases the vault's root lock."""
+    with _worker_lock:
+        worker = _workers.get(root)
+        if worker is None:
+            return
+        _retiring.add(worker)
+    # A cancelled asyncio caller cannot interrupt a running filesystem or index read.
+    worker.shutdown(wait=True)
+    with _worker_lock:
+        if _workers.get(root) is worker:
+            del _workers[root]
+        _retiring.discard(worker)
+
+
 async def _in_vault(ctx, cancelled, function, *args):
     # A blocked vault can occupy only its own worker. Never queue writer work on it.
     key = ctx.config.vault_path
-    with _worker_lock:
-        worker = _workers.get(key)
-        if worker is None:
-            worker = _workers[key] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault-search")
 
     def run():
         _check_cancelled(cancelled)
+        with _worker_lock:
+            if not ctx.runtime.ready or worker in _retiring:
+                raise _Unavailable("offline")
         return function(ctx, cancelled, *args)
 
-    return await asyncio.get_running_loop().run_in_executor(worker, run)
+    with _worker_lock:
+        worker = _workers.get(key)
+        if not ctx.runtime.ready or worker in _retiring:
+            raise _Unavailable("offline")
+        if worker is None:
+            worker = _workers[key] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault-search")
+        future = asyncio.get_running_loop().run_in_executor(worker, run)
+
+    return await future
 
 
 @dataclass(frozen=True)
@@ -284,6 +307,9 @@ def _rank_vault(ctx, cancelled, filters, consume, expected=None):
             current[path] = hashlib.sha256(note[0]).hexdigest()
     # Live reads occur outside the lease. The lease and all blocking work in
     # this pass belong to one vault.
+    _check_cancelled(cancelled)
+    if not ctx.runtime.ready:
+        raise _Unavailable("offline")
     try:
         with shared_generation_reader(ctx.config.db_path, ctx.provider) as (table, generation, coverage):
             if table is None:
@@ -490,7 +516,10 @@ async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = 
     tags = frozenset(tag.lower() for tag in args.get("tags") or ())
     try:
         for ctx in sorted(contexts, key=lambda item: item.vault):
-            reason, view_filters = await _in_vault(ctx, cancelled, _prepare, not exact, folder, tags)
+            try:
+                reason, view_filters = await _in_vault(ctx, cancelled, _prepare, not exact, folder, tags)
+            except _Unavailable as exc:
+                reason, view_filters = str(exc), None
             if reason:
                 unavailable.append({"vault": ctx.vault, "reason": reason})
             else:
@@ -529,7 +558,7 @@ async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = 
             coverage["vault"] = contexts[0].vault
         truncated = best.count > args["top_k"] or any(hit.get("truncated", hit.get("clipped")) for hit in hits)
         return _bounded(hits, coverage, budget, truncated)
-    except _Changed:
+    except (_Changed, _Unavailable):
         return _error("INCOMPLETE_SEARCH", "Search inputs changed. Retry the search.")
     finally:
         cancelled.set()

@@ -335,7 +335,7 @@ def _hub_links(text):
 
 def _plan_links(vault_path, scanned, old, new, failed, skipped):
     """Check the projected graph before committing any rename or link changes."""
-    paths = list(scanned)
+    paths = sorted(scanned)
     if new != old and new in scanned:
         raise FileExistsError(f"Destination already exists: {new}")
 

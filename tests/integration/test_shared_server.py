@@ -1,6 +1,7 @@
 """Exercise shared dispatch through MCP, including the low-level SDK path."""
 
 import json
+from pathlib import Path
 import sys
 
 import pytest
@@ -363,3 +364,76 @@ async def test_mcp_split_restart_ownership_and_move(setup):
                 "moved": True, "vault": "work"}
             assert (work / "Hidden.md").read_text() == "[[Renamed]]"
     RootLock(work, shared=False).close()
+
+
+@pytest.mark.asyncio
+async def test_suffix_resolution_stays_stable_after_move(setup):
+    work, _, data, start = setup
+    for folder in ("A-/sub", "A/sub"):
+        (work / folder).mkdir(parents=True)
+    winner = "A-/sub/Work.md"
+    (work / winner).write_text("original")
+    (work / "Z.md").write_text("other")
+    (work / "Ref.md").write_text("[[sub/Work]]")
+    data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            before = await call(user, "get_outlinks", path="Ref")
+            await call(user, "move_note", old_path="Z", new_path="A/sub/Work")
+            after = await call(user, "get_outlinks", path="Ref")
+            assert before["valid"][0]["resolved_path"] == after["valid"][0]["resolved_path"] == winner
+
+
+def test_reconnected_bind_mount_overlap_is_rejected(setup, monkeypatch):
+    from some_vault_some_mcp import shared_storage
+
+    work, other, _, start = setup
+    with start() as service:
+        original = shared_storage._mounts
+        mounts = original()
+        base = shared_storage._mount_location(work, mounts)
+        mounts[-1] = (base.parts[0], Path("/", *base.parts[1:], "Folder"), other, "ext4", "disk")
+        monkeypatch.setattr(shared_storage, "_mounts", lambda: mounts)
+        assert not shared_storage.verify_root(service.policy, "other")
+        assert not shared_storage.verify_root(service.policy, "work")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux mount device numbering")
+def test_pending_marker_survives_device_renumbering(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
+    root = tmp_path / "vault"
+    root.mkdir()
+    lock = RootLock(root, shared=True, state_dir="owner")
+    lock.mark(True)
+    lock.close()
+    real_stat = Path.stat
+
+    def stat(path, **kwargs):
+        info = real_stat(path, **kwargs)
+        if path == root:
+            fields = list(info)
+            fields[2] += 1
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "stat", stat)
+    with pytest.raises(ValueError, match="shared recovery"):
+        RootLock(root, shared=False)
+
+
+@pytest.mark.asyncio
+async def test_case_distinct_vault_mutations_use_separate_worker_locks(setup):
+    from some_vault_some_mcp.core.atomic_write import file_locks
+
+    work, other, data, start = setup
+    upper = other.rename(other.parent / "WORK")
+    data["vaults"]["other"]["path"] = str(upper)
+    data["identities"]["user"]["access"]["other"][0]["allow"].append("create")
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            import asyncio
+            async with file_locks(str(work / "New.md")):
+                await asyncio.wait_for(call(user, "create_note", vault="other", path="New", content="only here"), 3)
+            assert not (work / "New.md").exists() and (upper / "New.md").read_text() == "only here"

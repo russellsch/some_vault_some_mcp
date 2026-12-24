@@ -168,7 +168,7 @@ async def test_move_without_inode_keeps_locks(tmp_path, monkeypatch):
         return info
 
     def check_locks(*args):
-        checks.append(atomic._locks[atomic._key(str(tmp_path / "ref.md"))].locked())
+        checks.append(atomic._locks[asyncio.get_running_loop(), atomic._key(str(tmp_path / "ref.md"))].locked())
         original(*args)
 
     monkeypatch.setattr(write, "exclusive_move", check_locks)

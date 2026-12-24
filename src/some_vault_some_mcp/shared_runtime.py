@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import stat
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -20,15 +21,22 @@ log = logging.getLogger(__name__)
 class RootLock:
     """A crash releases the OS lock but leaves the shared journal owner on disk."""
 
-    def __init__(self, root, *, shared, state_dir=None):
+    @staticmethod
+    def key(root):
         info = Path(root).stat()
+        # Linux device numbers can change across boots. Enrollment also checks f_fsid.
+        volume = os.statvfs(root).f_fsid if sys.platform.startswith("linux") else info.st_dev
+        if not info.st_ino:
+            raise ValueError("No stable vault identity")
+        return f"{volume:x}-{info.st_ino:x}.lock"
+
+    def __init__(self, root, *, shared, state_dir=None):
+        self.identity = self.key(root)
         folder = Path(os.environ.get("VAULT_LOCK_DIR", Path.home() / ".local/state/some-vault-mcp/locks"))
         if not folder.is_absolute() or folder.resolve().is_relative_to(Path(root).resolve()):
             raise ValueError("Use a private absolute VAULT_LOCK_DIR outside all vaults")
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not info.st_ino:
-            raise ValueError("No stable vault identity")
-        path = folder / f"{info.st_dev:x}-{info.st_ino:x}.lock"
+        path = folder / self.identity
         self.file = path.open("a+b")
         self.owner = str(state_dir).encode()
         try:
@@ -44,8 +52,7 @@ class RootLock:
             if record and (not shared or record != self.owner):
                 raise ValueError("Finish shared recovery and finalize outstanding splits first")
             self.pending = bool(record)
-            now = Path(root).stat()
-            if not os.path.samestat(info, now):
+            if self.key(root) != self.identity:
                 raise ValueError("Vault changed during startup")
         except BaseException:
             self.close()
@@ -159,6 +166,8 @@ class Runtime:
             return
         if self.lock is None:
             self.lock = RootLock(self.config.vault_path, shared=True, state_dir=self.state_dir)
+        elif self.lock.identity != RootLock.key(self.config.vault_path):
+            raise ValueError("Vault ownership changed")
         if not verify_root(self.policy, self.vault):
             raise ValueError("VAULT_NOT_AVAILABLE")
         if self.navigation_only:
@@ -212,6 +221,9 @@ class Runtime:
             self.index_lock.release()
 
     def stop_index(self):
+        if self.lock:
+            from .shared_search import drain_search
+            drain_search(self.config.vault_path)
         if self.worker:
             self.worker.join()
             self.worker = None

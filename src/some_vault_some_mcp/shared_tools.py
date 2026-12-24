@@ -157,6 +157,7 @@ def browse(ctx, name, args, uri):
             args["path"] = rel
             if rel not in paths:
                 paths.append(rel)
+        paths.sort()
         contents = {}
         for rel in paths:
             if ctx.visible(rel):

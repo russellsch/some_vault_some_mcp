@@ -17,9 +17,9 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-# All participating tasks run on one event loop. Resolve symlinks at the
-# caller, then also coalesce case and Unicode aliases on insensitive volumes.
-_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+# Shared vaults have separate worker loops and a per-vault mutation gate.
+# Never make a task wait on another event loop's asyncio.Lock.
+_locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock] = WeakValueDictionary()
 _generations: dict[str, int] = {}
 
 
@@ -51,9 +51,10 @@ async def file_locks(*paths: str):
             info = os.stat(path)
             if info.st_ino:
                 keys.add(f"ino:{info.st_dev}:{info.st_ino}")
+    loop = asyncio.get_running_loop()
     async with AsyncExitStack() as stack:
         for key in sorted(keys):
-            await stack.enter_async_context(_locks.setdefault(key, asyncio.Lock()))
+            await stack.enter_async_context(_locks.setdefault((loop, key), asyncio.Lock()))
         yield
 
 

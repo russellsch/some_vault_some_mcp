@@ -3,7 +3,9 @@
 import asyncio
 import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,6 +51,7 @@ class View:
         self.config = VaultMcpConfig(vault_path=str(self.root), db_path=str(base / f"{vault}.lance"))
         self.provider = provider
         self.gate = None
+        self.runtime = SimpleNamespace(ready=True)
         self.available = True
         self.case_sensitive = True
         self.names = {"get_note": "get_note"}
@@ -316,3 +319,66 @@ async def test_stalled_vault_leaves_healthy_vault_and_publication_available(tmp_
         release.set()
     completed = await asyncio.wait_for(find([b]), 8)
     assert completed["hits"][0]["snippet"] == "apple old"
+
+
+
+@pytest.mark.asyncio
+async def test_close_drains_cancelled_search_and_prevents_lease_reopening(tmp_path, monkeypatch):
+    provider = Provider()
+    view = View(tmp_path, "drain", provider)
+    view.write("note.md", "apple")
+    view.index()
+    root = view.config.vault_path
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    reader = shared_search.shared_generation_reader
+
+    @contextmanager
+    def hold(*args):
+        with reader(*args) as generation:
+            entered.set()
+            assert release.wait(10)
+            yield generation
+        exited.set()
+
+    monkeypatch.setattr(shared_search, "shared_generation_reader", hold)
+    search_task = asyncio.create_task(find([view]))
+    closing = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 8)
+        search_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await search_task
+
+        shutting_down = threading.Event()
+        executor = shared_search._workers[root]
+        shutdown = executor.shutdown
+
+        def observed_shutdown(*args, **kwargs):
+            shutting_down.set()
+            return shutdown(*args, **kwargs)
+
+        monkeypatch.setattr(executor, "shutdown", observed_shutdown)
+        view.runtime.ready = False
+        closing = asyncio.create_task(asyncio.to_thread(shared_search.drain_search, root))
+        assert await asyncio.to_thread(shutting_down.wait, 8)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(closing), 0.05)
+        assert not exited.is_set()
+        assert (await asyncio.wait_for(find([view]), 8))["code"] == "SEARCH_UNAVAILABLE"
+    finally:
+        release.set()
+        if closing is not None:
+            await asyncio.wait_for(closing, 8)
+        if not search_task.done():
+            search_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await search_task
+
+    assert exited.is_set()
+    assert (await asyncio.wait_for(find([view]), 8))["code"] == "SEARCH_UNAVAILABLE"
+    assert root not in shared_search._workers
+
+    reopened = View(tmp_path, "drain", provider)
+    assert (await asyncio.wait_for(find([reopened]), 8))["hits"][0]["snippet"] == "apple"
+    reopened.runtime.ready = False
+    await asyncio.to_thread(shared_search.drain_search, root)

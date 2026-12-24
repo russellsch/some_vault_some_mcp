@@ -119,17 +119,20 @@ def _root_details(root: Path) -> tuple[str, str]:
     return f"{filesystem}:{source}:{fsid}", handle
 
 
+def _mount_location(path: Path, mounts: dict) -> Path | None:
+    candidates = [mount for mount in mounts.values() if path.is_relative_to(mount[2])]
+    if candidates:
+        device, mount_root, target, _, _ = max(candidates, key=lambda mount: len(mount[2].parts))
+        return Path(device) / mount_root.relative_to("/") / path.relative_to(target)
+    return None
+
+
 def _physical_namespace(path: Path, mounts: dict) -> tuple[Path, Path | None, Path | None]:
     try:
         resolved = path.resolve()
     except (OSError, RuntimeError):
         return path, None, None
-    physical = None
-    candidates = [mount for mount in mounts.values() if resolved.is_relative_to(mount[2])]
-    if candidates:
-        device, mount_root, target, _, _ = max(candidates, key=lambda mount: len(mount[2].parts))
-        physical = Path(device) / mount_root.relative_to("/") / resolved.relative_to(target)
-    return path, resolved, physical
+    return path, resolved, _mount_location(resolved, mounts)
 
 
 def _overlap(left: Path, right: Path, mounts: dict) -> bool:
@@ -210,6 +213,15 @@ def verify_root(policy: "Policy", vault_id: str) -> bool:
         return False
     try:
         root = policy.vaults[vault_id].path
+        # Enrolled roots are canonical. Consult the mount table without accessing a stalled peer.
+        mounts = _mounts()
+        here = _mount_location(Path(root), mounts)
+        if here is None:
+            return False
+        for other, spec in policy.vaults.items():
+            if other != vault_id and (peer := _mount_location(Path(spec.path), mounts)) is not None:
+                if here.is_relative_to(peer) or peer.is_relative_to(here):
+                    return False
         validate_layout(policy.index_root, [root], policy.private_files)
         _validate_service_paths(policy, vault_id)
         volume, handle = _root_details(Path(root))
