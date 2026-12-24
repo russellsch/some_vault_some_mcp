@@ -7,10 +7,10 @@ import os
 import stat
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
-
-from anyio import CapacityLimiter, to_thread
 
 from .core.paths import EXCLUDED_DIRS
 from .server import IndexGate
@@ -37,7 +37,8 @@ class RootLock:
             raise ValueError("Use a private absolute VAULT_LOCK_DIR outside all vaults")
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = folder / self.identity
-        self.file = path.open("a+b")
+        self.file = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+b")
+        self.folder = folder
         self.owner = str(state_dir).encode()
         try:
             if os.name == "nt":
@@ -62,12 +63,13 @@ class RootLock:
         if pending == self.pending:
             return
         if pending:
+            self.file.seek(0)
             self.file.write(self.owner)
             self.file.flush()
         else:
             self.file.truncate(0)
         os.fsync(self.file.fileno())
-        directory = os.open(Path(self.file.name).parent, os.O_RDONLY)
+        directory = os.open(self.folder, os.O_RDONLY)
         try:
             os.fsync(directory)
         finally:
@@ -138,9 +140,9 @@ class Runtime:
         self.navigation_only = navigation_only
         self.lock = None
         self.gate = IndexGate()
-        self.mutations = asyncio.Lock()
-        # A blocked drive must not consume the worker pool serving other vaults.
-        self.io_limit = CapacityLimiter(1)
+        # A cancelled request cannot release the mutation gate while its write is running.
+        self.operations = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault-io")
+        self.closed = False
         self.index_lock = threading.Lock()
         self.watcher = self.worker = None
         self.ready = False
@@ -150,14 +152,22 @@ class Runtime:
         from .shared_storage import verify_root
         if self.lock is None or self.offline:
             return False
-        if not verify_root(self.policy, self.vault):
+        if not verify_root(self.policy, self.vault) and self.ready:
             self.ready = False
             self.gate.set_failed("Storage disconnected")
-            return False
+            if not self.closed:
+                # Never join a watcher or a search executor from its own callback.
+                self.operations.submit(self._stop_disconnected)
         return self.ready
 
+    def _stop_disconnected(self):
+        if not self.ready:
+            self.stop_index()
+
     async def io(self, function, *args):
-        return await to_thread.run_sync(function, *args, limiter=self.io_limit)
+        if self.closed:
+            raise ValueError("VAULT_NOT_AVAILABLE")
+        return await asyncio.get_running_loop().run_in_executor(self.operations, copy_context().run, function, *args)
 
     def activate(self, *, force=False):
         from .shared_storage import verify_root
@@ -233,6 +243,11 @@ class Runtime:
                 self.watcher = None
 
     def close(self):
+        self.closed = True
+        self.operations.shutdown(wait=True, cancel_futures=True)
+        self._release()
+
+    def _release(self):
         self.ready = False
         self.stop_index()
         if self.lock:
@@ -251,12 +266,11 @@ class Runtime:
         except Exception:
             log.exception("Vault unavailable: %s", self.vault)
             self.offline = True
-            self.close()
+            self._release()
 
     async def reconnect(self):
         if not self.ready and not self.offline:
-            async with self.mutations:
-                await self.io(self.connect)
+            await self.io(self.connect)
 
 
 class Service:

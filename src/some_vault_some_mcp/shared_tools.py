@@ -297,10 +297,7 @@ async def execute(ctx, name, args, uri=None):
     def run():
         ctx.ensure_available()
         return asyncio.run(_change(ctx, name, args))
-    if name in {"vault_reindex", "vault_index_status"}:
-        return await runtime.io(run)
-    async with runtime.mutations:
-        return await runtime.io(run)
+    return await runtime.io(run)
 
 
 async def _change(ctx, name, args):
@@ -311,7 +308,11 @@ async def _change(ctx, name, args):
         from .shared_mutations import mutate, outstanding, needs_recovery
         writes = name not in {"plan_note_split", "get_note_split_status"}
         if writes:
-            runtime.lock.mark(True)
+            try:
+                runtime.lock.mark(True)
+            except OSError:
+                runtime.offline = True
+                raise
         try:
             return await mutate(ctx, name, args)
         except EditError as exc:

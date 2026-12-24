@@ -259,6 +259,8 @@ async def test_restored_drive_restarts_watcher_and_reconciles(setup):
             work.mkdir()
             assert (await user.call_tool_mcp("get_note", {"path": "Inbox"})).is_error
             assert not runtime.ready and not runtime.gate.is_ready
+            await runtime.io(lambda: None)
+            assert old._stopped
             (original / "Inbox.md").write_text("restored contents")
             work.rename(work.parent / "empty")
             original.rename(work)
@@ -437,3 +439,81 @@ async def test_case_distinct_vault_mutations_use_separate_worker_locks(setup):
             async with file_locks(str(work / "New.md")):
                 await asyncio.wait_for(call(user, "create_note", vault="other", path="New", content="only here"), 3)
             assert not (work / "New.md").exists() and (upper / "New.md").read_text() == "only here"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [1, 2])
+async def test_failed_marker_sync_stops_writes_until_restart(setup, monkeypatch, failure):
+    import os
+    from some_vault_some_mcp.shared_server import Gateway
+
+    work, _, data, start = setup
+    data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
+    sync = os.fsync
+    calls = 0
+
+    def fail_once(fd):
+        nonlocal calls
+        calls += 1
+        if calls == failure:
+            raise OSError("simulated sync failure")
+        sync(fd)
+
+    with start() as service:
+        gateway = Gateway(service, "user", {"move_note": "move_note"})
+        args = {"old_path": "Folder/A", "new_path": "Moved"}
+        monkeypatch.setattr(os, "fsync", fail_once)
+        assert (await gateway.result("move_note", args))["kind"] == "error"
+        runtime = service.runtimes["work"]
+        assert runtime.offline
+        assert (await gateway.result("move_note", args))["code"] == "VAULT_NOT_AVAILABLE"
+        assert not (work / "Moved.md").exists()
+        runtime.lock.mark(True)
+    with start() as service:
+        assert service.runtimes["work"].ready
+    RootLock(work, shared=False).close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_publication_holds_worker_and_root_until_done(setup, monkeypatch):
+    import asyncio
+    import threading
+    from some_vault_some_mcp.core import exclusive_move
+    from some_vault_some_mcp.shared_server import Gateway
+
+    work, _, _, start = setup
+    entered, release = threading.Event(), threading.Event()
+    publication = exclusive_move.exclusive_move
+
+    def hold(*args, **kwargs):
+        entered.set()
+        assert release.wait(8)
+        return publication(*args, **kwargs)
+
+    monkeypatch.setattr(exclusive_move, "exclusive_move", hold)
+    service = start()
+    runtime = service.runtimes["work"]
+    gateway = Gateway(service, "user", {"create_note": "create_note"})
+    first = asyncio.create_task(gateway.result("create_note", {"path": "First", "content": "one"}))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        other_entered = threading.Event()
+        second = asyncio.create_task(runtime.io(other_entered.set))
+        await asyncio.sleep(0)
+        closing = asyncio.create_task(asyncio.to_thread(service.close))
+        assert not await asyncio.to_thread(other_entered.wait, 0.1)
+        assert not closing.done()
+        with pytest.raises(OSError):
+            RootLock(work, shared=False)
+    finally:
+        release.set()
+        if "closing" in locals():
+            await closing
+        else:
+            await asyncio.to_thread(service.close)
+    await asyncio.gather(second, return_exceptions=True)
+    assert (work / "First.md").read_text() == "one"
+    RootLock(work, shared=False).close()
