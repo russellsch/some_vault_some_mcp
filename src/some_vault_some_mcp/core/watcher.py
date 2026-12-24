@@ -162,6 +162,10 @@ class _VaultEventHandler:
                     self.vault_path, self.db_path, self.provider, only_files=paths, **options,
                 )
             logger.info(f"Reindexed {len(paths)} file(s): {result}")
+        except BlockingIOError:
+            # A concurrent multi-file operation is still publishing.
+            for rel in paths:
+                self._on_event(str(Path(self.vault_path) / rel))
         except Exception as e:
             logger.error(f"Reindex failed for {sorted(paths)}: {e}")
             # Do not discard evidence of changes after a failed mutation. A

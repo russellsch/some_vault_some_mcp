@@ -1,9 +1,10 @@
 """All writes here are confined to pytest's disposable vaults."""
 
+import errno
 import os
 import platform
 import secrets
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -12,6 +13,7 @@ from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import split_storage as storage
 from some_vault_some_mcp.core.note_source import EditError, fits, read_snapshot
 from some_vault_some_mcp.core.note_split import _build_plan, build_plan
+from some_vault_some_mcp.core.ownership import RootLock
 from some_vault_some_mcp.core.split_transaction import Transaction
 from some_vault_some_mcp.tools.split import (
     apply_note_split, finalize_note_split, get_note_split_status,
@@ -689,6 +691,43 @@ async def test_recovery_isolates_recreated_directories(vault, monkeypatch, exclu
         assert (root / "old/Long.md").read_bytes() == ORIGINAL
         assert get_note_split_status(config, "2" * 32)["state"] == "HUB_COMMITTED"
         assert get_note_split_status(config, first["split_id"])["state"] == "UNDONE"
+
+
+@pytest.mark.parametrize("failure", ["root", "journal", "crash"])
+async def test_split_mkdir_failure_retires_only_proven_empty_intent(vault, tmp_path, monkeypatch, failure):
+    root, config, plan = vault
+    monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
+    config.root_identity = root.stat()
+    mkdir = storage.Storage.mkdir
+
+    def fail(store, path):
+        if failure == "root" and path == storage.ROOT:
+            raise PermissionError(errno.EACCES, "transaction directory denied")
+        if path.startswith(storage.ROOT + "/"):
+            if failure == "crash":
+                raise Crash
+            raise OSError(errno.ENOSPC, "transaction directory full")
+        mkdir(store, path)
+
+    with closing(RootLock(root, shared=False)) as lock:
+        config.root_lock = lock
+        with lock.operation(write=True), monkeypatch.context() as patch:
+            patch.setattr(storage.Storage, "mkdir", fail)
+            with pytest.raises(Crash if failure == "crash" else EditError):
+                await apply(vault)
+    assert (root / plan.path).read_bytes() == ORIGINAL
+    assert not any((root / path).exists() for path in plan.children)
+    with closing(RootLock(root, shared=False)) as lock:
+        config.root_lock = lock
+        if failure == "crash":
+            with pytest.raises(ValueError, match="ownership"):
+                with lock.operation(write=True):
+                    pytest.fail("missing crash evidence was accepted")
+            assert len(lock.ids) == 1
+        else:
+            with lock.operation(write=True):
+                assert not lock.ids
+                assert (await apply(vault))["state"] == "HUB_COMMITTED"
 
 
 @linux_only

@@ -143,7 +143,8 @@ class Runtime:
 
     def _stop_disconnected(self):
         if not self.ready:
-            self.stop_index()
+            self._release()
+            self.gate = IndexGate()
 
     async def io(self, function, *args):
         if self.closed:

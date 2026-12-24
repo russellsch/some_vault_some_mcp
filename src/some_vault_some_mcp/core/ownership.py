@@ -5,7 +5,7 @@ import os
 import secrets
 import sys
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from .storage_identity import root_witness
@@ -137,10 +137,14 @@ class RootLock:
             self.check()
 
     @contextmanager
-    def legacy(self, config, *, write=False, recover=False):
+    def legacy(self, config, *, write=False, transaction=False, recover=False):
         from .split_transaction import STABLE, inspect_journals, recover_note_splits
-        from ..shared_mutations import _recover_move
-        with self.operation(write=write):
+        from ..shared_mutations import _move_pending, _recover_move
+        # Ordinary atomic writes may run during a scan. A multi-file change
+        # must also exclude readers until the whole tree is consistent.
+        exclusive = transaction or recover
+        writer = _acquire(self.path.with_suffix(".writer"), True) if write or exclusive else nullcontext()
+        with writer, self.operation(write=exclusive):
             if not self.verify():
                 raise ValueError("VAULT_NOT_AVAILABLE")
             if recover:
@@ -150,7 +154,7 @@ class RootLock:
             if self.pending or os.path.lexists(self.root / ROOT):
                 owners = {}
                 journals, warning = inspect_journals(config, owners=owners)
-                if (warning or set(journals) != self.ids or any(owners.values())
+                if (_move_pending(config) or warning or set(journals) != self.ids or any(owners.values())
                         or any(value[0] not in STABLE for value in journals.values())):
                     raise ValueError("Vault requires writable recovery or inspection")
             yield

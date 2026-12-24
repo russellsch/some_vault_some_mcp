@@ -242,7 +242,7 @@ docker run -p 127.0.0.1:3789:3789 \
 
 Before either launch, create `/var/lib/vault-mcp/locks` as a private directory writable by UID 1000. Use the same host directory for all instances, including launches outside Docker. Keep it separate from the vaults, `/data`, and the shared policy's `index_root` on the host and inside the container.
 
-The example runs the image in legacy mode as UID 1000, mounts the vault read-only at `/opt/vault` and persists the index under `/opt/data`. The service user needs read access to the vault and write access to the index directory. Fastembed runs in the container.
+The example runs the image in legacy mode as UID 1000, mounts the vault read-only at `/opt/vault` and persists the index under `/opt/data`. The service user needs read access to the vault and write access to the index directory. Fastembed runs in the container. For writable bind mounts, run the container as the vault file owner and group so replacements can preserve ownership. With a custom `--user`, also supply a writable home, index and host lock directory.
 
 For shared mode, set `VAULT_CONFIG` and mount the YAML read-only. Mount each vault and private writable index root at the paths in the YAML. Use the same `VAULT_LOCK_DIR` environment setting and bind mount as the legacy example. Shared mode reads its roots and index location from YAML.
 

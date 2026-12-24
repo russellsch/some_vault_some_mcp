@@ -36,6 +36,31 @@ def _witness(store):
     return witness
 
 
+def _create_journal_directory(store, lock, key, folder, *other_artifacts):
+    creating_root = store.stat(ROOT) is None
+    artifacts = (folder, *other_artifacts)
+    if not creating_root:
+        require(all(store.stat(path) is None for path in artifacts))
+    if lock is not None:
+        lock.begin(key)
+    try:
+        if creating_root:
+            store.mkdir(ROOT)
+            creating_root = False
+        store.mkdir(folder)
+    except OSError:
+        # Only this call can prove the failed mkdir preceded any journal writes.
+        if lock is not None:
+            store.check_root()
+            root = store.stat(ROOT)
+            no_artifacts = (root is None if creating_root else
+                            root is not None and all(store.stat(path) is None for path in artifacts))
+            if no_artifacts:
+                store.check_root()
+                lock.finish(key)
+        raise
+
+
 def _load(store, path, split_id):
     info, raw = store.read(path, MAX_JOURNAL, private=True)
     checksum, _, body = raw.partition(b"\n")
@@ -225,14 +250,11 @@ class Transaction:
             if self.s.stat(path):
                 raise EditError("STALE_PLAN", "Destination already exists.")
         lock = getattr(self.config, "root_lock", None)
-        if lock is not None:
-            lock.begin(self.id)
-        if not self.s.stat(ROOT):
-            self.s.mkdir(ROOT)
         folder = self.folder
         if owner is not None:
             self.folder = f"{ROOT}/.initial-{self.id}"
-        self.s.mkdir(self.folder)
+        other = folder if owner is not None else f"{ROOT}/.initial-{self.id}"
+        _create_journal_directory(self.s, lock, self.id, self.folder, other, f"{ROOT}/.done-{self.id}")
         self.files = {}
         self.d = dict(version=plan.manifest["version"], storage_version=STORAGE_VERSION, storage=witness,
                       id=self.id, state="PREPARING", seq=0,

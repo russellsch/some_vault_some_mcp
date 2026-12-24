@@ -248,7 +248,8 @@ async def test_restored_drive_restarts_watcher_and_reconciles(setup):
             assert (await user.call_tool_mcp("get_note", {"path": "Inbox"})).is_error
             assert not runtime.ready and not runtime.gate.is_ready
             await runtime.io(lambda: None)
-            assert old._stopped
+            assert old._stopped and runtime.lock is None
+            RootLock(original, shared=False).close()
             (original / "Inbox.md").write_text("restored contents")
             work.rename(work.parent / "empty")
             original.rename(work)
@@ -579,7 +580,6 @@ async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monke
             result = await user.call_tool_mcp("apply_note_split", {
                 **params, "plan_id": plan["plan_id"], "expected_revision": plan["revision"]})
             assert result.is_error
-            assert service.runtimes["work"].lock.pending
     work.rename(work.parent / "empty")
     detached.rename(work)
     with pytest.raises(ValueError, match="shared recovery"):
@@ -758,3 +758,37 @@ def test_windows_local_entries_reject_offline_and_redirects():
     assert not local_entry(0x400, 0xA0000003)
     assert not local_entry(0x1400, 0x9000301A)
     assert not local_entry(0x400400, 0x9000301A)
+
+@pytest.mark.asyncio
+async def test_legacy_scan_allows_atomic_edits_and_retries_after_transaction(setup, monkeypatch):
+    from contextlib import closing
+    from unittest.mock import Mock
+    from some_vault_some_mcp.server import build_server
+    from some_vault_some_mcp.core import watcher
+
+    root, *_ = setup
+    with closing(RootLock(root, shared=False)) as lock, closing(RootLock(root, shared=False)) as peer:
+        config = VaultMcpConfig(vault_path=str(root), root_lock=lock)
+        with peer.legacy(config):
+            async with Client(build_server(config, None)) as client:
+                await client.call_tool("append_to_note", {"path": "Inbox.md", "content": "captured"})
+                assert "captured" in (root / "Inbox.md").read_text()
+            with pytest.raises(BlockingIOError), lock.legacy(config, transaction=True):
+                pytest.fail("transaction overlapped a scan")
+        with peer.legacy(config, write=True), pytest.raises(BlockingIOError), lock.legacy(config, write=True):
+            pytest.fail("two concurrent writers")
+
+        index = Mock()
+        monkeypatch.setattr(watcher, "incremental_index", index)
+        handler = watcher._VaultEventHandler(str(root), str(root.parent / "db"), None)
+        handler.index_options = {"legacy_config": config}
+        try:
+            with peer.legacy(config, transaction=True):
+                handler._pending.add("Inbox.md")
+                handler._flush()
+                assert handler._pending == {"Inbox.md"} and not handler.is_buffering
+                index.assert_not_called()
+            handler._flush()
+            assert index.call_args.kwargs["only_files"] == {"Inbox.md"}
+        finally:
+            handler.stop()

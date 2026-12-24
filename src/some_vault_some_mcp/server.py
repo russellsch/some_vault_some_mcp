@@ -99,9 +99,11 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             if ctx.method not in {"tools/call", "resources/read"}:
                 return await call_next(ctx)
             lock = config.root_lock
-            write = ctx.method == "tools/call" and (ctx.params or {}).get("name") not in {
-                names.get(key) for key in _READ_ONLY}
-            guard = lock.legacy(config, write=write) if lock else nullcontext()
+            tool = (ctx.params or {}).get("name") if ctx.method == "tools/call" else None
+            write = tool is not None and tool not in {names.get(key) for key in _READ_ONLY}
+            transaction = write and tool in {names.get(key) for key in (
+                "move_note", "apply_note_split", "undo_note_split", "finalize_note_split")}
+            guard = lock.legacy(config, write=write, transaction=transaction) if lock else nullcontext()
             scope = cursor_root.set(binding)
             token = write_root.set(config)
             try:

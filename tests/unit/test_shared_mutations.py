@@ -1,6 +1,8 @@
 """Shared transaction authorization and recovery on a disposable vault."""
 
+import errno
 import os
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,6 +10,7 @@ import pytest
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core.note_source import EditError, fits
+from some_vault_some_mcp.core.ownership import RootLock
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
 from some_vault_some_mcp.shared_mutations import (
     _start_move, delete_shared, managed_link, mutate, needs_recovery, outstanding, recover_shared,
@@ -124,6 +127,98 @@ async def test_move_uses_full_vault_resolution(view):
     view.grants["owner", "Work.md"] = frozenset()
     assert await mutate(view, "move_note", {"old_path": "inbox/idea", "new_path": "inbox/Work"}) == {"moved": True}
     assert ref.read_text() == "[[Work]]"
+
+
+async def test_move_reads_unrelated_note_without_requesting_replacement_metadata(view, monkeypatch):
+    root = view.root
+    (root / "A.md").write_bytes(b"source")
+    (root / "Ref.md").write_bytes(b"[[A]]")
+    (root / "Synced.md").write_bytes(b"locally available note")
+    metadata = Storage.metadata_at
+
+    def read_metadata(store, parent, leaf):
+        if leaf == "Synced.md":
+            raise EditError("UNSUPPORTED_FILESYSTEM", "Replacement attributes are unavailable.")
+        return metadata(store, parent, leaf)
+
+    monkeypatch.setattr(Storage, "metadata_at", read_metadata)
+    assert await mutate(view, "move_note", {"old_path": "A", "new_path": "B"}) == {"moved": True}
+    assert (root / "Ref.md").read_bytes() == b"[[B]]"
+    assert (root / "Synced.md").read_bytes() == b"locally available note"
+
+
+@pytest.mark.parametrize("failure", ["root", "journal", "crash", "artifact"])
+async def test_move_mkdir_failure_retires_only_proven_empty_intent(view, tmp_path, monkeypatch, failure):
+    root = view.root
+    (root / "A.md").write_bytes(b"source")
+    monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
+    view.config.root_identity = root.stat()
+    mkdir = Storage.mkdir
+
+    def fail(store, name):
+        if failure == "root" and name == ROOT:
+            raise PermissionError(errno.EACCES, "transaction directory denied")
+        if name == f"{ROOT}/.move":
+            if failure == "crash":
+                raise Crash
+            if failure == "artifact":
+                mkdir(store, name)
+            raise OSError(errno.ENOSPC, "transaction directory full")
+        mkdir(store, name)
+
+    with closing(RootLock(root, shared=True, state_dir=view.state_dir)) as lock:
+        view.config.root_lock = lock
+        with lock.operation(write=True), monkeypatch.context() as patch:
+            patch.setattr(Storage, "mkdir", fail)
+            with pytest.raises(Crash if failure == "crash" else EditError):
+                await mutate(view, "move_note", {"old_path": "A", "new_path": "B"})
+    assert (root / "A.md").read_bytes() == b"source"
+    assert not (root / "B.md").exists()
+    with closing(RootLock(root, shared=True, state_dir=view.state_dir)) as lock:
+        view.config.root_lock = lock
+        if failure == "crash":
+            with pytest.raises(ValueError, match="ownership"):
+                with lock.operation(write=True):
+                    pytest.fail("missing crash evidence was accepted")
+            assert lock.ids == {"move"}
+        else:
+            with lock.operation(write=True):
+                if failure == "artifact":
+                    assert lock.ids == {"move"}
+                    with pytest.raises(EditError):
+                        recover_shared(view.config, view.state_dir)
+                else:
+                    assert not lock.ids
+                    assert await mutate(view, "move_note", {"old_path": "A", "new_path": "B"}) == {"moved": True}
+
+
+async def test_move_recovery_preflights_later_referrer_before_replacing_any(view, monkeypatch):
+    root = view.root
+    (root / "A.md").write_bytes(b"source")
+    first = root / "First.md"
+    last = root / "Last.md"
+    for ref in (first, last):
+        ref.write_bytes(b"[[A]]")
+    move = Storage.move
+
+    def crash_after_rename(store, src, dst, **options):
+        move(store, src, dst, **options)
+        if (src, dst) == ("A.md", "B.md"):
+            raise Crash
+
+    with monkeypatch.context() as patch, pytest.raises(Crash):
+        patch.setattr(Storage, "move", crash_after_rename)
+        await mutate(view, "move_note", {"old_path": "A", "new_path": "B"})
+    last.write_bytes(b"external edit")
+    journal = root / ROOT / ".move"
+    evidence = {entry.name: entry.read_bytes() for entry in journal.iterdir()}
+    for _ in range(2):
+        with pytest.raises(EditError):
+            recover_shared(view.config, view.state_dir)
+        assert (root / "B.md").read_bytes() == b"source"
+        assert first.read_bytes() == b"[[A]]"
+        assert last.read_bytes() == b"external edit"
+        assert {entry.name: entry.read_bytes() for entry in journal.iterdir()} == evidence
 
 
 @pytest.mark.parametrize("interrupt", [

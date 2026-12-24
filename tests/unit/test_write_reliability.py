@@ -2,6 +2,7 @@
 
 import os
 import stat
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -293,7 +294,7 @@ async def test_move_same_timestamp_reloads_aliases(tmp_path, monkeypatch, linked
 
     def same_stamp(path, *args, **kwargs):
         info = real_stat(path, *args, **kwargs)
-        if path.suffix != ".md":
+        if path.suffix != ".md" or not kwargs.get("follow_symlinks", True):
             return info
         return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=0, st_nlink=info.st_nlink,
                                st_mtime_ns=0, st_ctime_ns=0)
@@ -625,11 +626,15 @@ async def test_zero_file_ids_cannot_turn_a_directory_collision_into_success(tmp_
             context.setattr(os, name, without_id(getattr(os, name)))
         with pytest.raises(OSError):
             exclusive_move(source, dest, tmp_path)
-        with pytest.raises(FileExistsError):
+        # APFS spelling verification refuses a missing root ID before checking the leaf.
+        missing = sys.platform == "darwin"
+        with pytest.raises(ValueError if missing else FileExistsError,
+                           match="identity is unavailable" if missing else None):
             await write.move_note(vault, "A/Foo", "B/Foo")
-        with pytest.raises(ValueError, match="regular"):
+        reason = "identity is unavailable" if missing else "regular"
+        with pytest.raises(ValueError, match=reason):
             await write.delete_note(vault, "B/Foo")
-        with pytest.raises(ValueError, match="regular"):
+        with pytest.raises(ValueError, match=reason):
             await write.move_note(vault, "B/Foo", "C", update_links=False)
     assert source.read_bytes() == b"source"
     assert child.read_bytes() == b"keep"

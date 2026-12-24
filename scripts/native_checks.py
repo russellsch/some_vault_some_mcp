@@ -14,6 +14,8 @@ required = [
     "test_clients_have_independent_access", "test_mcp_split_restart_ownership_and_move",
     "test_legacy_shared_handoff", "test_split_edit_detach_finalize", "test_transaction",
     "test_both_transports_isolate_sessions_and_dispatch", "test_native_crash_recovery",
+    "test_native_process_ownership", "test_native_split_crash_transitions",
+    "test_native_unbound_journal_preserved",
 ]
 
 if Path("tests/integration/test_tag_server.py").is_file():

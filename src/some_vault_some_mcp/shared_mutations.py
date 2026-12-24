@@ -21,7 +21,8 @@ from .core.split_references import _walk
 from .core.split_storage import ROOT, Storage, confined, identity, require
 from .core.storage_identity import root_witness
 from .core.split_transaction import (
-    ID, MAX_JOURNAL, STABLE, Transaction, _encode, apply, change, inspect_journals, recover_note_splits,
+    ID, MAX_JOURNAL, STABLE, Transaction, _create_journal_directory, _encode, apply, change,
+    inspect_journals, recover_note_splits,
 )
 from .tools.split import _run, durable_call, preflight_receipt, status_page
 from .tools.write import _ScannedNote, _delete_entry, _identity, _plan_links
@@ -201,9 +202,8 @@ def _delete(store, _config, rel, before, permanent):
         raise ValueError("NOT_FOUND") from None
 
 
-def _image(info, raw, metadata):
-    return {"inode": identity(info), "size": len(raw), "hash": revision(raw),
-            "metadata": metadata}
+def _image(info, raw):
+    return {"inode": identity(info), "size": len(raw), "hash": revision(raw)}
 
 
 def _move_pending(config):
@@ -273,12 +273,6 @@ class _MoveJournal:
             self.s.create(f"{_MOVE}/next", raw)
             self.s.move(f"{_MOVE}/next", f"{_MOVE}/journal", replace_journal=True)
 
-    def _read(self, path, limit, *, sync=False, allow_resize=False):
-        with self.s.parent(path) as (parent, leaf):
-            info, raw = self.s.read_at(parent, leaf, limit, sync=sync, allow_resize=allow_resize)
-            metadata = self.s.metadata_at(parent, leaf)
-            return info, raw, metadata
-
     def _matches_at(self, parent, leaf, record):
         if record is None:
             return False
@@ -286,8 +280,9 @@ class _MoveJournal:
         if not info or info.st_nlink != 1 or identity(info) != record["inode"]:
             return False
         info, raw = self.s.read_at(parent, leaf, record["size"], allow_resize=True)
-        return raw is not None and info.st_nlink == 1 and _image(
-            info, raw, self.s.metadata_at(parent, leaf)) == record
+        return raw is not None and info.st_nlink == 1 and {
+            **_image(info, raw), "metadata": self.s.metadata_at(parent, leaf)
+        } == record
 
     def _matches(self, path, record):
         with self.s.parent(path) as (parent, leaf):
@@ -315,9 +310,10 @@ class _MoveJournal:
         if not witness:
             raise EditError("UNSUPPORTED_FILESYSTEM", "Safe move recovery is unavailable.")
         self.s.check_root()
-        info, raw, metadata = self._read(old, config.split_scan_max_file_bytes, sync=True)
+        info, raw = self.s.read(old, config.split_scan_max_file_bytes, sync=True)
         require(info.st_nlink == 1 and bool(info.st_ino))
-        original = _image(info, raw, metadata)
+        source_image = _image(info, raw)
+        original = {**source_image, "metadata": self.s.metadata(old)}
         rewrites, images = {}, {}
         root = Path(config.vault_path)
         if updates:
@@ -333,11 +329,11 @@ class _MoveJournal:
                 total += size
                 require(len(scanned) < config.split_scan_max_files and total <= config.split_scan_max_total_bytes)
                 rel = path.relative_to(root).as_posix()
-                candidate, content, metadata = self._read(rel, config.split_scan_max_file_bytes)
+                candidate, content = self.s.read(rel, config.split_scan_max_file_bytes)
                 require(len(content) == size and bool(candidate.st_ino))
-                images[rel] = _image(candidate, content, metadata), candidate.st_nlink
+                images[rel] = _image(candidate, content), candidate.st_nlink
                 scanned[rel] = _ScannedNote(str(path), content, _identity(candidate, 0))
-            require(old in images and images[old] == (original, 1))
+            require(old in images and images[old] == (source_image, 1))
             failed = []
             rewrites = _plan_links(config.vault_path, scanned, old, new, failed, [])
             require(not failed)
@@ -346,11 +342,12 @@ class _MoveJournal:
         for path in rewrites:
             repair_path = new if path == old else path
             _check_move_path(repair_path)
-            before, links = images[path]
+            image, links = images[path]
             physical = root / path
             require(links == 1 and os.access(physical, os.W_OK) and os.access(physical.parent, os.W_OK | os.X_OK))
             if path != old:
                 self._sync(path)
+            before = original if path == old else {**image, "metadata": self.s.metadata(path)}
             repairs.append({"path": repair_path, "before": before, "after": None})
 
         ensure_parents(self.s, new)
@@ -358,13 +355,7 @@ class _MoveJournal:
                 os.access(root / Path(old).parent, os.W_OK | os.X_OK))
         self._sync(old, new)
 
-        if self.lock:
-            self.lock.begin("move")
-        if not self.s.stat(ROOT):
-            self.s.mkdir(ROOT)
-        self.s.mkdir(_MOVE)
-        with self.s.directory(_MOVE):
-            pass
+        _create_journal_directory(self.s, self.lock, "move", _MOVE, _MOVE_DONE)
         self.data = {"version": 2, "seq": 0, "source": old, "destination": new, "original": original,
                      "root": witness, "owner": self.owner, "terminal": False,
                      "case_only": case_only, "repairs": repairs, "dirs": self.s.directories.copy()}
@@ -382,8 +373,11 @@ class _MoveJournal:
             require(set(images) == {path.relative_to(root).as_posix() for path, _ in _walk(root, move=True)
                                     if path.suffix.lower() == ".md"})
             for rel, (image, links) in images.items():
-                info, raw, metadata = self._read(rel, image["size"])
-                require(_image(info, raw, metadata) == image and info.st_nlink == links)
+                info, raw = self.s.read(rel, image["size"])
+                require(_image(info, raw) == image and info.st_nlink == links)
+            for step in repairs:
+                path = old if step["path"] == new else step["path"]
+                require(self._matches(path, step["before"]))
         if authorize:
             authorize()
         require(self._exact(old) and not self._exact(new))
@@ -403,6 +397,7 @@ class _MoveJournal:
         self._sync(source, dest, tmp)
         old, new, temporary = self._exact(source), self._exact(dest), self._exact(tmp)
         require(sum((old, new, temporary)) == 1 and (not temporary or self.data["case_only"]))
+        stages = [(f"{_MOVE}/repair-{i}", step) for i, step in enumerate(repairs)]
         if old or temporary:
             current_source = tmp if temporary else source
             require(self._matches(current_source, original))
@@ -413,16 +408,22 @@ class _MoveJournal:
                 require(self._matches(path, step["before"]))
         else:
             last = repairs[-1] if repairs and repairs[-1]["path"] == dest else None
-            require(self._matches(dest, original) or last is not None and self._matches(dest, last["after"]))
-        expected_entries = {"journal", *(f"repair-{i}" for i in range(len(repairs)))}
+            original_at_destination = self._matches(dest, original)
+            require(original_at_destination or last is not None and self._matches(dest, last["after"]))
+            for stage, step in stages:
+                if self.s.stat(stage):
+                    require(original_at_destination and self._matches(stage, step["after"]) and
+                            self._matches(step["path"], step["before"]))
+                else:
+                    require(self._matches(step["path"], step["after"]))
+        expected_entries = {"journal", *(posixpath.basename(stage) for stage, _ in stages)}
         if temporary:
             expected_entries.add("entry")
         require(set(self.s.entries(_MOVE)) <= expected_entries)
         if temporary:
             self.s.move(tmp, source, verify_source=self._verify(original))
             old = True
-        for i, step in enumerate(repairs):
-            stage = f"{_MOVE}/repair-{i}"
+        for stage, step in stages:
             path = step["path"]
             if self.s.stat(stage):
                 verify = self._verify(step["after"])
