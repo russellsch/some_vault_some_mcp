@@ -73,7 +73,7 @@ async def test_gate_covers_all_writer_classes(tmp_path, monkeypatch):
 async def test_split_edit_detach_finalize(tmp_path):
     config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_editing=True,
                             enable_note_split_apply=True, note_split_grammar="basic-v1")
-    (tmp_path / "A.md").write_text("# Heading\n\nBody.\n\n# Section\n\nNext.\n")
+    (tmp_path / "A.md").write_bytes(b"# Heading\n\nBody.\n\n# Section\n\nNext.\n")
 
     async with Client(build_server(config, None)) as client:
         async def invoke(name, **opts):
