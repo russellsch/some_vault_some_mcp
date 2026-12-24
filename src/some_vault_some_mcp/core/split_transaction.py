@@ -415,7 +415,7 @@ class Transaction:
         _finish(self.s, self.config, done, self.id)
         return {"split_id": self.id, "state": "FINALIZED"}
 
-    def resume(self, *, rollback=False):
+    def resume(self):
         state = self.d["state"]
         # A visible rename or link may have been interrupted before its directory sync.
         folders = [self.folder]
@@ -455,8 +455,7 @@ class Transaction:
             self.originals()
             self.save(state="SOURCE_MOVED")
         if self.d["state"] == "SOURCE_MOVED":
-            if self.s.stat(self.paths[0]) or not rollback:
-                return self.commit()
+            return self.commit()
         self.verify_private()
         self.save(state="ROLLING_BACK")
         return self.restore()
@@ -480,10 +479,15 @@ def _finish(store, config, marker, split_id):
     evidence = store.stat(marker)
     require(evidence is not None)
     data = _terminal(store, marker, split_id)
+    folder = f"{ROOT}/{split_id}"
+    if store.stat(folder):
+        with store.directory(folder) as parent:
+            store.sync(parent)
+    with store.directory(ROOT) as parent:
+        store.sync(parent)
     lock = getattr(config, "root_lock", None)
     if lock is not None:
         lock.finish(split_id)
-    folder = f"{ROOT}/{split_id}"
     if store.stat(folder):
         def check_folder(parent, leaf):
             current = store.stat_at(parent, leaf)
@@ -504,11 +508,11 @@ def _entries(store):
     return store.entries(ROOT)
 
 
-def _recover(store, config, name, *, rollback=False):
+def _recover(store, config, name):
     tx = Transaction(store, config, name)
     try:
         tx.load(resume=True)
-        return tx.resume(rollback=rollback)
+        return tx.resume()
     except _FAILURES as error:
         if isinstance(error, OSError) and error.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
             return {"split_id": name, "state": "RECOVERY_BLOCKED_READ_ONLY"}
@@ -650,7 +654,7 @@ def apply(store, config, path, plan_id, expected_revision, target, owner=None, a
         return tx.apply(plan, target, owner)
     except _FAILURES as error:
         if tx.s.stat(ROOT) and tx.s.stat(tx.folder):
-            result = _recover(tx.s, config, tx.id, rollback=owner is None)
+            result = _recover(tx.s, config, tx.id)
             if result["state"] != "FINALIZED":
                 return result
         if isinstance(error, EditError):

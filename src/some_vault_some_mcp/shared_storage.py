@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .core.paths import EXCLUDED_DIRS, valid_component
+from .core.paths import EXCLUDED_DIRS, local_entry, valid_component
 
 if TYPE_CHECKING:
     from .shared_policy import Policy
@@ -116,13 +116,9 @@ def _windows_entry(path: Path, *, allow_symlink: bool) -> str:
                               w.LPCWSTR, ctypes.c_int, w.BOOL)
         if compare(path.name, -1, data.alternate, -1, True) not in (1, 3):
             raise ValueError("Short filename aliases are unavailable")
-    # Only known hydrated Cloud Files tags may pass as ordinary entries.
-    if data.attributes & (0x1000 | 0x40000 | 0x400000):  # OFFLINE / RECALL
-        raise ValueError("File data is unavailable locally")
-    if data.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-        cloud = data.tag & ~0xF000 == 0x9000001A
-        if not cloud and not (allow_symlink and data.tag == stat.IO_REPARSE_TAG_SYMLINK):
-            raise ValueError("Reparse points are unavailable")
+    if not local_entry(data.attributes, data.tag) and not (
+            allow_symlink and data.tag == stat.IO_REPARSE_TAG_SYMLINK):
+        raise ValueError("File is offline or redirected")
     return data.name
 
 
@@ -363,13 +359,6 @@ def _case_rules(parent: Path) -> tuple[bool | None, bool | None]:
             finally:
                 _windows_api("CloseHandle", w.BOOL, w.HANDLE)(handle)
     return None, None
-
-
-def case_sensitive(root: Path) -> bool:
-    try:
-        return _case_rules(root)[0] is not False
-    except OSError:
-        return True
 
 
 def _missing_names(parent: Path | None, left: str, right: str) -> bool | None:

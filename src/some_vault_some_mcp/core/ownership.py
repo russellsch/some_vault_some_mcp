@@ -48,9 +48,11 @@ class RootLock:
         return f"{volume:x}-{info.st_ino:x}.lock"
 
     def __init__(self, root, *, shared, state_dir=None, configured=None):
+        from ..shared_storage import root_topology
         self.configured = Path(configured or root).absolute()
         self.root = Path(root).resolve(strict=True)
         self.claim = self.root.stat()
+        self.topology = root_topology(self.root)
         self.witness = root_witness(self.root)
         self.activation = secrets.token_hex(16)
         self.identity = self.key(self.root)
@@ -84,6 +86,11 @@ class RootLock:
                 and os.path.samestat(os.fstat(self.file.fileno()), self.path.stat())
                 and self.witness == root_witness(self.root)):
             raise ValueError("VAULT_NOT_AVAILABLE")
+
+    def verify(self):
+        from ..shared_storage import root_topology
+        self.check()
+        return self.topology == root_topology(self.root)
 
     def _load(self):
         record = self.path.read_bytes()
@@ -134,6 +141,8 @@ class RootLock:
         from .split_transaction import STABLE, inspect_journals, recover_note_splits
         from ..shared_mutations import _recover_move
         with self.operation(write=write):
+            if not self.verify():
+                raise ValueError("VAULT_NOT_AVAILABLE")
             if recover:
                 _recover_move(config, None)
                 recover_note_splits(config)
@@ -145,6 +154,8 @@ class RootLock:
                         or any(value[0] not in STABLE for value in journals.values())):
                     raise ValueError("Vault requires writable recovery or inspection")
             yield
+            if not self.verify():
+                raise ValueError("VAULT_NOT_AVAILABLE")
 
     def _store(self, pending):
         self.check()

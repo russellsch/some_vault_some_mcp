@@ -403,16 +403,24 @@ class _MoveJournal:
         self._sync(source, dest, tmp)
         old, new, temporary = self._exact(source), self._exact(dest), self._exact(tmp)
         require(sum((old, new, temporary)) == 1 and (not temporary or self.data["case_only"]))
-        if temporary:
-            self.s.move(tmp, source, verify_source=self._verify(original))
-            old = True
-        if old:
-            require(self._matches(source, original))
+        if old or temporary:
+            current_source = tmp if temporary else source
+            require(self._matches(current_source, original))
+            # A local writer may have moved the original back after link repairs.
+            # Prove every before-image before rolling back any part of the move.
+            for step in repairs:
+                path = current_source if step["path"] == dest else step["path"]
+                require(self._matches(path, step["before"]))
         else:
             last = repairs[-1] if repairs and repairs[-1]["path"] == dest else None
             require(self._matches(dest, original) or last is not None and self._matches(dest, last["after"]))
         expected_entries = {"journal", *(f"repair-{i}" for i in range(len(repairs)))}
+        if temporary:
+            expected_entries.add("entry")
         require(set(self.s.entries(_MOVE)) <= expected_entries)
+        if temporary:
+            self.s.move(tmp, source, verify_source=self._verify(original))
+            old = True
         for i, step in enumerate(repairs):
             stage = f"{_MOVE}/repair-{i}"
             path = step["path"]
@@ -443,9 +451,12 @@ class _MoveJournal:
         require(terminal["terminal"])
         self._bind_dirs(terminal)
         if self.s.stat(_MOVE):
-            require(not self.s.entries(_MOVE))
+            with self.s.directory(_MOVE) as folder:
+                require(not os.listdir(folder))
+                self.s.sync(folder)
         journals, warning = inspect_journals(self.config)
         require(not warning and all(state in STABLE for state, *_ in journals.values()))
+        self._sync(_MOVE_DONE)
         if self.lock:
             self.lock.finish("move")
         if self.s.stat(_MOVE):

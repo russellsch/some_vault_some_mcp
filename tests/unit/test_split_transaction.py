@@ -209,7 +209,10 @@ async def test_substitution_during_quarantine(vault, monkeypatch):
 
 
 @pytest.mark.parametrize("swap", ["symlink", "directory"])
-async def test_swapped_destination_cannot_receive_link_outside_vault(vault, monkeypatch, swap):
+@pytest.mark.parametrize("named", [False, pytest.param(True, marks=linux_only)])
+async def test_swapped_destination_cannot_receive_link_outside_vault(vault, monkeypatch, swap, named):
+    if named:
+        monkeypatch.setattr(storage, "_confine", lambda fd: False)
     root, config, _ = vault
     folder = root / "destination"
     folder.mkdir()
@@ -248,8 +251,7 @@ async def test_swapped_destination_cannot_receive_link_outside_vault(vault, monk
     else:
         assert result["state"] == "NEEDS_ATTENTION"
         assert (outside / "Long.md").read_bytes() == ORIGINAL
-        if platform.system() == "Linux":
-            assert list(outside.iterdir()) == [outside / "Long.md"]
+        assert list(outside.iterdir()) == [outside / "Long.md"]
         if swap == "directory":
             assert list(folder.iterdir()) == []
 
@@ -952,3 +954,122 @@ async def test_terminal_only_recovery_retires_pending_owner_after_evidence(vault
     recover_note_splits(config)
     recover_note_splits(config)
     assert not list(transactions.iterdir())
+
+
+
+async def test_transient_handoff_error_finishes_hub(vault, monkeypatch):
+    import errno
+
+    root, config, plan = vault
+    move = storage.Storage.move
+
+    def interrupted(store, src, dst, **kwargs):
+        move(store, src, dst, **kwargs)
+        if dst.endswith("/original"):
+            raise OSError(errno.EIO, "Interrupted original handoff")
+
+    monkeypatch.setattr(storage.Storage, "move", interrupted)
+    result = await apply(vault)
+    assert result["state"] == "HUB_COMMITTED"
+    assert (root / plan.path).read_bytes() == plan.hub
+    assert (root / storage.ROOT / result["split_id"] / "original").read_bytes() == ORIGINAL
+    recover_note_splits(config)
+    assert get_note_split_status(config, result["split_id"])["state"] == "HUB_COMMITTED"
+
+
+@pytest.mark.parametrize("folder_first", [False, True])
+async def test_terminal_sync_failure_preserves_owner(vault, monkeypatch, folder_first):
+    import errno
+
+    root, config, _ = vault
+    transactions = root / storage.ROOT
+    move = storage.Storage.move
+    sync = storage.Storage.sync
+
+    class Owner:
+        pending = None
+
+        def begin(self, split_id):
+            self.pending = split_id
+
+        def finish(self, split_id):
+            assert self.pending == split_id
+            self.pending = None
+
+    config.root_lock = Owner()
+    sid = (await apply(vault))["split_id"]
+    marker = transactions / f".done-{sid}"
+
+    def interrupted(store, src, dst, **kwargs):
+        move(store, src, dst, **kwargs)
+        if dst.endswith(f".done-{sid}"):
+            raise Crash
+
+    with monkeypatch.context() as patch, pytest.raises(Crash):
+        patch.setattr(storage.Storage, "move", interrupted)
+        await finalize_note_split(config, sid)
+
+    blocked = transactions / sid if folder_first else transactions
+
+    def fail_sync(parent):
+        if os.path.samestat(storage.Storage.parent_stat(parent), blocked.stat()):
+            raise OSError(errno.EIO, "Terminal directory sync failed")
+        sync(parent)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.Storage, "sync", staticmethod(fail_sync))
+        recover_note_splits(config)
+        assert marker.is_file() and config.root_lock.pending == sid
+    recover_note_splits(config)
+    assert not marker.exists() and config.root_lock.pending is None
+
+
+@pytest.mark.parametrize("operation", ["move-source", "move-destination", "remove"])
+@posix_only
+def test_mutation_refuses_already_displaced_parent(vault, operation):
+    root, _, _ = vault
+    (root / "source").mkdir()
+    (root / "target").mkdir()
+    (root / "source/file").write_bytes(b"original")
+    outside = root.parent / "outside"
+    with storage.Storage(root) as store:
+        with store.directory("source") as src, store.directory("target") as dst:
+            name = "target" if operation == "move-destination" else "source"
+            (root / name).rename(outside)
+            (root / name).mkdir()
+            with pytest.raises(EditError):
+                if operation == "remove":
+                    store.remove_at(src, "file")
+                else:
+                    store.move_at(src, "file", dst, "file")
+    if operation == "move-destination":
+        assert (root / "source/file").read_bytes() == b"original"
+        assert not list(outside.iterdir())
+    else:
+        assert (outside / "file").read_bytes() == b"original"
+
+
+def test_windows_hydrated_tag_keeps_supported_attributes_and_refuses_pin_loss():
+    import stat
+    from types import SimpleNamespace
+
+    note = SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x420, st_reparse_tag=0x9000001A)
+    assert storage._windows_write_attributes(note) == 0x20
+    note.st_file_attributes |= 0x80000  # User requested an always-local file.
+    assert storage._plain(note)
+    with pytest.raises(EditError) as error:
+        storage._windows_write_attributes(note)
+    assert error.value.code == "UNSUPPORTED_FILESYSTEM"
+    note.st_file_attributes |= 0x1000  # Offline
+    assert not storage._plain(note)
+
+
+def test_mac_acl_inheritance_for_regular_files():
+    inherited = (
+        "!#acl 1\n"
+        "user:00112233-4455-6677-8899-AABBCCDDEEFF:::allow,file_inherit,limit_inherit:read,write\n"
+        "group:00112233-4455-6677-8899-001122334455:::deny,directory_inherit:delete\n"
+    )
+    assert storage._mac_inherited_acl(inherited) == (
+        "!#acl 1\nuser:00112233-4455-6677-8899-AABBCCDDEEFF:::allow,inherited:read,write\n"
+    )

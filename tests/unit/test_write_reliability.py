@@ -295,7 +295,7 @@ async def test_move_same_timestamp_reloads_aliases(tmp_path, monkeypatch, linked
         info = real_stat(path, *args, **kwargs)
         if path.suffix != ".md":
             return info
-        return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=0,
+        return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=0, st_nlink=info.st_nlink,
                                st_mtime_ns=0, st_ctime_ns=0)
 
     def targets():

@@ -91,13 +91,9 @@ async def _in_vault(ctx, cancelled, function, *args):
 class _Filters:
     folder: str
     tags: frozenset[str]
-    case_sensitive: bool
-
-    def _path(self, value):
-        return value if self.case_sensitive else value.casefold()
 
     def _inside(self, path, folder):
-        return not folder or self._path(path).startswith(self._path(folder) + "/")
+        return not folder or path.startswith(folder + "/")
 
     def file(self, ctx, path):
         if not self._inside(path, self.folder):
@@ -108,7 +104,7 @@ class _Filters:
             return False
 
     def prefix(self, ctx, prefix):
-        if self._inside(self.folder, prefix) or self._path(prefix) == self._path(self.folder):
+        if self._inside(self.folder, prefix) or prefix == self.folder:
             return ctx.may_read_prefix(self.folder)
         return self._inside(prefix, self.folder) and ctx.may_read_prefix(prefix)
 
@@ -293,7 +289,13 @@ def _status(ctx, cancelled, ranked):
 
 def _prepare(ctx, cancelled, ranked, folder, tags):
     reason = _status(ctx, cancelled, ranked)
-    return reason, None if reason else _Filters(folder, tags, ctx.case_sensitive)
+    if not reason and folder:
+        from .shared_storage import canonical_relative
+        try:
+            folder = canonical_relative(ctx.config.vault_path, folder, prospective=True)
+        except (OSError, ValueError):
+            return "unreadable", None
+    return reason, None if reason else _Filters(folder, tags)
 
 
 def _rank_vault(ctx, cancelled, filters, consume, expected=None):

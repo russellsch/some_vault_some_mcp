@@ -722,3 +722,39 @@ async def test_unmanaged_links_are_excluded_from_legacy_reads(setup):
     assert "Alias.md" not in walk_vault(str(work))
     async with Client(build_server(VaultMcpConfig(vault_path=str(work)), None)) as client:
         assert (await client.call_tool_mcp("get_note", {"path": "Alias"})).is_error
+
+
+async def test_reconnected_peer_still_reserves_old_tree(setup):
+    work, other, _, start = setup
+    with start() as service:
+        work.rename(other / "Nested")
+        work.mkdir()
+        (work / "Fresh.md").write_text("replacement")
+        runtime = service.runtimes["work"]
+        assert not runtime.valid()
+        await runtime.reconnect()
+        assert runtime.ready
+        async with Client(build_shared_server(service, "viewer")) as user:
+            result = await user.call_tool_mcp("get_note", {"path": "Nested/Hidden.md"})
+            assert result.is_error and "classified" not in str(result)
+
+
+async def test_discovery_rechecks_changed_roots(setup):
+    work, _, data, start = setup
+    data["vaults"]["other"]["features"]["daily_notes"] = False
+    with start() as service:
+        async with Client(build_shared_server(service, "user"), mode="legacy") as client:
+            assert "get_daily_note" in {t.name for t in await client.list_tools()}
+            detached = work.rename(work.parent / "unavailable")
+            assert "get_daily_note" not in {t.name for t in await client.list_tools()}
+            detached.rename(work)
+            assert "get_daily_note" in {t.name for t in await client.list_tools()}
+
+
+def test_windows_local_entries_reject_offline_and_redirects():
+    from some_vault_some_mcp.core.paths import local_entry
+
+    assert local_entry(0x400, 0x9000301A)
+    assert not local_entry(0x400, 0xA0000003)
+    assert not local_entry(0x1400, 0x9000301A)
+    assert not local_entry(0x400400, 0x9000301A)

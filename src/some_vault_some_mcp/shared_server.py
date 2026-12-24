@@ -53,12 +53,17 @@ class Gateway:
         if self.on_activation:
             self.on_activation()
 
-    async def refresh(self, *, inventory=False, vault=None):
+    async def refresh(self, *, discovery=False, vault=None):
         async def check(runtime):
             if not runtime.ready and vault in (None, "*", runtime.vault):
                 await runtime.reconnect()
-            elif inventory:
-                await runtime.io(runtime.valid)
+            elif discovery and runtime.lock:
+                # Clients can rediscover tools before unrelated calls. Avoid
+                # queueing discovery behind a blocked vault worker.
+                try:
+                    await asyncio.to_thread(runtime.lock.check)
+                except (OSError, ValueError):
+                    await runtime.io(runtime.valid)
         await asyncio.gather(*(check(runtime) for runtime in self.service.runtimes.values()))
         self._refresh_views()
 
@@ -75,7 +80,7 @@ class Gateway:
         return self.cursors[token][1]
 
     async def inventory(self, cursor):
-        await self.refresh(inventory=True)
+        await self.refresh()
         try:
             default = self.policy.resolve(self.identity, None)
         except ValueError:
@@ -257,7 +262,7 @@ def build_shared_server(service, identity):
     installed = set()
     resources = {}
 
-    class Discover(Middleware):
+    class SessionRoots(Middleware):
         async def on_request(self, context, call_next):
             # MCP handshake connections retain state. Sessionless calls have no
             # previous connection to invalidate and still check the dispatch nonce.
@@ -266,13 +271,18 @@ def build_shared_server(service, identity):
             roots = connection.state.setdefault("vault_activations", active) if connection else active
             token = gateway.session_roots.set(roots)
             try:
-                if context.method in {"tools/list", "resources/list", "resources/templates/list"}:
-                    await gateway.refresh()
                 return await call_next(context)
             finally:
                 gateway.session_roots.reset(token)
 
-    server.add_middleware(Discover())
+    async def discover(request, call_next):
+        # FastMCP also lists tools internally while dispatching a single call.
+        if request.method in {"tools/list", "resources/list", "resources/templates/list"}:
+            await gateway.refresh(discovery=True)
+        return await call_next(request)
+
+    server._mcp_server.middleware.append(discover)
+    server.add_middleware(SessionRoots())
 
     def publish():
         visible = {"list_vaults"}.union(*(view.names for view in gateway.views.values()))

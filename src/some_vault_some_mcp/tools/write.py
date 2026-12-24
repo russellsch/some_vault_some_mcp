@@ -33,6 +33,7 @@ from some_vault_some_mcp.core.note_source import EditError, body_offset
 from some_vault_some_mcp.core.split_references import _Candidates, _PARSER, hub_target
 from some_vault_some_mcp.core.paths import (
     check_blocked_suffixes,
+    redirected,
     discoverable_note_path,
     ensure_md_extension,
     resolve_vault_path,
@@ -283,7 +284,7 @@ async def move_note(
     except FileNotFoundError:
         pass
     else:
-        if not stat.S_ISREG(leaf.st_mode) or getattr(leaf, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        if not stat.S_ISREG(leaf.st_mode) or redirected(leaf):
             raise FileExistsError("Move destination is a link or nonregular file. Choose another path.")
 
     # Some case-insensitive hosts canonicalize an existing leaf during path

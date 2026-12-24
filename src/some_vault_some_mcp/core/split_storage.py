@@ -4,17 +4,19 @@ import ctypes
 import errno
 import os
 import platform
+import re
 import stat
 import struct
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import copy_context
 from pathlib import Path
 
 from .atomic_write import mark_mutation
 from .exclusive_move import exclusive_move_at
 from .note_source import EditError
+from .paths import local_entry, valid_component
 
 ROOT = ".vault-mcp-transactions"
 
@@ -95,17 +97,23 @@ def _parts(path):
     if os.sep != "/":
         path = path.replace(os.sep, "/")
     names = path.split("/") if path else []
-    for name in names:
-        require(name not in ("", ".", "..") and "\0" not in name)
-        if os.name == "nt":
-            require(not name.endswith((".", " ")) and not Path(name).is_reserved()
-                    and not any(character in ':*?"<>|' or ord(character) < 32 for character in name))
+    require(all(valid_component(name, literal_backslash=True) for name in names))
     return names
 
 
 def _plain(info):
-    return not (stat.S_ISLNK(info.st_mode) or
-                getattr(info, "st_file_attributes", 0) & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    return not stat.S_ISLNK(info.st_mode) and local_entry(getattr(info, "st_file_attributes", 0),
+                                                        getattr(info, "st_reparse_tag", 0))
+
+
+def _windows_write_attributes(info):
+    require(_plain(info))
+    # A hydrated provider tag describes local bytes. Pin intent and other
+    # attributes outside the supported set cannot be copied onto a plain stage.
+    attrs = info.st_file_attributes & ~stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if attrs & ~0x20A7:
+        unsupported()
+    return attrs or 0x80  # FILE_ATTRIBUTE_NORMAL
 
 
 def _winapi(library, name, restype, *argtypes):
@@ -125,6 +133,8 @@ _PTR = ctypes.c_void_p
 _UINT = ctypes.c_uint32
 _STR = ctypes.c_wchar_p
 _PRIVATE_DACL = "D:P(A;OICI;FA;;;OW)"  # Protected ACL granting access to the owner.
+_PRIVATE_ROOTS = {ROOT, ".vault-mcp-stages"}
+_POSIX_ACLS = {"system.posix_acl_access", "system.posix_acl_default"}
 
 
 @contextmanager
@@ -158,7 +168,14 @@ def _win_security_text(descriptor, flags):
                       ctypes.c_int, _PTR, _UINT, _UINT, ctypes.POINTER(_STR), _PTR)
     _wincheck(convert(descriptor, 1, flags, ctypes.byref(string), None))
     try:
-        return string.value
+        value = string.value
+        owner, label, dacl = value.partition("D:")
+        if label:
+            flags, ace, tail = dacl.partition("(")
+            if ace:
+                # Auto-inheritance bookkeeping can differ for equivalent security descriptors.
+                value = owner + label + flags.replace("AI", "").replace("AR", "") + ace + tail
+        return value
     finally:
         _winapi("kernel32", "LocalFree", _PTR, _PTR)(string)
 
@@ -210,11 +227,14 @@ def _win_check_streams(path):
 
 def _private(info, path=None, *, directory=False):
     if os.name == "nt":
-        flags, _, ace = _win_security(path, 4).removeprefix("D:").partition("(")
+        acl = _win_security(path, 4)
+        match = re.fullmatch(r"D:(P?)\(A;((?:OI|CI|ID)*);(?:FA|0x1[fF]01[fF][fF]);;;(?:OW|S-1-3-4)\)", acl)
+        require(match is not None)
+        flag_set = set(re.findall("..", match[2]))
         if directory:
-            require("P" in flags and ace == "A;OICI;FA;;;OW)")
+            require(match[1] == "P" and flag_set == {"OI", "CI"})
         else:
-            require(ace == "A;ID;FA;;;OW)")
+            require(flag_set <= {"ID"})
     else:
         require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
 
@@ -227,6 +247,10 @@ def _pin_windows(path, access=0xA1):
     if handle == _PTR(-1).value:
         raise ctypes.WinError()
     try:
+        attrs = (_UINT * 2)()
+        get_attrs = _winapi("kernel32", "GetFileInformationByHandleEx", ctypes.c_int, _PTR, ctypes.c_int, _PTR, _UINT)
+        _wincheck(get_attrs(handle, 9, attrs, ctypes.sizeof(attrs)))  # FileAttributeTagInfo
+        require(local_entry(*attrs))
         yield handle
     finally:
         _winapi("kernel32", "CloseHandle", ctypes.c_int, _PTR)(handle)
@@ -289,12 +313,43 @@ def _mac_acl(fd, value=None):
         if not address:
             _syscall(-1)
         try:
-            text = ctypes.string_at(address).decode()
-            return text if any(line and not line.startswith("!") for line in text.splitlines()) else ""
+            header, *lines = ctypes.string_at(address).decode().splitlines()
+            entries = []
+            for line in lines:
+                kind, uuid, _name, _id, flags, *permissions = line.split(":")
+                entries.append(":".join((kind, uuid, "", "", flags, *permissions)))
+            return "\n".join((header, *entries, "")) if entries else ""
         finally:
             libc.acl_free(address)
     finally:
         libc.acl_free(acl)
+
+
+def _mac_inherited_acl(acl):
+    entries = []
+    for line in acl.splitlines()[1:]:
+        kind, uuid, name, number, tags, *permissions = line.split(":")
+        action, *flags = tags.split(",")
+        if "file_inherit" in flags:
+            # New regular files keep the permission and mark the ACE inherited.
+            entries.append(":".join((kind, uuid, name, number, f"{action},inherited", *permissions)))
+    return "\n".join(("!#acl 1", *entries, "")) if entries else ""
+
+
+def _private_acl(fd, *, newly_created=False):
+    if sys.platform == "darwin":
+        if _mac_acl(fd):
+            require(newly_created)
+            call = ctypes.CDLL(None, use_errno=True).acl_delete_fd_np
+            _syscall(call(fd, 0x100))
+            require(not _mac_acl(fd))
+        return
+    acl = _POSIX_ACLS.intersection(os.listxattr(fd))
+    if acl:
+        require(newly_created)
+        for name in sorted(acl):
+            os.removexattr(fd, name)
+        require(not _POSIX_ACLS.intersection(os.listxattr(fd)))
 
 
 class Storage:
@@ -302,6 +357,7 @@ class Storage:
         self.path = os.path.abspath(path)
         self.expected = expected
         self.directories = {}
+        self.parents = {}
         self.stack = ExitStack()
         self.anonymous = False
 
@@ -385,13 +441,31 @@ class Storage:
                     info = self.parent_stat(fd)
                     require(_plain(info) and stat.S_ISDIR(info.st_mode))
                     self._same_volume(info, fd)
-                    if names[0] in (ROOT, ".vault-mcp-stages"):
+                    if names[0] in _PRIVATE_ROOTS:
                         _private(info, fd, directory=True)
+                        if os.name != "nt":
+                            _private_acl(fd)
                     require(self.directories.setdefault(prefix, identity(info)) == identity(info))
-                yield fd
+                if os.name == "nt":
+                    yield fd
+                else:
+                    self.parents[fd] = "/".join(names)
+                    try:
+                        yield fd
+                    finally:
+                        self.parents.pop(fd)
             finally:
                 if os.name != "nt":
                     os.close(fd)
+
+    def check_parent(self, parent):
+        if os.name == "nt":
+            path = Path(parent).relative_to(self.path).as_posix()
+            path = "" if path == "." else path
+        else:
+            path = self.parents[parent]
+        with self.directory(path) as current:
+            require(self.parent_identity(current) == self.parent_identity(parent))
 
     @contextmanager
     def parent(self, path):
@@ -416,10 +490,11 @@ class Storage:
             return sorted(os.listdir(fd))
 
     def mkdir(self, path):
+        private = _parts(path)[0] in _PRIVATE_ROOTS
         with self.parent(path) as (fd, name):
             if os.name == "nt":
                 dest = os.path.join(fd, name)
-                if _parts(path)[0] in (ROOT, ".vault-mcp-stages"):
+                if private:
                     class SecurityAttributes(ctypes.Structure):
                         _fields_ = [("length", _UINT), ("descriptor", _PTR), ("inherit", ctypes.c_int)]
 
@@ -431,11 +506,18 @@ class Storage:
                     os.mkdir(dest)
             else:
                 os.mkdir(name, 0o700, dir_fd=fd)
+                if private:
+                    child = os.open(name, self.flags, dir_fd=fd)
+                    try:
+                        info = os.fstat(child)
+                        self._same_volume(info, child)
+                        _private(info)
+                        _private_acl(child, newly_created=True)
+                    finally:
+                        os.close(child)
             self.sync(fd)
-        with self.directory(path) as fd:
-            if (os.name != "nt" and _parts(path)[0] in (ROOT, ".vault-mcp-stages") and
-                    (_fd_xattrs(fd) or sys.platform == "darwin" and _mac_acl(fd))):
-                unsupported()
+        with self.directory(path):
+            pass
 
     def stat_at(self, parent, leaf):
         require(_parts(leaf) == [leaf])
@@ -499,9 +581,7 @@ class Storage:
     def metadata_at(self, parent, leaf):
         with self._open_at(parent, leaf) as (info, stream):
             if os.name == "nt":
-                attrs = info.st_file_attributes
-                if attrs & ~0xA7:  # Normal, archive, system, hidden and read-only.
-                    unsupported()
+                attrs = _windows_write_attributes(info)
                 path = os.path.join(parent, leaf)
                 _win_check_streams(path)
                 return {"attrs": attrs, "security": _win_security(path, 7)}
@@ -522,12 +602,10 @@ class Storage:
         if os.name == "nt":
             return {"attrs": 0x20, "security": _win_inherited_security(parent)}  # Archive
         info = os.fstat(parent)
-        gid = info.st_gid if info.st_mode & stat.S_ISGID else os.getegid()
+        gid = info.st_gid if sys.platform == "darwin" or info.st_mode & stat.S_ISGID else os.getegid()
         result = {"posix": [os.geteuid(), gid, stat.S_IFREG | 0o600], "xattrs": {}}
         if sys.platform == "darwin":
-            if _mac_acl(parent).strip():
-                unsupported()
-            result.update(acl="", flags=0)
+            result.update(acl=_mac_inherited_acl(_mac_acl(parent)), flags=0)
         else:
             default_acl = _fd_xattrs(parent).get("system.posix_acl_default")
             if default_acl:
@@ -578,7 +656,7 @@ class Storage:
                     opened(identity(info))
                 if os.name != "nt":
                     _private(info)
-                elif _parts(path)[0] in (ROOT, ".vault-mcp-stages"):
+                elif _parts(path)[0] in _PRIVATE_ROOTS:
                     _private(info, os.path.join(fd, name))
                 stream.write(raw)
                 stream.flush()
@@ -597,18 +675,33 @@ class Storage:
     def publish(self, stage, path):
         # Each output and its recovery witness share the staged file's owner-only permissions.
         with self.parent(stage) as (src, name), self.parent(path) as (dst, leaf):
-            self.check_root()
+            before = self.stat_at(src, name)
+            require(before is not None and stat.S_ISREG(before.st_mode) and before.st_nlink == 1)
+            self.check_parent(src)
+            self.check_parent(dst)
             if os.name == "nt":
                 os.link(os.path.join(src, name), os.path.join(dst, leaf))
             else:
                 os.link(name, leaf, src_dir_fd=src, dst_dir_fd=dst, follow_symlinks=False)
+                try:
+                    self.check_parent(src)
+                    self.check_parent(dst)
+                except (EditError, OSError):
+                    # The last approved directory moved. Withdraw only our new link.
+                    with suppress(EditError, OSError):
+                        linked = self.stat_at(dst, leaf)
+                        if linked is not None and os.path.samestat(linked, before) and linked.st_nlink == 2:
+                            os.unlink(leaf, dir_fd=dst)
+                            self.sync(dst)
+                    raise
             mark_mutation(os.path.join(self.path, path))
             self.sync(dst)
 
     def move_at(self, src, name, dst, leaf, *, replace=False):
         require(_parts(name) == [name] and _parts(leaf) == [leaf])
-        self.check_root()
         require(name in os.listdir(src))
+        self.check_parent(src)
+        self.check_parent(dst)
         exclusive_move_at(src, name, dst, leaf, replace=replace)
 
     def move(self, source, target, *, replace_journal=False, verify_source=None):
@@ -625,7 +718,7 @@ class Storage:
 
     def remove_at(self, fd, name, *, directory=False):
         require(_parts(name) == [name] and name in os.listdir(fd))
-        self.check_root()
+        self.check_parent(fd)
         remove = os.rmdir if directory else os.unlink
         if os.name == "nt":
             remove(os.path.join(fd, name))

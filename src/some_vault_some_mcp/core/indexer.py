@@ -500,7 +500,7 @@ def _arrow_schema(dimensions: int):
 def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
                          excluded_dirs=None, may_visit=None, may_read=None,
                          check_cancelled=None) -> VaultScan:
-    from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded, _legacy_link
+    from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded, _legacy_link, redirected
     from ..shared_storage import canonical_relative
 
     vault = Path(vault_path)
@@ -532,9 +532,8 @@ def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
             path = Path(entry.path)
             directory_probe = True
             try:
-                if shared and (entry.is_symlink() or (os.name == "nt" and getattr(
-                        entry.stat(follow_symlinks=False), "st_file_attributes", 0
-                ) & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+                if shared and (entry.is_symlink() or os.name == "nt" and redirected(
+                        entry.stat(follow_symlinks=False))):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     if (not excluded(f"{rel}/_") and (may_visit is None or may_visit(rel))
@@ -977,7 +976,7 @@ def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: 
         except Exception:
             watcher = None
         if not startup and watcher is not None and watcher.is_buffering:
-            options = {} if shared_config is None else dict(shared_config=shared_config, verify_root=verify_root)
+            options = {} if shared_config is None and verify_root is None else dict(shared_config=shared_config, verify_root=verify_root)
             return full_index(vault_path, db_path, provider, batch_size, watcher=watcher, **options)
     start = time.time()
     with _reindex_lock(db_path), _database_lock(db_path), ExitStack() as cutover:

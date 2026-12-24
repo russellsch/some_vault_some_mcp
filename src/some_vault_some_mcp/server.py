@@ -573,7 +573,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             # Prior failure — fall through and retry, recovering on success.
         from some_vault_some_mcp.tools.index import vault_reindex as _reindex
         try:
-            result = _reindex(vault_path, db_path, provider, single_file=path)
+            result = _reindex(vault_path, db_path, provider, single_file=path,
+                              verify_root=config.root_lock.verify if config.root_lock else None)
         except AmbiguousNoteError as exc:
             return ToolResult(content=str(exc), is_error=True)
         except Exception as e:

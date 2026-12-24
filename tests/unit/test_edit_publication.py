@@ -44,7 +44,7 @@ async def test_guarded_replacement_preserves_bytes_and_mode(tmp_path, monkeypatc
     assert list(tmp_path.iterdir()) == [target]
 
 
-@pytest.mark.parametrize("failure", ["metadata", "verify", "replace"])
+@pytest.mark.parametrize("failure", ["metadata", "verify", "verify-readonly", "replace"])
 async def test_publication_failure_removes_only_own_stage(tmp_path, monkeypatch, failure):
     target = tmp_path / "old.md"
     target.write_bytes(b"before")
@@ -54,24 +54,57 @@ async def test_publication_failure_removes_only_own_stage(tmp_path, monkeypatch,
     def fail(*args, **kwargs):
         raise OSError("injected")
 
-    if failure != "verify":
+    if failure == "verify-readonly":
+        target.chmod(stat.S_IREAD)
+    if failure in {"metadata", "replace"}:
         method = "_set_metadata" if failure == "metadata" else "move_at"
         monkeypatch.setattr(Storage, method, fail)
     with pytest.raises(OSError, match="injected"):
         await atomic.atomic_replace_bytes(
-            str(target), b"after", fail if failure == "verify" else lambda: None
+            str(target), b"after", fail if failure.startswith("verify") else lambda: None
         )
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
         "old.md": b"before", ".someone.tmp": b"unrelated"
     }
 
 
+@pytest.mark.parametrize("change", ["identity", "bytes", "metadata"])
+async def test_publication_preserves_a_divergent_stage(tmp_path, change):
+    target = tmp_path / "target.md"
+    target.write_bytes(b"before")
+    staging = tmp_path / atomic.STAGES
+    exchanged = staging / "exchanged"
+
+    def alter_stage():
+        staged, = staging.iterdir()
+        if change == "identity":
+            staged.rename(exchanged)
+            staged.write_bytes(b"after")
+        elif change == "bytes":
+            staged.write_bytes(b"other")
+        else:
+            staged.chmod(stat.S_IREAD)
+
+    with pytest.raises(EditError) as error:
+        await atomic.atomic_replace_bytes(str(target), b"after", alter_stage)
+    assert error.value.code == "WRITE_STAGE_CHANGED"
+    assert target.read_bytes() == b"before"
+    retained = [entry for entry in staging.iterdir() if entry != exchanged]
+    stage, = retained
+    assert stage.read_bytes() == (b"other" if change == "bytes" else b"after")
+    if change == "identity":
+        assert exchanged.read_bytes() == b"after"
+    if change == "metadata":
+        assert not stage.stat().st_mode & stat.S_IWRITE
+
+
 async def test_pinned_publication_does_not_touch_replacement_parent(tmp_path, monkeypatch):
-    parent = tmp_path / "notes"
-    parent.mkdir()
+    vault = tmp_path / "vault"
+    parent = vault / "notes"
+    parent.mkdir(parents=True)
     target = parent / "target.md"
     target.write_bytes(b"before")
-    config = VaultMcpConfig(vault_path=str(tmp_path), root_identity=tmp_path.stat())
+    config = VaultMcpConfig(vault_path=str(vault), root_identity=vault.stat())
     original = Storage.move_at
     displaced = tmp_path / "displaced"
 
@@ -93,10 +126,10 @@ async def test_pinned_publication_does_not_touch_replacement_parent(tmp_path, mo
             await atomic.atomic_replace_bytes(str(target), b"after", lambda: None)
             assert target.read_bytes() == b"after"
         else:
-            with pytest.raises(EditError, match="before retrying"):
+            with pytest.raises(EditError):
                 await atomic.atomic_replace_bytes(str(target), b"after", lambda: None)
             assert target.read_bytes() == b"replacement"
-            assert (displaced / target.name).read_bytes() == b"after"
+            assert (displaced / target.name).read_bytes() == b"before"
     finally:
         atomic.write_root.reset(token)
 

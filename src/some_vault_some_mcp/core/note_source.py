@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .frontmatter import MAX_FRONTMATTER_BYTES, frontmatter_boundary
-from .paths import AmbiguousNoteError, VaultPathError, ensure_md_extension, resolve_note_reference, resolve_vault_path
+from .paths import redirected, AmbiguousNoteError, VaultPathError, ensure_md_extension, resolve_note_reference, resolve_vault_path
 
 MAX_SOURCE = 8 * 1024 * 1024
 MAX_ARGUMENT_BYTES = 8 * 1024 * 1024
@@ -138,7 +138,7 @@ def resolve_note(vault_path: str, path: str) -> tuple[Path, bool]:
         for part in Path(rel).parts:
             node /= part
             info = node.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            if redirected(info):
                 linked = True
         if not target.is_file():
             raise EditError("INVALID_PATH", "Expected a regular Markdown file.")

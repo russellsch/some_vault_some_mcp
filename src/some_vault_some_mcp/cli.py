@@ -213,7 +213,7 @@ def _serve_legacy(args, config) -> None:
     # Capture changes before any scan. Full publication is refused if capture
     # cannot start, because a scan/cutover gap would otherwise lose changes.
     watcher = start_watcher(config.vault_path, config.db_path, provider, buffering=True,
-                            index_options={"legacy_config": config})
+                            index_options={"legacy_config": config, "verify_root": config.root_lock.verify})
 
     def _background_index():
         try:
@@ -228,11 +228,11 @@ def _serve_legacy(args, config) -> None:
                 if watcher is None:
                     raise RuntimeError("filesystem watcher capture is unavailable; refusing full index publication")
                 logger.info("Background full_index started (server is accepting connections)...")
-                result = full_index(config.vault_path, config.db_path, provider, watcher=watcher)
+                result = full_index(config.vault_path, config.db_path, provider, watcher=watcher, verify_root=config.root_lock.verify)
                 logger.info(f"Full index complete: {result}")
             else:
                 logger.info("Background incremental_index started (server is accepting connections)...")
-                result = incremental_index(config.vault_path, config.db_path, provider, startup=True)
+                result = incremental_index(config.vault_path, config.db_path, provider, startup=True, verify_root=config.root_lock.verify)
                 logger.info(f"Incremental index complete: {result}")
             gate.set_ready()
         except Exception as e:

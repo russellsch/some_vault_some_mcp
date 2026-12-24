@@ -19,10 +19,12 @@ def vault_reindex(
     db_path: str,
     provider,
     single_file: str | None = None,
+    *, verify_root=None,
 ) -> ReindexResult:
     """Rebuild the vault generation, or incrementally update one file."""
     from some_vault_some_mcp.core.watcher import get_watcher
 
+    options = {"verify_root": verify_root} if verify_root else {}
     if single_file is not None and not single_file.lower().endswith(".md"):
         # Missing targets must still reach the index to remove deleted files.
         paths = [path for path, _ in scan_vault(vault_path)]
@@ -36,13 +38,13 @@ def vault_reindex(
             vault_path=vault_path,
             db_path=db_path,
             provider=provider,
-            watcher=watcher,
+            watcher=watcher, **options,
         )
     else:
         result = incremental_index(
             vault_path=vault_path,
             db_path=db_path,
             provider=provider,
-            single_file=single_file,
+            single_file=single_file, **options,
         )
     return ReindexResult(**result)

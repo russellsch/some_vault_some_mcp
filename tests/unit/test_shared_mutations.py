@@ -10,8 +10,9 @@ from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core.note_source import EditError, fits
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
 from some_vault_some_mcp.shared_mutations import (
-    delete_shared, managed_link, mutate, needs_recovery, outstanding, recover_shared,
+    _start_move, delete_shared, managed_link, mutate, needs_recovery, outstanding, recover_shared,
 )
+from some_vault_some_mcp.tools.split import durable_call
 from some_vault_some_mcp.shared_runtime import checked_path, logical_path
 from some_vault_some_mcp.tools.write import move_note
 
@@ -125,7 +126,9 @@ async def test_move_uses_full_vault_resolution(view):
     assert ref.read_text() == "[[Work]]"
 
 
-@pytest.mark.parametrize("interrupt", ["before-rename", "after-rename", "referrer", "self", "diverged"])
+@pytest.mark.parametrize("interrupt", [
+    "before-rename", "after-rename", "referrer", "self", "diverged", "returned-source",
+])
 async def test_move_restart_repairs_only_committed_changes(view, monkeypatch, interrupt):
     root = view.root
     (root / "A.md").write_text("[[A|self]]")
@@ -138,7 +141,8 @@ async def test_move_restart_repairs_only_committed_changes(view, monkeypatch, in
         original_move(store, source, target, **kw)
         if ((source, target) == ("A.md", "B.md") and interrupt in {"after-rename", "diverged"} or
                 source.startswith(f"{ROOT}/.move/repair-") and
-                (interrupt, target) in {("referrer", "Ref.md"), ("self", "B.md")}):
+                (interrupt, target) in {("referrer", "Ref.md"), ("self", "B.md"),
+                                        ("returned-source", "Ref.md")}):
             raise Crash
 
     with monkeypatch.context() as patch, pytest.raises(Crash):
@@ -146,6 +150,17 @@ async def test_move_restart_repairs_only_committed_changes(view, monkeypatch, in
         await mutate(view, "move_note", {"old_path": "A", "new_path": "B"})
     assert outstanding(view.config, view.state_dir)
     view.grants["owner", "/"] = frozenset()
+    if interrupt == "returned-source":
+        (root / "B.md").rename(root / "A.md")
+        move = root / ROOT / ".move"
+        evidence = {entry.name: entry.read_bytes() for entry in move.iterdir()}
+        for _ in range(2):
+            with pytest.raises(EditError):
+                recover_shared(view.config, view.state_dir)
+            assert (root / "A.md").read_text() == "[[A|self]]"
+            assert (root / "Ref.md").read_text() == "[[B#anchor]]"
+            assert {entry.name: entry.read_bytes() for entry in move.iterdir()} == evidence
+        return
     if interrupt == "diverged":
         (root / "Ref.md").write_text("external change")
         with pytest.raises(EditError):
@@ -166,10 +181,41 @@ async def test_move_restart_repairs_only_committed_changes(view, monkeypatch, in
             assert not (root / "A.md").exists()
 
 
+async def test_move_preserves_case_temporary_when_referrer_diverged(view, monkeypatch):
+    root = view.root
+    (root / "A.md").write_bytes(b"[[A|self]]")
+    ref = root / "Ref.md"
+    ref.write_bytes(b"[[A#anchor]]")
+    move = Storage.move
+
+    def crash_after_temporary(store, src, dst, **kwargs):
+        move(store, src, dst, **kwargs)
+        if dst == f"{ROOT}/.move/entry":
+            raise Crash
+
+    with monkeypatch.context() as patch, pytest.raises(Crash):
+        patch.setattr(Storage, "move", crash_after_temporary)
+        await durable_call(view.config, _start_move, "A.md", "a.md", True, True, view.vault)
+    ref.write_bytes(b"external change")
+    with pytest.raises(EditError):
+        recover_shared(view.config, view.state_dir)
+    assert (root / ROOT / ".move/entry").read_bytes() == b"[[A|self]]"
+    assert not (root / "A.md").exists()
+    assert ref.read_bytes() == b"external change"
+
+
 async def test_move_recovers_terminal_only_after_crash(view, monkeypatch):
     root = view.root
     (root / "A.md").write_bytes(b"source")
     move = Storage.move
+    pending = set()
+    synced = set()
+
+    def finish(identifier):
+        assert synced == {ROOT, f"{ROOT}/.move"}
+        pending.remove(identifier)
+
+    view.config.root_lock = SimpleNamespace(owner="work-state", begin=pending.add, finish=finish)
 
     def crash_after_marker(store, src, dst, **kwargs):
         move(store, src, dst, **kwargs)
@@ -180,8 +226,18 @@ async def test_move_recovers_terminal_only_after_crash(view, monkeypatch):
         patch.setattr(Storage, "move", crash_after_marker)
         await mutate(view, "move_note", {"old_path": "A", "new_path": "B"})
     assert (root / ROOT / ".done-move").is_file()
+    assert pending == {"move"}
+    directories = {path: (root / path).stat() for path in (ROOT, f"{ROOT}/.move")}
+    sync = Storage.sync
+
+    def record_sync(parent):
+        sync(parent)
+        synced.update(path for path, info in directories.items() if os.path.samestat(Storage.parent_stat(parent), info))
+
+    monkeypatch.setattr(Storage, "sync", staticmethod(record_sync))
     for _ in range(2):
         recover_shared(view.config, view.state_dir)
+        assert not pending
         assert not outstanding(view.config, view.state_dir)
         assert (root / "B.md").read_bytes() == b"source"
 

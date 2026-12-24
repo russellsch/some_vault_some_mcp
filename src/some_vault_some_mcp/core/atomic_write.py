@@ -127,14 +127,21 @@ def _publish(full_path, raw, *, create=False, verify=None):
 
             stage = secrets.token_hex(16)
             staged_id = None
+            staged_complete = False
 
             def remember(inode):
                 nonlocal staged_id
                 staged_id = inode
 
+            def matches_prepared(parent, name):
+                info, actual = store.read_at(parent, name, len(raw), allow_resize=True)
+                return (identity(info) == staged_id and info.st_nlink == 1 and actual == raw
+                        and store.metadata_at(parent, name) == metadata)
+
             with _stage_directory(store) as src:
                 try:
                     store.create(f"{STAGES}/{stage}", raw, opened=remember, metadata=metadata)
+                    staged_complete = True
                     if verify is not None:
                         verify()
                     if guard := write_guard.get():
@@ -155,6 +162,13 @@ def _publish(full_path, raw, *, create=False, verify=None):
                     store.check_root()
 
                     try:
+                        unchanged = matches_prepared(src, stage)
+                    except (OSError, EditError):
+                        unchanged = False
+                    if not unchanged:
+                        raise EditError("WRITE_STAGE_CHANGED", "Preserve the staged file and inspect the vault.")
+
+                    try:
                         store.move_at(src, stage, dst, leaf, replace=before is not None)
                     except OSError:
                         remaining = store.stat_at(src, stage)
@@ -165,9 +179,7 @@ def _publish(full_path, raw, *, create=False, verify=None):
                         raise EditError("WRITE_OUTCOME_UNCERTAIN", "Check the live file before retrying.") from None
                     mark_mutation(full_path)
                     try:
-                        published, actual = store.read_at(dst, leaf, len(raw))
-                        if (identity(published) != staged_id or actual != raw
-                                or metadata is not None and store.metadata_at(dst, leaf) != metadata):
+                        if not matches_prepared(dst, leaf):
                             raise EditError("WRITE_OUTCOME_UNCERTAIN", "Check the live file before retrying.")
                         store.sync(dst)
                         store.sync(src)
@@ -178,10 +190,13 @@ def _publish(full_path, raw, *, create=False, verify=None):
                     except (OSError, EditError):
                         raise EditError("WRITE_OUTCOME_UNCERTAIN", "Check the live file before retrying.") from None
                 finally:
-                    # Leave unknown crash or substitution evidence for inspection.
+                    # Keep complete but divergent stages for inspection.
                     with suppress(OSError, EditError):
                         remaining = store.stat_at(src, stage)
-                        if remaining is not None and staged_id is not None and identity(remaining) == staged_id:
+                        if (remaining is not None and remaining.st_nlink == 1 and identity(remaining) == staged_id
+                                and (not staged_complete or matches_prepared(src, stage))):
+                            if os.name == "nt" and remaining.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+                                os.chmod(os.path.join(src, stage), stat.S_IWRITE)
                             store.remove_at(src, stage)
                             store.sync(src)
 

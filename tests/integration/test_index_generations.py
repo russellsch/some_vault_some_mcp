@@ -307,3 +307,30 @@ def test_non_finite_vector_never_publishes(tmp_path):
         full_index(str(vault), str(db_path), NanProvider())
     assert _read_manifest(str(db_path)) is None
     assert not any(name.startswith(GENERATION_PREFIX) for name in _get_db(str(db_path)).list_tables().tables)
+
+
+def test_legacy_rebuild_refuses_substitution_before_publication(tmp_path, monkeypatch):
+    from some_vault_some_mcp.core.ownership import RootLock
+    from some_vault_some_mcp.tools.index import vault_reindex
+
+    monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
+    vault = _vault(tmp_path, **{"note.md": "old body"})
+    db = str(tmp_path / "db.lance")
+    full_index(str(vault), db, MockProvider())
+    before = _read_manifest(db)
+    (vault / "note.md").write_bytes(b"changed body")
+
+    class ReplaceDuringEmbedding(MockProvider):
+        def embed_texts(self, texts):
+            vault.rename(tmp_path / "old")
+            vault.mkdir()
+            (vault / "note.md").write_bytes(b"replacement")
+            return super().embed_texts(texts)
+
+    lock = RootLock(vault, shared=False)
+    try:
+        with pytest.raises(ValueError, match="VAULT_NOT_AVAILABLE"):
+            vault_reindex(str(vault), db, ReplaceDuringEmbedding(), verify_root=lock.verify)
+    finally:
+        lock.close()
+    assert _read_manifest(db) == before

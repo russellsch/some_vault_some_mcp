@@ -26,10 +26,6 @@ class View:
     def gate(self):
         return self.runtime.gate
 
-    @property
-    def case_sensitive(self):
-        return self.policy._comparisons(self.vault)[0].case_sensitive
-
     def permits(self, name):
         if name == "list_vaults":
             return True

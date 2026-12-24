@@ -86,10 +86,6 @@ class Comparison:
     root: Path | None
     optimistic: bool = False
 
-    @property
-    def case_sensitive(self) -> bool:
-        return self.root is None or shared_storage.case_sensitive(self.root)
-
     def compare(self, left: tuple[str, ...], right: tuple[str, ...]) -> bool | None:
         return shared_storage.compare_prefix(self.root, left, right)
 

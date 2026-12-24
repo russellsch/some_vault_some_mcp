@@ -6,6 +6,7 @@ import logging
 import os
 import stat
 import threading
+from itertools import chain
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import replace
@@ -94,7 +95,7 @@ class Runtime:
 
     def _verified(self):
         from .shared_storage import verify_root
-        peers = [item for other, item in self.reservations.copy().items() if other != self.vault]
+        peers = [item for (other, _), item in self.reservations.copy().items() if other != self.vault]
         if not verify_root(self.policy, self.vault, reservations=[p for p, _ in peers]):
             return False
         # A detached peer can be renamed under this root without changing its inode.
@@ -114,7 +115,7 @@ class Runtime:
                 def fail(error):
                     raise error
 
-                for folder in (*root.parents, *(Path(f) for f, _, _ in os.walk(root, onerror=fail))):
+                for folder in chain(root.parents, (Path(f) for f, _, _ in os.walk(root, onerror=fail))):
                     info = folder.stat()
                     if (info.st_dev, info.st_ino) in missing:
                         return False
@@ -123,11 +124,9 @@ class Runtime:
             return False
 
     def _check(self):
-        from .shared_storage import physical_root, root_topology
-        if (not self._verified() or physical_root(self.configured) != self.lock.root
-                or self.topology != root_topology(self.lock.root)):
+        from .shared_storage import physical_root
+        if not self._verified() or physical_root(self.configured) != self.lock.root or not self.lock.verify():
             raise ValueError("VAULT_NOT_AVAILABLE")
-        self.lock.check()
 
     def valid(self):
         if not self.ready or self.offline:
@@ -152,15 +151,14 @@ class Runtime:
         return await asyncio.get_running_loop().run_in_executor(self.operations, copy_context().run, function, *args)
 
     def activate(self, *, force=False):
-        from .shared_storage import physical_root, root_topology
+        from .shared_storage import physical_root
         from .shared_mutations import needs_recovery, recover_shared, outstanding
         if not self._verified():
             return
         root = physical_root(self.configured)
-        self.topology = root_topology(root)
         self.lock = RootLock(root, shared=True, state_dir=self.state_dir, configured=self.configured)
         self._check()
-        self.reservations[self.vault] = (root, self.lock.claim)
+        self.reservations[self.vault, self.lock.witness or self.activation] = (root, self.lock.claim)
         self.activation = self.lock.activation
         namespace = self.lock.witness or self.activation
         database = self.state_dir.parent / ("index-" + namespace + ".lance")

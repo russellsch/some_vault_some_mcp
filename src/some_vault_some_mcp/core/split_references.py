@@ -20,7 +20,7 @@ from markdown_it.rules_inline import backtick, image, link
 from ..models import CanvasData
 from .frontmatter import _normalize_frontmatter, frontmatter_boundary
 from .note_source import EditError, body_offset, json_text, revision
-from .paths import EXCLUDED_DIRS, discoverable_note_path, strip_md_suffix
+from .paths import redirected, EXCLUDED_DIRS, discoverable_note_path, strip_md_suffix
 
 
 TRANSACTIONS = ".vault-mcp-transactions"
@@ -31,7 +31,7 @@ def key(value):
 
 
 def linked(info):
-    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return redirected(info)
 
 
 def _unique(pairs):

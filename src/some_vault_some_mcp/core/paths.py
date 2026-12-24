@@ -31,6 +31,18 @@ EXCLUDED_DIRS = frozenset([".obsidian", ".git", ".trash", ".vault-mcp-transactio
 _WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])\Z", re.I)
 
 
+def local_entry(attributes: int, tag: int) -> bool:
+    """Only hydrated Cloud Files reparse tags describe ordinary local data."""
+    if attributes & (0x1000 | 0x40000 | 0x400000):  # OFFLINE / RECALL
+        return False
+    return not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or tag & ~0xF000 == 0x9000001A
+
+
+def redirected(info):
+    return stat.S_ISLNK(info.st_mode) or not local_entry(getattr(info, "st_file_attributes", 0),
+                                                        getattr(info, "st_reparse_tag", 0))
+
+
 def valid_component(name: str, *, literal_backslash: bool = False) -> bool:
     """Validate a single logical path component before OS path parsing."""
     if (name in {"", ".", ".."} or any(c in '/\0' or 0xD800 <= ord(c) <= 0xDFFF for c in name)
