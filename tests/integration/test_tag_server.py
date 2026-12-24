@@ -209,14 +209,23 @@ async def test_single_vault_privacy_preserves_split_ownership_and_hidden_mainten
     (root / "A.md").write_text("".join(f"# Part {i}\n\nBody.\n\n" for i in range(4)), newline="\n")
     hidden = root / "Hidden.md"
     hidden.write_text("#private\n[[A]]")
-    async with legacy(root, enable_note_split_apply=True, note_split_grammar="basic-v1") as user:
+    async def check_outputs(user, split_id):
+        status = await call(user, "get_note_split_status", split_id=split_id)
+        assert status["backup"] == f".vault-mcp-transactions/{split_id}/backup"
+        for path in status["paths"]:
+            result = await user.call_tool_mcp("get_note", {"path": path})
+            assert not result.is_error and "Part" in result.content[0].text
+
+    options = dict(enable_note_split_apply=True, note_split_grammar="basic-v1")
+    async with legacy(root, **options) as user:
         args = {"path": "A.md", "max_bytes": 14}
         plan = await call(user, "plan_note_split", **args)
         assert plan["applicable"] and "Hidden" not in str(plan)
         receipt = await call(user, "apply_note_split", **args, plan_id=plan["plan_id"],
                              expected_revision=plan["revision"])
-        status = await call(user, "get_note_split_status", split_id=receipt["split_id"])
-        assert status["backup"] == f".vault-mcp-transactions/{receipt['split_id']}/backup"
+        await check_outputs(user, receipt["split_id"])
+    async with legacy(root, **options) as user:
+        await check_outputs(user, receipt["split_id"])
         await call(user, "undo_note_split", split_id=receipt["split_id"])
         await call(user, "finalize_note_split", split_id=receipt["split_id"])
         result = await call(user, "move_note", old_path="A", new_path="B")

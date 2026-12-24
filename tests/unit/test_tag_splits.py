@@ -241,25 +241,34 @@ async def test_smaller_read_limit_hides_oversized_retained_source(tmp_path, lega
     assert (tmp_path / ROOT / key["split_id"] / "backup").read_bytes() == original
 
 
-async def test_undone_retained_hub_is_checked_after_child_path_reuse(tmp_path, monkeypatch):
+@pytest.mark.parametrize("slot", ["q0", "q1"])
+async def test_retained_outputs_are_checked_after_child_path_reuse(tmp_path, monkeypatch, slot):
     from some_vault_some_mcp.core import privacy
 
-    original = b"# A\n\na\n\n# B\n\nb\n"
+    if slot == "q0":
+        original = b"".join(f"# {n}\n\nx\n\n".encode() for n in range(8))
+        target = 8
+    else:
+        original = b"# A\n\n" + b"x" * 40 + b"\n\n# B\n\nb\n"
+        target = 47
     (tmp_path / "A.md").write_bytes(original)
     owner = view(tmp_path)
-    args = {"path": "A.md", "max_bytes": 8}
+    args = {"path": "A.md", "max_bytes": target}
     plan = await mutate(owner, "plan_note_split", args)
     receipt = await mutate(owner, "apply_note_split", apply_args(args, plan))
     key = {"split_id": receipt["split_id"]}
     status = await mutate(owner, "get_note_split_status", key)
     await mutate(owner, "undo_note_split", key)
     (tmp_path / status["paths"][1]).write_bytes(b"public")
-    hub = tmp_path / ROOT / key["split_id"] / "q0"
-    assert hub.stat().st_size > len(original)
-    monkeypatch.setattr(privacy, "MAX_SCAN_BYTES", len(original))
+    journal = tmp_path / ROOT / key["split_id"]
+    retained = journal / slot
+    limit = retained.stat().st_size - 1
+    assert len(original) <= limit
+    assert all(p.stat().st_size <= limit for p in journal.glob("q*") if p != retained)
+    monkeypatch.setattr(privacy, "MAX_SCAN_BYTES", limit)
     restarted = view(tmp_path, excluded=frozenset({"private"}))
     for tool in ("get_note_split_status", "finalize_note_split"):
         with pytest.raises(EditError) as caught:
             await mutate(restarted, tool, key)
         assert caught.value.code == "NOT_FOUND"
-    assert hub.exists()
+    assert retained.exists()
