@@ -1,9 +1,10 @@
-"""Authorized shared moves and splits under the vault mutation gate."""
+"""Authorized shared deletes, moves and splits under the vault mutation gate."""
 
 import hmac
 import json
 import os
 import secrets
+import stat
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -135,7 +136,7 @@ async def _split(ctx, name, args):
 def managed_link(config, rel):
     """Verify that a live hard link is paired with the recorded private output."""
     with suppress(OSError, EditError, ValueError, KeyError, TypeError, IndexError):
-        with Storage(config.vault_path) as store:
+        with Storage(config.vault_path, config.root_identity) as store:
             live = store.stat(rel)
             if not live or live.st_nlink != 2 or not store.stat(ROOT):
                 return False
@@ -181,6 +182,65 @@ async def mutate(ctx, name, args):
     if name == "move_note":
         return await _move(ctx, **args)
     return await _split(ctx, name, args)
+
+
+async def delete_shared(ctx, rel, before, permanent):
+    if ctx.config.root_identity is None:
+        raise ValueError("VAULT_NOT_AVAILABLE")
+    await durable_call(ctx.config, _delete, rel, before, permanent)
+
+
+def _delete(store, _config, rel, before, permanent):
+    original, raw = before
+
+    def check(info):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
+            raise ValueError("NOT_FOUND")
+        if _identity(info, 0) != _identity(original, 0):
+            raise ValueError("STALE_REVISION")
+
+    def verify_source(fd, leaf):
+        check(os.stat(leaf, dir_fd=fd, follow_symlinks=False))
+
+    try:
+        with store.parent(rel) as (fd, leaf):
+            verify_source(fd, leaf)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(leaf, flags, dir_fd=fd), "rb") as stream:
+                check(os.fstat(stream.fileno()))
+                if stream.read(len(raw) + 1) != raw:
+                    raise ValueError("STALE_REVISION")
+                if not permanent:
+                    os.fsync(stream.fileno())
+                verify_source(fd, leaf)
+
+        if permanent:
+            store.remove(rel, verify_source=verify_source)
+            return
+
+        parent = ""
+        source = Path(rel)
+        for part in (".trash", *source.parent.parts):
+            parent = os.path.join(parent, part)
+            info = store.stat(parent)
+            if info is None:
+                store.check_root()
+                store.mkdir(parent)
+            elif not stat.S_ISDIR(info.st_mode):
+                raise ValueError("INVALID_ARGUMENT")
+            with store.directory(parent):
+                pass
+
+        try:
+            store.move(rel, os.path.join(parent, source.name), verify_source=verify_source)
+        except FileExistsError:
+            suffix = f".{secrets.token_hex(8)}{source.suffix or '.md'}"
+            name = source.stem + suffix
+            if len(os.fsencode(name)) > 255:
+                name = "note" + suffix
+            store.move(rel, os.path.join(parent, name), verify_source=verify_source)
+    except OSError:
+        raise ValueError("NOT_FOUND") from None
 
 
 def _image(info, raw):

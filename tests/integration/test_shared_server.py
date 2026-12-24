@@ -567,3 +567,31 @@ async def test_daily_discovery_on_first_owned_activation(setup):
             await call(user, "list_vaults")
             assert "get_daily_note" in {tool.name for tool in await user.list_tools()}
             assert (await call(user, "get_daily_note", date="2026-03-04"))["content"] == "daily"
+
+
+@pytest.mark.asyncio
+async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monkeypatch):
+    from some_vault_some_mcp import shared_mutations
+
+    work, _, _, start = setup
+    (work / "Project.md").write_text("".join(f"# Part {i}\n\nBody.\n\n" for i in range(4)))
+    params = dict(path="Project.md", max_bytes=14)
+    detached = work.parent / "detached"
+    outstanding = shared_mutations.outstanding
+
+    def disconnect(*args):
+        work.rename(detached)
+        work.mkdir()
+        return outstanding(*args)
+
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            plan = await call(user, "plan_note_split", **params)
+            monkeypatch.setattr(shared_mutations, "outstanding", disconnect)
+            await call(user, "apply_note_split", **params, plan_id=plan["plan_id"],
+                       expected_revision=plan["revision"])
+            assert service.runtimes["work"].lock.pending
+    work.rename(work.parent / "empty")
+    detached.rename(work)
+    with pytest.raises(ValueError, match="shared recovery"):
+        RootLock(work, shared=False)

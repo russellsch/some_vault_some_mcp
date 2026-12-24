@@ -488,7 +488,7 @@ def recover_note_splits(config, vault=None):
                     store.remove(folder, directory=True)
 
     with suppress(*_FAILURES):
-        with Storage(config.vault_path) as store:
+        with Storage(config.vault_path, config.root_identity) as store:
             if not _entries(store):
                 return
         confined(config, recover)
@@ -498,7 +498,7 @@ def inspect_journals(config, *, owners=None, visible=None):
     result = {}
     warning = False
     try:
-        with Storage(config.vault_path) as store:
+        with Storage(config.vault_path, config.root_identity) as store:
             names = set(_entries(store))
             ids = set()
             for name in names:

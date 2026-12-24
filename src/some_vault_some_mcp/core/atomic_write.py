@@ -58,18 +58,24 @@ async def file_locks(*paths: str):
         yield
 
 
+def _target(full_path):
+    guard = write_guard.get()
+    return guard[1](full_path) if guard else Path(full_path)
+
+
 async def atomic_replace_bytes(full_path: str, content: bytes, verify: Callable[[], None]) -> None:
     """Publish a guarded edit under the caller's lock. Replacement commits it."""
-    mode = stat.S_IMODE(os.stat(full_path).st_mode)
-    fd, staged = tempfile.mkstemp(dir=Path(full_path).parent, prefix=".", suffix=".tmp")
+    target = _target(full_path)
+    mode = stat.S_IMODE(os.stat(target).st_mode)
+    fd, staged = tempfile.mkstemp(dir=target.parent, prefix=".", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
         os.chmod(staged, mode)
         verify()
         if guard := write_guard.get():
-            guard(full_path, content)
-        os.replace(staged, full_path)
+            guard[0](full_path, content)
+        os.replace(staged, str(target))
         mark_mutation(full_path)
     except BaseException:
         if os.name == "nt":
@@ -85,19 +91,19 @@ async def atomic_write(full_path: str, content: str) -> None:
 
     Caller must hold the per-path lock (use with_file_lock).
     """
-    p = Path(full_path)
+    p = _target(full_path)
     tmp = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
     try:
         tmp.write_text(content, encoding="utf-8")
         # Preserve the destination's permission bits (the temp file is created
         # with default umask, which would otherwise reset mode on every write).
         try:
-            os.chmod(str(tmp), os.stat(full_path).st_mode)
+            os.chmod(str(tmp), os.stat(p).st_mode)
         except FileNotFoundError:
             pass  # new file — keep default mode
         if guard := write_guard.get():
-            guard(full_path, tmp.read_bytes())
-        os.replace(str(tmp), full_path)
+            guard[0](full_path, tmp.read_bytes())
+        os.replace(str(tmp), str(p))
         mark_mutation(full_path)
     except Exception:
         try:
@@ -115,7 +121,7 @@ async def atomic_create(full_path: str, content: str) -> None:
     a separate check-then-write window (closes the TOCTOU in create_note/create_canvas).
     Caller must hold the per-path lock (use with_file_lock).
     """
-    p = Path(full_path)
+    p = _target(full_path)
     if guard := write_guard.get():
         from .exclusive_move import exclusive_move
         fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".create-")
@@ -125,12 +131,13 @@ async def atomic_create(full_path: str, content: str) -> None:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
-            guard(full_path, raw)
+            guard[0](full_path, raw)
             exclusive_move(tmp, p, p.parent)
             mark_mutation(full_path)
         finally:
             Path(tmp).unlink(missing_ok=True)
         return
+    p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
     try:
         tmp.write_text(content, encoding="utf-8")

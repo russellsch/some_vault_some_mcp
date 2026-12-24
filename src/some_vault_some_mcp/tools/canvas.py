@@ -91,8 +91,6 @@ async def create_canvas(
     content = serialize_canvas(canvas)
 
     async def _create():
-        p = Path(full_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
         # Exclusive atomic create — no check-then-write TOCTOU window.
         try:
             await atomic_create(full_path, content)

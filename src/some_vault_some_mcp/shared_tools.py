@@ -1,7 +1,9 @@
 """Authorized adapters for the existing tool schemas."""
 import asyncio
 import json
+import os
 from collections import Counter
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
@@ -204,6 +206,7 @@ async def write_file(ctx, name, args):
                 else ("read", "delete") if name == "delete_note" else ("read", "edit"))
     ctx.require(rel, *required)
     target = ctx.path(rel, prospective=creating)
+    original = None if creating else target.lstat()
     before = None if creating else ctx.read_for_write(rel)
     result = {"kind": "created" if creating else "updated", "path": rel}
     if name == "append_to_note":
@@ -222,19 +225,36 @@ async def write_file(ctx, name, args):
             raise ValueError("NOT_FOUND")
         if len(raw) > ctx.config.max_source_bytes:
             raise ValueError("LIMIT_EXCEEDED")
-        if not creating and ctx.read_for_write(rel) != before:
-            raise ValueError("STALE_REVISION")
+        if not creating:
+            current = target.lstat()
+            if (not os.path.samestat(current, original) or current.st_ctime_ns != original.st_ctime_ns
+                    or ctx.read_for_write(rel) != before):
+                raise ValueError("STALE_REVISION")
         ctx.check_change(rel, before, raw)
 
-    token = write_guard.set(check)
+    # Stage and publish through the same verified directory, even if the mount changes.
+    stack = ExitStack()
+
+    def anchor(path):
+        from .core.split_storage import Storage
+        if Path(path) != target:
+            raise ValueError("NOT_FOUND")
+        store = stack.enter_context(Storage(ctx.root, ctx.config.root_identity))
+        if creating:
+            for folder in reversed(Path(rel).parents):
+                if folder.parts and not store.stat(str(folder)):
+                    store.check_root()
+                    store.mkdir(str(folder))
+        fd, leaf = stack.enter_context(store.parent(rel))
+        return Path(f"/proc/self/fd/{fd}") / leaf
+
+    token = write_guard.set((check, anchor))
     try:
         if name in ("edit_note", "patch_note"):
             return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits)
         if name == "delete_note":
-            ctx.ensure_available()
-            if ctx.read_for_write(rel) != before:
-                raise ValueError("STALE_REVISION")
-            await write.delete_note(ctx.root, **args)
+            from .shared_mutations import delete_shared
+            await delete_shared(ctx, rel, (original, before), args.get("permanent", False))
         elif is_canvas:
             for field in ("nodes", "edges", "node_ids", "edge_ids"):
                 if args.get(field) is not None:
@@ -266,6 +286,7 @@ async def write_file(ctx, name, args):
         return result
     finally:
         write_guard.reset(token)
+        stack.close()
 
 
 async def index_tool(ctx, name, args):

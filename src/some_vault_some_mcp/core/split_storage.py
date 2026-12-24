@@ -56,10 +56,7 @@ def _confine(fd):
 
 def confined(config, action, *args):
     def run():
-        with Storage(config.vault_path) as store:
-            if config.root_identity is not None:
-                require(os.path.samestat(os.fstat(store.fd), config.root_identity))
-                store.check_root()
+        with Storage(config.vault_path, config.root_identity) as store:
             try:
                 store.libc = _confine(store.fd)
                 os.fsync(store.fd)
@@ -87,8 +84,9 @@ def _private(info):
 
 
 class Storage:
-    def __init__(self, path):
+    def __init__(self, path, expected=None):
         self.path = os.path.abspath(path)
+        self.expected = expected
         self.directories = {}
 
     def __enter__(self):
@@ -104,6 +102,9 @@ class Storage:
                     self.fd = new
             self.mount = _mount(self.fd)
             self.directories[""] = identity(os.fstat(self.fd))
+            if self.expected is not None:
+                require(os.path.samestat(os.fstat(self.fd), self.expected))
+                self.check_root()
             return self
         except BaseException:
             os.close(self.fd)
@@ -212,9 +213,11 @@ class Storage:
             mark_mutation(os.path.join(self.path, path))
             os.fsync(dst)
 
-    def move(self, source, target, *, replace_journal=False):
+    def move(self, source, target, *, replace_journal=False, verify_source=None):
         with self.parent(source) as (src, name), self.parent(target) as (dst, leaf):
             self.check_root()
+            if verify_source:
+                verify_source(src, name)
             flags = 0 if replace_journal else 1  # RENAME_NOREPLACE
             _syscall(self.libc.renameat2(src, os.fsencode(name), dst, os.fsencode(leaf), flags))
             for path in (source, target):
@@ -223,7 +226,12 @@ class Storage:
             os.fsync(dst)
             os.fsync(src)
 
-    def remove(self, path, *, directory=False):
+    def remove(self, path, *, directory=False, verify_source=None):
         with self.parent(path) as (fd, name):
+            self.check_root()
+            if verify_source:
+                verify_source(fd, name)
             (os.rmdir if directory else os.unlink)(name, dir_fd=fd)
+            if verify_source:
+                mark_mutation(os.path.join(self.path, path))
             os.fsync(fd)

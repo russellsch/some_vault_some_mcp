@@ -67,8 +67,6 @@ async def create_note(
         final_content = serialize_frontmatter(frontmatter, content)
 
     async def _create():
-        p = Path(full_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
         # Exclusive atomic create — no check-then-write TOCTOU window.
         try:
             await atomic_create(full_path, final_content)
