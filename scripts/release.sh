@@ -23,7 +23,7 @@ $previous -> $tag ($1 bump)
 
 This will update main from origin and create $branch.
 It will commit pyproject.toml and uv.lock, push the branch and open a PR against main.
-Merging that PR approves publication to PyPI and GitHub after CI passes.
+Merging that PR tags the verified merge before tests. Publication requires passing CI.
 EOF
 printf 'Open the release PR for %s? [y/N] ' "$tag" >&2
 if ! read -r answer || [[ ! "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
@@ -54,7 +54,7 @@ git commit -m "Release $tag"
 git push -u origin "$branch"
 git switch main
 gh pr create --repo "$repo" --base main --head "$branch" --title "Release $tag" \
-    --body "Merging this PR approves publication of $tag after main CI passes.
+    --body "Merging this PR creates $tag before tests. PyPI and GitHub publication require passing CI.
 
 ## Release notes preview
 

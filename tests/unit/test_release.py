@@ -8,6 +8,7 @@ import subprocess
 from urllib.error import HTTPError
 
 import pytest
+import yaml
 
 from scripts import verify_release as release
 
@@ -76,6 +77,22 @@ def test_release_requires_exact_merged_pr(monkeypatch, case):
     else:
         with pytest.raises(SystemExit):
             release.release_head({}, REPO, SHA)
+
+
+def test_release_tags_before_ci_and_rechecks_before_upload():
+    workflow = SCRIPTS.parent / ".github/workflows/publish.yml"
+    jobs = yaml.safe_load(workflow.read_text())["jobs"]
+    tag_step = jobs["tag"]["steps"][-1]
+    assert tag_step["if"] == "steps.release.outputs.tag != ''"
+    assert tag_step["run"] == 'bash scripts/release_tag.sh "$TAG" "$GITHUB_SHA"'
+    assert jobs["ci"]["needs"] == "tag"
+    assert jobs["preflight"]["needs"] == "ci"
+    assert set(jobs["publish"]["needs"]) == {"ci", "preflight"}
+    retry_guard = jobs["publish"]["steps"][-2]
+    assert retry_guard["if"] == "needs.preflight.outputs.checked != github.run_attempt"
+    assert "exit 1" in retry_guard["run"]
+    assert set(jobs["release"]["needs"]) == {"ci", "publish"}
+    assert 'release_tag.sh "$TAG" "$GITHUB_SHA" verify' in jobs["preflight"]["steps"][-1]["run"]
 
 
 def test_distribution_retry_requires_identical_files(tmp_path, monkeypatch):
@@ -174,6 +191,7 @@ def test_cancel_major_bump_before_any_changes(release_cli, tmp_path, answer):
     assert result.returncode != 0
     assert "major" in result.stderr and "v2.0.0 -> v3.0.0" in result.stderr
     assert "release/v3.0.0" in result.stderr and "[y/N]" in result.stderr
+    assert "before tests" in result.stderr
     assert "Cancelled" in result.stderr
     assert git("show-ref") == refs and git("status", "--porcelain") == ""
     assert not git("ls-remote", "origin", "refs/heads/release/*")
@@ -224,6 +242,7 @@ def test_release_pr_and_merge_gate(release_cli, tmp_path, monkeypatch, capsys):
     assert git("tag") == ""
     preview = (tmp_path / "pr").read_text()
     assert "--base main --head release/v2.1.0" in preview and "Merged #42" in preview
+    assert "creates v2.1.0 before tests" in preview
     git("merge", "--no-ff", "origin/release/v2.1.0", "-m", "merge release")
     sha = git("rev-parse", "HEAD")
     event = tmp_path / "event"
