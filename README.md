@@ -870,4 +870,4 @@ Test fixtures live in `tests/fixtures/vault/`.
 
 ### Releasing
 
-See [RELEASING.md](RELEASING.md).
+Keep feature PRs unbumped. Run `./scripts/release.sh patch`, `minor` or `major` from `main` to open a release PR. Merging it approves automatic publication after CI. See [the release guide](RELEASING.md).

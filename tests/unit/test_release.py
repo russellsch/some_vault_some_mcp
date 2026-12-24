@@ -1,46 +1,131 @@
+"""Exercise release gates without a GitHub or PyPI account."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+from urllib.error import HTTPError
 
 import pytest
 
-from scripts import verify_release
+from scripts import verify_release as release
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+REPO = "example/vault"
+SHA = "a" * 40
+HEAD = {"ref": "release/v2.1.0", "repo": {"full_name": REPO}}
 
 
-@pytest.mark.parametrize("case", ["ok", "stale", "absent", "missing", "skipped", "cancelled", "failure",
-                                   "older", "wrong_tag", "earlier_attempt"])
-def test_release_requires_matching_native_ci(tmp_path, monkeypatch, case):
-    monkeypatch.chdir(tmp_path)
-    version = "1.2.0" if case == "older" else "2.0.0"
-    (tmp_path / "pyproject.toml").write_text(f'[project]\nversion = "{version}"')
-    sha = "a" * 40
-    run = dict(head_sha=sha, conclusion="success", id=11, run_attempt=2)
-    jobs = [dict(name="required", conclusion=case if case in {"skipped", "cancelled", "failure"} else "success")]
+def project(version):
+    return {"project": {"name": release.PACKAGE, "version": version}}
 
-    def api(endpoint):
-        if endpoint == "commits/main":
-            return {"sha": "b" * 40 if case == "stale" else sha}
-        if endpoint.startswith("actions/workflows/ci.yml/runs?"):
-            return {"workflow_runs": [] if case == "absent" else [run]}
-        assert endpoint == "actions/runs/11/attempts/2/jobs"
-        return {"jobs": [] if case in {"missing", "earlier_attempt"} else jobs}
 
-    monkeypatch.setattr(verify_release, "api", api)
-    if case == "ok":
-        verify_release.verify(sha, "v2.0.0")
+@pytest.mark.parametrize("version", ["2.0.1", "2.1.0", "3.0.0"])
+def test_release_bump(version):
+    head = dict(HEAD, ref="release/v" + version)
+    assert release.candidate(project("2.0.0"), project(version), {"uv.lock", "pyproject.toml"},
+                             head, REPO) == "v" + version
+
+
+@pytest.mark.parametrize("case", ["ordinary", "fork", "missing_repo", "stale", "mixed", "dependencies",
+                                   "unchanged", "downgrade", "skipped", "invalid"])
+def test_refuse_unreviewed_version_change(case):
+    head = dict(HEAD)
+    before = project("2.0.0")
+    version = {"unchanged": "2.0.0", "downgrade": "1.9.0", "skipped": "2.2.0",
+               "invalid": "2.1.0rc1"}.get(case, "2.1.0")
+    after = project(version)
+    files = {"uv.lock", "pyproject.toml"}
+    head["ref"] = "release/v" + version
+    if case == "ordinary":
+        head["ref"] = "feat/other"
+        assert not release.candidate(before, before, files, head, REPO)
+    if case == "stale":
+        head["ref"] = "release/v2.0.1"
+    if case == "fork":
+        head["repo"] = {"full_name": "other/vault"}
+    if case == "missing_repo":
+        head["repo"] = None
+    if case == "mixed":
+        files.add("src/other.py")
+    if case == "dependencies":
+        after["project"]["dependencies"] = ["unexpected"]
+    with pytest.raises(SystemExit):
+        release.candidate(before, after, files, head, REPO)
+
+
+@pytest.mark.parametrize("case", ["merged", "direct", "open", "other_sha", "other_base", "ambiguous"])
+def test_release_requires_exact_merged_pr(monkeypatch, case):
+    pr = dict(head=HEAD, base=dict(ref="main", repo=HEAD["repo"]), merge_commit_sha=SHA, merged_at="today")
+    if case == "open":
+        pr["merged_at"] = None
+    if case == "other_sha":
+        pr["merge_commit_sha"] = "b" * 40
+    if case == "other_base":
+        pr["base"]["ref"] = "develop"
+    pulls = {"direct": [], "ambiguous": [pr, pr]}.get(case, [pr])
+
+    def api(cmd):
+        assert cmd == ["gh", "api", f"repos/{REPO}/commits/{SHA}/pulls"]
+        return json.dumps(pulls)
+
+    monkeypatch.setattr(subprocess, "check_output", api)
+    if case == "merged":
+        assert release.release_head({}, REPO, SHA) == HEAD
     else:
         with pytest.raises(SystemExit):
-            verify_release.verify(sha, "v9.0.0" if case == "wrong_tag" else "v" + version)
+            release.release_head({}, REPO, SHA)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Bash release script")
-@pytest.mark.parametrize("tag", ["new", "local", "remote", "both", "wrong", "wrong_local"])
-def test_publish_reuses_only_tags_on_reviewed_commit(tmp_path, monkeypatch, tag):
-    script = Path(__file__).resolve().parents[2] / "scripts/release.sh"
+def test_distribution_retry_requires_identical_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("dist").mkdir()
+    wheel = "some_vault_some_mcp-2.1.0-py3-none-any.whl"
+    source = "some_vault_some_mcp-2.1.0.tar.gz"
+    local = {}
+    for name in (wheel, source):
+        data = name.encode()
+        (Path("dist") / name).write_bytes(data)
+        local[name] = hashlib.sha256(data).hexdigest()
+    remote = {}
+    monkeypatch.setattr(release, "published", lambda version: remote)
+    monkeypatch.setattr(release.time, "sleep", lambda delay: None)
+    release.check_files("v2.1.0", complete=False)
+    remote[wheel] = local[wheel]
+    release.check_files("v2.1.0", complete=False)
+    with pytest.raises(SystemExit, match="both tested files"):
+        release.check_files("v2.1.0", complete=True)
+    remote[source] = local[source]
+    release.check_files("v2.1.0", complete=True)
+    remote[wheel] = "different"
+    with pytest.raises(SystemExit, match="do not match"):
+        release.check_files("v2.1.0", complete=False)
+    with pytest.raises(SystemExit, match="exactly"):
+        release.check_files("v2.1.1", complete=False)
+
+
+@pytest.mark.parametrize("code", [404, 503])
+def test_pypi_only_treats_404_as_absent(monkeypatch, code):
+    def fail(url, timeout):
+        raise HTTPError(url, code, "error", {}, None)
+
+    monkeypatch.setattr(release, "urlopen", fail)
+    if code == 404:
+        assert not release.published("2.1.0")
+    else:
+        with pytest.raises(HTTPError):
+            release.published("2.1.0")
+
+
+@pytest.fixture
+def repository(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("Bash release tooling")
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.chdir(repo)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
 
     def git(*args):
         return subprocess.check_output(["git", *args], text=True).strip()
@@ -51,36 +136,83 @@ def test_publish_reuses_only_tags_on_reviewed_commit(tmp_path, monkeypatch, tag)
     git("init", "--bare", str(tmp_path / "origin"))
     git("remote", "add", "origin", str(tmp_path / "origin"))
     Path("scripts").mkdir()
-    shutil.copy(script, "scripts/release.sh")
-    git("add", "scripts")
-    git("commit", "-m", "previous")
-    git("commit", "--allow-empty", "-m", "release")
-    git("push", "origin", "main")
-    sha = git("rev-parse", "HEAD")
-    if tag != "new":
-        git("tag", "-m", "existing", "v2.1.0", "HEAD^" if tag.startswith("wrong") else sha)
-        existing = git("rev-parse", "refs/tags/v2.1.0")
-        if tag in {"remote", "both", "wrong"}:
-            git("push", "origin", "refs/tags/v2.1.0")
-            git("tag", "-d", "v2.1.0")
-            if tag == "both":
-                git("tag", "v2.1.0", sha)
+    shutil.copy(SCRIPTS / "release.sh", "scripts")
+    Path("pyproject.toml").write_text('[project]\nname = "some-vault-some-mcp"\nversion = "2.0.0"\n')
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "cache"))
+    subprocess.run(["uv", "lock"], check=True)
+    git("add", ".")
+    git("commit", "-m", "main")
+    git("push", "-u", "origin", "main")
+    return git
 
-    # Keep Git real and isolate the version lookup, CI and release API.
-    for name, body in (("uv", 'if [ "$4" = -c ]; then echo v2.1.0; fi'),
-                       ("gh", 'if [ "$1" = release ]; then echo "$3" > ../published; fi')):
-        command = tmp_path / name
-        command.write_text("#!/bin/sh\n" + body + "\n")
-        command.chmod(0o755)
+
+def test_release_pr_and_merge_gate(repository, tmp_path, monkeypatch, capsys):
+    git = repository
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/bin/sh
+case "$1" in
+  auth) exit 0 ;;
+  repo) echo example/vault ;;
+  api) echo 'Merged #42' ;;
+  pr) echo "$@" > ../pr ;;
+  *) exit 1 ;;
+esac
+""")
+    gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    result = subprocess.run(["bash", "scripts/release.sh", "publish", sha])
-    remote = git("ls-remote", "origin", "refs/tags/v2.1.0")
-    if tag == "wrong_local":
-        assert not remote
+    base = git("rev-parse", "main")
+    subprocess.run(["bash", "scripts/release.sh", "minor"], check=True)
+    assert git("branch", "--show-current") == "main"
+    assert git("rev-parse", "origin/main") == base
+    assert git("tag") == ""
+    preview = (tmp_path / "pr").read_text()
+    assert "--base main --head release/v2.1.0" in preview and "Merged #42" in preview
+    git("merge", "--no-ff", "origin/release/v2.1.0", "-m", "merge release")
+    sha = git("rev-parse", "HEAD")
+    event = tmp_path / "event"
+    event.write_text(json.dumps({"pull_request": {"base": {"sha": base}, "head": HEAD}}))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("GITHUB_SHA", sha)
+    monkeypatch.setattr(release, "published", lambda version: {"wheel": "exists"})
+    with pytest.raises(SystemExit, match="already exists"):
+        release.check()
+    lock = Path("uv.lock")
+    original = lock.read_text()
+    lock.write_text(original + '\n[[package]]\nname = "other"\nversion = "1.0"\n')
+    with pytest.raises(SystemExit, match="locked dependencies"):
+        release.check()
+    lock.write_text(original)
+    event.write_text(json.dumps({"before": base}))
+    monkeypatch.setattr(release, "release_head", lambda *args: HEAD)
+    release.check()
+    assert capsys.readouterr().out == "tag=v2.1.0\nprevious=v2.0.0\n"
+
+
+@pytest.mark.parametrize("mode", ["new", "local", "annotated", "both", "wrong", "wrong_local", "missing"])
+def test_tag_exact_commit_after_main_advances(repository, mode):
+    git = repository
+    sha = git("rev-parse", "main")
+    git("commit", "--allow-empty", "-m", "later")
+    git("push", "origin", "main")
+    if mode in {"annotated", "both", "wrong"}:
+        git("tag", "-m", "existing", "v2.1.0", "HEAD" if mode == "wrong" else sha)
+        git("push", "origin", "refs/tags/v2.1.0")
+        git("tag", "-d", "v2.1.0")
+    if mode in {"both", "local", "wrong_local"}:
+        git("tag", "v2.1.0", "HEAD" if mode == "wrong_local" else sha)
+    ref = "refs/tags/v2.1.0"
+    remote = git("ls-remote", "origin", ref)
+    cmd = ["bash", str(SCRIPTS / "release_tag.sh"), "v2.1.0", sha]
+    if mode == "missing":
+        cmd.append("verify")
+    result = subprocess.run(cmd)
+    if mode in {"wrong", "wrong_local", "missing"}:
+        assert result.returncode != 0
     else:
-        assert remote.split()[0] == (sha if tag == "new" else existing)
-    published = tmp_path / "published"
-    if tag.startswith("wrong"):
-        assert result.returncode != 0 and not published.exists()
-    else:
-        assert result.returncode == 0 and published.read_text().strip() == "v2.1.0"
+        assert result.returncode == 0
+        subprocess.run(cmd + ["verify"], check=True)
+        assert git("rev-parse", "FETCH_HEAD^{commit}") == sha
+    if mode not in {"new", "local"}:
+        assert git("ls-remote", "origin", ref) == remote
