@@ -12,7 +12,6 @@ from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import RootLock, Service
 from some_vault_some_mcp.shared_server import build_shared_server
-from some_vault_some_mcp.shared_storage import enroll_root
 
 
 @pytest.fixture
@@ -22,8 +21,6 @@ def setup(tmp_path, monkeypatch):
                 "VAULT_MCP_OVERRIDES", "some_vault_some_mcp_OVERRIDES", "VAULT_EXCLUDED_DIRS"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
-    if not sys.platform.startswith("linux"):
-        pytest.skip("Shared enrollment requires verified Linux file identities")
     work = tmp_path / "work"
     other = tmp_path / "other"
     work.mkdir()
@@ -54,13 +51,6 @@ def setup(tmp_path, monkeypatch):
     def start(budget=12000, provider=None):
         config.write_text(yaml.safe_dump(data))
         policy = load_shared(str(config))
-        for vault in policy.vaults:
-            try:
-                enroll_root(policy, vault)
-            except ValueError as exc:
-                if "identity" in str(exc) or "identities" in str(exc) or "storage" in str(exc):
-                    pytest.skip(f"Test volume lacks stable identifiers ({exc})")
-                raise
         return Service(policy, VaultMcpConfig(max_read_response_bytes=budget), provider)
 
     return work, other, data, start
@@ -176,8 +166,6 @@ def test_legacy_shared_handoff(tmp_path, monkeypatch):
         RootLock(root, shared=True)
     first.close()
     second.close()
-    if sys.platform == "win32":
-        return
     writer = RootLock(root, shared=True, state_dir="owner")
     writer.mark(True)
     writer.close()
@@ -282,11 +270,11 @@ async def test_slow_root_verification_does_not_hold_mcp_event_loop(setup, monkey
             entered, release = threading.Event(), threading.Event()
             verify = shared_storage.verify_root
 
-            def blocked(policy, vault):
+            def blocked(policy, vault, **kwargs):
                 if vault == "work":
                     entered.set()
                     release.wait(5)
-                return verify(policy, vault)
+                return verify(policy, vault, **kwargs)
 
             monkeypatch.setattr(shared_storage, "verify_root", blocked)
             waiting = asyncio.create_task(call(user, "list_vaults"))
@@ -317,21 +305,18 @@ async def test_browse_keeps_readable_neighbors_when_a_note_exceeds_the_limit(set
 
 @pytest.mark.asyncio
 async def test_read_error_during_exact_search_marks_coverage_partial(setup, monkeypatch):
-    from some_vault_some_mcp import shared_storage
-
     work, _, _, start = setup
     with start() as service:
         async with Client(build_shared_server(service, "user")) as user:
-            original = shared_storage._directory_flags
-            broken = (work / "Folder").stat()
+            from some_vault_some_mcp import shared_view
+            original = shared_view.read_bytes
 
-            def read_flags(fd):
-                import os
-                if os.path.samestat(os.fstat(fd), broken):
-                    raise OSError("unreadable folder")
-                return original(fd)
+            def read(config, rel):
+                if rel == "Folder/A.md":
+                    raise OSError("unreadable note")
+                return original(config, rel)
 
-            monkeypatch.setattr(shared_storage, "_directory_flags", read_flags)
+            monkeypatch.setattr(shared_view, "read_bytes", read)
             result = await call(user, "search", query="prior", mode="exact")
             assert result["partial"] and result["hits"][0]["path"] == "Inbox.md"
 
@@ -386,6 +371,7 @@ async def test_suffix_resolution_stays_stable_after_move(setup):
             assert before["valid"][0]["resolved_path"] == after["valid"][0]["resolved_path"] == winner
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux bind mount table")
 def test_reconnected_bind_mount_overlap_is_rejected(setup, monkeypatch):
     from some_vault_some_mcp import shared_storage
 
@@ -394,7 +380,7 @@ def test_reconnected_bind_mount_overlap_is_rejected(setup, monkeypatch):
         original = shared_storage._mounts
         mounts = original()
         base = shared_storage._mount_location(work, mounts)
-        mounts[-1] = (base.parts[0], Path("/", *base.parts[1:], "Folder"), other, "ext4", "disk")
+        mounts[-1] = (base[0], base[1] / "Folder", other, "ext4")
         monkeypatch.setattr(shared_storage, "_mounts", lambda: mounts)
         assert not shared_storage.verify_root(service.policy, "other")
         assert not shared_storage.verify_root(service.policy, "work")
@@ -430,6 +416,8 @@ async def test_case_distinct_vault_mutations_use_separate_worker_locks(setup):
     from some_vault_some_mcp.core.atomic_write import file_locks
 
     work, other, data, start = setup
+    if (other.parent / "WORK").exists():
+        pytest.skip("Requires two case-distinct sibling directories")
     upper = other.rename(other.parent / "WORK")
     data["vaults"]["other"]["path"] = str(upper)
     data["identities"]["user"]["access"]["other"][0]["allow"].append("create")
@@ -478,19 +466,19 @@ async def test_failed_marker_sync_stops_writes_until_restart(setup, monkeypatch,
 async def test_cancelled_publication_holds_worker_and_root_until_done(setup, monkeypatch):
     import asyncio
     import threading
-    from some_vault_some_mcp.core import exclusive_move
+    from some_vault_some_mcp.core.split_storage import Storage
     from some_vault_some_mcp.shared_server import Gateway
 
     work, _, _, start = setup
     entered, release = threading.Event(), threading.Event()
-    publication = exclusive_move.exclusive_move
+    publication = Storage.move_at
 
     def hold(*args, **kwargs):
         entered.set()
         assert release.wait(8)
         return publication(*args, **kwargs)
 
-    monkeypatch.setattr(exclusive_move, "exclusive_move", hold)
+    monkeypatch.setattr(Storage, "move_at", hold)
     service = start()
     runtime = service.runtimes["work"]
     gateway = Gateway(service, "user", {"create_note": "create_note"})
@@ -588,8 +576,9 @@ async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monke
         async with Client(build_shared_server(service, "user")) as user:
             plan = await call(user, "plan_note_split", **params)
             monkeypatch.setattr(shared_mutations, "outstanding", disconnect)
-            await call(user, "apply_note_split", **params, plan_id=plan["plan_id"],
-                       expected_revision=plan["revision"])
+            result = await user.call_tool_mcp("apply_note_split", {
+                **params, "plan_id": plan["plan_id"], "expected_revision": plan["revision"]})
+            assert result.is_error
             assert service.runtimes["work"].lock.pending
     work.rename(work.parent / "empty")
     detached.rename(work)
@@ -600,24 +589,136 @@ async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replacement", [True, False])
 async def test_renamed_parent_cannot_redirect_staged_creation(setup, monkeypatch, replacement):
-    import tempfile
+    from some_vault_some_mcp.core.split_storage import Storage
     from some_vault_some_mcp.shared_server import Gateway
 
     work, _, _, start = setup
     inbox = work / "Incoming"
     inbox.mkdir()
-    create = tempfile.mkstemp
+    create = Storage.create
 
-    def stage(**kwargs):
-        fd, name = create(**kwargs)
+    def stage(*args, **kwargs):
+        create(*args, **kwargs)
         inbox.rename(work / "Archive")
         if replacement:
             inbox.mkdir()
-        return fd, name
 
     with start() as service:
         gateway = Gateway(service, "user", {"create_note": "create_note"})
-        monkeypatch.setattr(tempfile, "mkstemp", stage)
+        monkeypatch.setattr(Storage, "create", stage)
         result = await gateway.result("create_note", {"path": "Incoming/P.md", "content": "sensitive"})
         assert result["kind"] == "error"
         assert not list((work / "Archive").iterdir()) and not (inbox / "P.md").exists()
+
+
+async def test_native_crash_recovery(setup):
+    """Lose the worker between the original rename and the journal update."""
+    import subprocess
+
+    work, _, _, start = setup
+    source = work / "Crash.md"
+    original = b"# Alpha\n\nFirst.\n\n# Beta\n\nSecond.\n"
+    source.write_bytes(original)
+    inode = source.stat().st_ino
+    with start():
+        pass
+    child = """
+import asyncio, os, sys
+from some_vault_some_mcp.core.split_storage import Storage
+from some_vault_some_mcp.shared_policy import load_shared
+from some_vault_some_mcp.shared_runtime import Service
+from some_vault_some_mcp.shared_server import Gateway
+from some_vault_some_mcp.config import VaultMcpConfig
+
+move = Storage.move
+def interrupt(self, src, dst, **kwargs):
+    move(self, src, dst, **kwargs)
+    if dst.endswith('/original'):
+        os._exit(41)
+Storage.move = interrupt
+async def main():
+    with Service(load_shared(sys.argv[1]), VaultMcpConfig()) as service:
+        names = ['plan_note_split','apply_note_split','get_note_split_status']
+        gateway = Gateway(service, 'user', {k: k for k in names})
+        args = dict(path='Crash.md', max_bytes=19)
+        plan = await gateway.run('plan_note_split', args)
+        await gateway.run('apply_note_split', dict(args, plan_id=plan['plan_id'],
+                                                  expected_revision=plan['revision']))
+asyncio.run(main())
+"""
+    result = subprocess.run([sys.executable, "-c", child, str(work.parent / "config.yml")], timeout=45)
+    assert result.returncode == 41 and not source.exists()
+    with pytest.raises(ValueError):
+        RootLock(work, shared=False)
+    for _ in range(2):
+        with start() as service:
+            async with Client(build_shared_server(service, "user")) as client:
+                item, = (await call(client, "get_note_split_status"))["splits"]
+                assert item["state"] == "HUB_COMMITTED"
+                assert source.is_file() and source.stat().st_ino != inode
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as client:
+            for tool in ("undo_note_split", "finalize_note_split"):
+                await call(client, tool, split_id=item["split_id"])
+    assert source.read_bytes() == original and source.stat().st_ino == inode
+    RootLock(work, shared=False).close()
+
+
+async def test_clean_replacement_requires_fresh_handles(setup):
+    import shutil
+    work, _, _, start = setup
+    (work / "Long.md").write_bytes(b"abcdef" * 3000)
+    (work / "Project.md").write_bytes(b"# Alpha\n\nFirst.\n\n# Beta\n\nSecond.\n")
+    with start() as service:
+        runtime = service.runtimes["work"]
+        old_index = runtime.config.db_path
+        async with Client(build_shared_server(service, "user"), mode="legacy") as user:
+            page = await call(user, "get_note", path="Long.md")
+            plan = await call(user, "plan_note_split", path="Project.md", max_bytes=19)
+            assert page["next_cursor"] and plan["applicable"]
+            prior = work.rename(work.parent / "prior")
+            shutil.copytree(prior, work)
+            assert (await user.call_tool_mcp("get_note", {"path": "Inbox"})).is_error
+            assert (await call(user, "get_note", path="Inbox"))["vault"] == "work"
+            assert old_index != runtime.config.db_path
+            assert (await user.call_tool_mcp("get_note", {
+                "path": "Long.md", "cursor": page["next_cursor"]})).is_error
+            assert (await user.call_tool_mcp("append_to_note", {"path": "Inbox", "content": "old"})).is_error
+        async with Client(build_shared_server(service, "user")) as fresh:
+            assert (await fresh.call_tool_mcp("apply_note_split", {
+                "path": "Project.md", "plan_id": plan["plan_id"], "max_bytes": 19,
+                "expected_revision": plan["revision"]})).is_error
+            assert await call(fresh, "append_to_note", path="Inbox", content="new") == {
+                "vault": "work", "appended": True}
+            assert "old" not in (work / "Inbox.md").read_text()
+            assert (prior / "Inbox.md").read_text() == "prior"
+
+
+def test_missing_journal_cannot_silently_clear_ownership(setup):
+    work, _, _, start = setup
+    with start() as service:
+        service.runtimes["work"].lock.begin("a" * 32)
+    with start() as service:
+        assert not service.runtimes["work"].ready
+        assert service.runtimes["other"].ready
+    with pytest.raises(ValueError):
+        RootLock(work, shared=False)
+
+
+async def test_detached_peer_cannot_enter_another_vault(setup):
+    work, other, _, start = setup
+    with start() as service:
+        other.rename(work / "Nested")
+        async with Client(build_shared_server(service, "user")) as user:
+            result = await user.call_tool_mcp("get_note", {"path": "Nested/A.md"})
+            assert result.is_error and "hello other" not in str(result)
+
+
+async def test_unmanaged_links_are_excluded_from_legacy_reads(setup):
+    from some_vault_some_mcp.server import build_server
+    from some_vault_some_mcp.core.paths import walk_vault
+    work, other, _, _ = setup
+    (work / "Alias.md").hardlink_to(other / "A.md")
+    assert "Alias.md" not in walk_vault(str(work))
+    async with Client(build_server(VaultMcpConfig(vault_path=str(work)), None)) as client:
+        assert (await client.call_tool_mcp("get_note", {"path": "Alias"})).is_error

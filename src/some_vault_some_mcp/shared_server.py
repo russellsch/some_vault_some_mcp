@@ -1,6 +1,7 @@
 """One immutable MCP surface per principal over a shared set of vault runtimes."""
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import secrets
@@ -10,6 +11,7 @@ from dataclasses import replace
 from urllib.parse import quote
 
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware
 from fastmcp.resources import ResourceResult
 from fastmcp.tools import ToolResult
 
@@ -30,12 +32,35 @@ class Gateway:
         if identity not in self.policy.identities:
             raise ValueError("Unknown shared identity")
         self.budget = service.config.max_read_response_bytes
-        self.views = {v: View(runtime, identity, names) for v, runtime in service.runtimes.items()
-                      if self.policy.accessible(identity, v)}
         self.names = names
         self.on_activation = None
         self.cursors = OrderedDict()
-        self.partial = any(self.policy.eligibility(identity, v) is None for v in self.policy.vaults)
+        self._snapshot = None
+        self._refresh_views()
+        self.initial = {v: r.activation for v, r in service.runtimes.items()}
+        self.writes = set()
+        self.session_roots = ContextVar("session_roots", default=self.initial)
+
+    def _refresh_views(self):
+        runtimes = self.service.runtimes
+        snapshot = tuple((v, r.activation, r.ready) for v, r in runtimes.items())
+        if self._snapshot == snapshot:
+            return
+        self.views = {v: View(r, self.identity, self.names) for v, r in runtimes.items()
+                      if self.policy.accessible(self.identity, v)}
+        self.partial = any(self.policy.eligibility(self.identity, v) is None for v in runtimes)
+        self._snapshot = snapshot
+        if self.on_activation:
+            self.on_activation()
+
+    async def refresh(self, *, inventory=False, vault=None):
+        async def check(runtime):
+            if not runtime.ready and vault in (None, "*", runtime.vault):
+                await runtime.reconnect()
+            elif inventory:
+                await runtime.io(runtime.valid)
+        await asyncio.gather(*(check(runtime) for runtime in self.service.runtimes.values()))
+        self._refresh_views()
 
     def save(self, scope, value):
         token = secrets.token_urlsafe(16)
@@ -49,17 +74,8 @@ class Gateway:
             raise ValueError("INVALID_CURSOR")
         return self.cursors[token][1]
 
-    async def connect(self, view):
-        await view.runtime.reconnect()
-        if view.pending_daily and view.runtime.ready:
-            for key in ("get_daily_note", "create_daily_note"):
-                if key in self.names and await view.runtime.io(view.permits, key):
-                    view.names[key] = self.names[key]
-            view.pending_daily = False
-            if self.on_activation:
-                self.on_activation()
-
     async def inventory(self, cursor):
+        await self.refresh(inventory=True)
         try:
             default = self.policy.resolve(self.identity, None)
         except ValueError:
@@ -68,11 +84,10 @@ class Gateway:
         if default is None and (self.policy.identities[self.identity].default_vault or self.policy.default_vault):
             result["default_unavailable"] = True
         ids = sorted(self.views)
-        first = self.restore(("inventory", tuple(ids)), cursor) if cursor is not None else 0
+        first = self.restore(("inventory", self._snapshot), cursor) if cursor is not None else 0
         for i in range(first, len(ids)):
             v = ids[i]
             view = self.views[v]
-            await self.connect(view)
             enabled = {feature for key in view.names if key in _REQUIREMENTS
                        if (feature := _REQUIREMENTS[key][0])}
             available = await view.runtime.io(view.runtime.valid)
@@ -93,7 +108,7 @@ class Gateway:
                 result["vaults"].pop()
                 if not result["vaults"]:
                     raise ValueError("LIMIT_EXCEEDED")
-                result["next_cursor"] = self.save(("inventory", tuple(ids)), i)
+                result["next_cursor"] = self.save(("inventory", self._snapshot), i)
                 break
         return result
 
@@ -102,13 +117,13 @@ class Gateway:
         if name == "list_vaults":
             return await self.inventory(args.get("cursor"))
         vault = args.pop("vault", None)
+        started = {v: r.activation for v, r in self.service.runtimes.items()}
+        await self.refresh(vault=vault)
         if vault == "*" and name == "search":
             from .shared_search import search
             contexts = [v for v in self.views.values() if "search" in v.names]
             if not contexts:
                 raise ValueError("VAULT_NOT_AVAILABLE")
-            for view in contexts:
-                await self.connect(view)
             folder = (args.get("folder") or "").strip("/")
             uncertain = any(self.policy.read_eligibility(self.identity, v, folder) is None
                             for v in self.policy.vaults)
@@ -117,13 +132,16 @@ class Gateway:
         ctx = self.views.get(resolved)
         if ctx is None:
             raise ValueError("NOT_FOUND")
-        await self.connect(ctx)
+        if name in self.writes and not args.get("dry_run"):
+            bound = self.session_roots.get()
+            if started[resolved] != ctx.activation or bound.get(resolved) != ctx.activation:
+                raise ValueError("VAULT_NOT_AVAILABLE")
         if name not in ctx.names or not await ctx.runtime.io(ctx.permits, name):
             raise ValueError("NOT_FOUND")
         if name == "search":
             from .shared_search import search
             return await search([ctx], args, wildcard=False)
-        scope = (name, resolved)
+        scope = (name, resolved, ctx.activation)
         if args.get("cursor") is not None:
             args["cursor"] = self.restore(scope, args["cursor"])
         if name in SPLITS or name == "move_note":
@@ -140,6 +158,7 @@ class Gateway:
                 data = await execute(ctx, name, args, uri)
             finally:
                 response_overhead.reset(token)
+        await ctx.runtime.io(ctx.ensure_available)
         if data.get("next_cursor"):
             data["next_cursor"] = self.save(scope, data["next_cursor"])
         return dict(data, vault=resolved)
@@ -189,6 +208,7 @@ def build_shared_server(service, identity):
                                      config.tool_overrides)
         catalog["list_vaults"] = (alias, desc, {"readOnlyHint": True}, list_vaults)
     gateway = Gateway(service, identity, {k: row[0] for k, row in catalog.items()})
+    gateway.writes = {name for name, row in catalog.items() if not row[2]["readOnlyHint"]}
     server = FastMCP("some-vault-some-mcp")
     middleware = NoteArguments(gateway.budget)
     server.add_middleware(middleware)
@@ -232,14 +252,37 @@ def build_shared_server(service, identity):
                                                  annotation=str) for k in keys])
         read.__annotations__ = {k: str for k in keys}
         server.resource(template, mime_type="text/plain")(read)
+        return template
 
     installed = set()
+    resources = {}
+
+    class Discover(Middleware):
+        async def on_request(self, context, call_next):
+            # MCP handshake connections retain state. Sessionless calls have no
+            # previous connection to invalidate and still check the dispatch nonce.
+            connection = getattr(context.fastmcp_context.session, "_connection", None)
+            active = {v: r.activation for v, r in service.runtimes.items()}
+            roots = connection.state.setdefault("vault_activations", active) if connection else active
+            token = gateway.session_roots.set(roots)
+            try:
+                if context.method in {"tools/list", "resources/list", "resources/templates/list"}:
+                    await gateway.refresh()
+                return await call_next(context)
+            finally:
+                gateway.session_roots.reset(token)
+
+    server.add_middleware(Discover())
 
     def publish():
+        visible = {"list_vaults"}.union(*(view.names for view in gateway.views.values()))
+        for key in installed - visible:
+            server.local_provider.remove_tool(catalog[key][0])
+            installed.remove(key)
         for key, row in catalog.items():
             if key in installed:
                 continue
-            if key == "list_vaults" or any(key in view.names for view in gateway.views.values()):
+            if key in visible:
                 register(key, *row)
                 installed.add(key)
         try:
@@ -247,14 +290,17 @@ def build_shared_server(service, identity):
         except (KeyError, ValueError):
             default = None
         for kind, key in (("note", "get_note"), ("daily", "get_daily_note"), ("tags", "get_tags")):
-            if key not in installed:
-                continue
             for qualified in (True, False):
-                if not qualified and (default is None or key not in default.names):
-                    continue
-                if (kind, qualified) not in installed:
-                    resource(kind, key, qualified)
-                    installed.add((kind, qualified))
+                item = (kind, qualified)
+                enabled = key in installed and (qualified or default is not None and key in default.names)
+                if enabled and item not in resources:
+                    resources[item] = resource(kind, key, qualified)
+                elif not enabled and item in resources:
+                    uri = resources.pop(item)
+                    if "{" in uri:
+                        server.local_provider.remove_template(uri)
+                    else:
+                        server.local_provider.remove_resource(uri)
 
     gateway.on_activation = publish
     publish()

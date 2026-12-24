@@ -8,7 +8,7 @@ import anyio
 
 from ..core.atomic_write import file_locks
 from ..core.note_source import EditError, fits, json_text, revision
-from ..core.note_split import build_plan, plan_note_split
+from ..core.note_split import build_plan, plan_note_split, public_plan_id
 from ..core.split_storage import ROOT, confined
 from ..core.split_transaction import (
     ID, apply, change, inspect_journals, recover_note_splits,
@@ -31,10 +31,10 @@ def get_note_split_status(config, split_id=None, cursor=None):
     if split_id is not None and (not isinstance(split_id, str) or not ID.fullmatch(split_id)):
         raise EditError("INVALID_ARGUMENT", "Use the complete split ID.")
     journals, warning = inspect_journals(config)
-    return status_page(journals, split_id, cursor, config.max_read_response_bytes, warning=warning)
+    return status_page(journals, split_id, cursor, config.max_read_response_bytes, warning=warning, activation=config.activation)
 
 
-def status_page(journals, split_id, cursor, budget, *, scope=None, warning=False):
+def status_page(journals, split_id, cursor, budget, *, scope=None, warning=False, activation=''):
     if split_id is None:
         items = [{"split_id": key, "state": value[0]} for key, value in journals.items()]
         page = {"kind": "note_split_status", "splits": [], "next_cursor": None}
@@ -57,7 +57,7 @@ def status_page(journals, split_id, cursor, budget, *, scope=None, warning=False
             }.get(state, "Preserve files for manual inspection.")
         snapshot = [split_id, state, seq, plan]
         bucket = page["paths"]
-    token = revision(json_text(snapshot if scope is None else [scope, snapshot]).encode())[7:]
+    token = revision(json_text([activation, scope, snapshot]).encode())[7:]
     index = 0
     if cursor is not None:
         match = isinstance(cursor, str) and re.fullmatch(r"status1-([0-9a-f]{64})-([1-9][0-9]{0,18})", cursor)
@@ -135,6 +135,10 @@ async def apply_note_split(config, path, plan_id, expected_revision, max_bytes=N
     if "get_note_split_status" in config.disabled_tools:
         raise EditError("DISABLED", "Split status must be enabled before applying a split.")
     plan = await anyio.to_thread.run_sync(build_plan, config, path, max_bytes)
+    if config.activation:
+        if plan_id != public_plan_id(config, plan):
+            raise EditError("STALE_PLAN", "Request a fresh plan for this vault.")
+        plan_id = plan.plan_id
     preflight_receipt(plan, "0" * 32, config.max_read_response_bytes)
     return await _run(config, [plan.path, *plan.children], apply, path, plan_id, expected_revision,
                       max_bytes)

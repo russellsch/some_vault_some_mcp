@@ -154,10 +154,13 @@ class _VaultEventHandler:
             return
         try:
             # One batched call for the whole burst — one scan, one FTS rebuild.
-            result = incremental_index(
-                self.vault_path, self.db_path, self.provider,
-                only_files=paths, **self.index_options,
-            )
+            from contextlib import nullcontext
+            options = self.index_options.copy()
+            config = options.pop("legacy_config", None)
+            with config.root_lock.legacy(config) if config else nullcontext():
+                result = incremental_index(
+                    self.vault_path, self.db_path, self.provider, only_files=paths, **options,
+                )
             logger.info(f"Reindexed {len(paths)} file(s): {result}")
         except Exception as e:
             logger.error(f"Reindex failed for {sorted(paths)}: {e}")

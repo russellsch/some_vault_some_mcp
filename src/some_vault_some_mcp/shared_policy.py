@@ -5,7 +5,6 @@ import json
 import os
 import re
 import sys
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
@@ -15,7 +14,7 @@ import yaml
 
 from . import shared_storage
 from .config import ToolOverride
-from .core.paths import EXCLUDED_DIRS
+from .core.paths import EXCLUDED_DIRS, valid_component
 
 ADMIN_ACTIONS = frozenset({"operator", "diagnostics", "reindex"})
 ACTIONS = ADMIN_ACTIONS | {"discover", "read", "create", "edit", "append", "move", "delete", "share"}
@@ -84,18 +83,21 @@ class Identity:
 
 @dataclass(frozen=True)
 class Comparison:
-    case_sensitive: bool
-    unicode_normalized: bool
+    root: Path | None
+    optimistic: bool = False
 
-    def key(self, parts: tuple[str, ...]) -> tuple[str, ...]:
-        if self.unicode_normalized:
-            parts = tuple(unicodedata.normalize("NFC", part) for part in parts)
-        if not self.case_sensitive:
-            parts = tuple(part.casefold() for part in parts)
-        return parts
+    @property
+    def case_sensitive(self) -> bool:
+        return self.root is None or shared_storage.case_sensitive(self.root)
 
+    def compare(self, left: tuple[str, ...], right: tuple[str, ...]) -> bool | None:
+        return shared_storage.compare_prefix(self.root, left, right)
 
-_POSSIBLE_COMPARISONS = tuple(Comparison(case, normalization) for case in (True, False) for normalization in (False, True))
+    def canonical(self, parts: tuple[str, ...]) -> tuple[str, ...]:
+        if not parts or self.root is None:
+            return parts
+        rel = shared_storage.canonical_relative(self.root, "/".join(parts), prospective=True, allow_hardlinks=True)
+        return tuple(rel.split("/"))
 
 
 def path_parts(path: str, *, root: bool = False) -> tuple[str, ...]:
@@ -104,19 +106,34 @@ def path_parts(path: str, *, root: bool = False) -> tuple[str, ...]:
     if not isinstance(path, str) or not path:
         raise ValueError("Invalid vault-relative path")
     parts = tuple(path.split("/"))
-    if any(part in {"", ".", ".."} or part.casefold() in EXCLUDED_DIRS
+    if any(not valid_component(part) or part.casefold() in EXCLUDED_DIRS
            or any(ord(c) < 32 or ord(c) == 127 or c in '\\:*' or 0xD800 <= ord(c) <= 0xDFFF for c in part)
            for part in parts):
         raise ValueError("Invalid vault-relative path")
     return parts
 
 
-def _matches(parts: tuple[str, ...], rule: Rule, comparison: Comparison) -> bool:
-    key = comparison.key(parts)
-    selector = comparison.key(rule.parts)
-    if not rule.folder:
-        return key == selector
-    return not selector or (len(key) > len(selector) and key[:len(selector)] == selector)
+def _matches(parts: tuple[str, ...], rule: Rule, comparison: Comparison) -> bool | None:
+    size = len(rule.parts)
+    if not size:
+        return True
+    if len(parts) == size and not rule.folder or len(parts) > size and rule.folder:
+        return comparison.compare(parts[:size], rule.parts)
+    return False
+
+
+def _matching(parts: tuple[str, ...], rules: tuple[Rule, ...], comparison: Comparison) -> tuple[Rule, ...]:
+    matching = []
+    for rule in rules:
+        match = _matches(parts, rule, comparison)
+        if match is True:
+            matching.append(rule)
+        elif match is None:
+            if comparison.optimistic and rule.allow:
+                matching.append(Rule(rule.parts, rule.folder, rule.allow, frozenset(), rule.source))
+            if not comparison.optimistic and rule.deny:
+                matching.append(Rule(rule.parts, rule.folder, frozenset(), rule.deny, rule.source))
+    return tuple(matching)
 
 
 def _effective(rules: tuple[Rule, ...], *, root: bool = False) -> frozenset[str]:
@@ -133,7 +150,7 @@ def _effective(rules: tuple[Rule, ...], *, root: bool = False) -> frozenset[str]
 
 
 def _at_path(rules: tuple[Rule, ...], parts: tuple[str, ...], comparison: Comparison) -> frozenset[str]:
-    return _effective(tuple(rule for rule in rules if _matches(parts, rule, comparison)), root=not parts)
+    return _effective(_matching(parts, rules, comparison), root=not parts)
 
 
 def _listed(parts: tuple[str, ...], excluded: list[str]) -> bool:
@@ -157,45 +174,53 @@ class Policy:
     blocked_suffixes: list[str]
     discovery_exclusions: list[str]
     private_files: tuple[str, ...]
+    lock_path: str
 
     def _rules(self, identity_id: str, vault_id: str) -> tuple[Rule, ...]:
         identity = self.identities.get(identity_id)
         return identity.rules.get(vault_id, ()) if identity and vault_id in self.vaults else ()
 
     def _comparisons(self, vault_id: str) -> tuple[Comparison, ...]:
-        record = shared_storage.read_record(self, vault_id)
-        if record:
-            return (Comparison(record["case_sensitive"], record["unicode_normalized"]),)
-        return _POSSIBLE_COMPARISONS
+        try:
+            root = shared_storage.physical_root(self.vaults[vault_id].path)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            root = None
+        return Comparison(root), Comparison(root, optimistic=True)
 
     def actions(self, identity_id: str, vault_id: str, rel_path: str) -> frozenset[str]:
+        return self._action_bounds(identity_id, vault_id, rel_path, possible=False)[0]
+
+    def action_bounds(self, identity_id: str, vault_id: str, rel_path: str) -> tuple[frozenset[str], frozenset[str]]:
+        guaranteed, possible = self._action_bounds(identity_id, vault_id, rel_path, possible=True)
+        return guaranteed, possible
+
+    def _action_bounds(self, identity_id: str, vault_id: str, rel_path: str, *, possible: bool):
         try:
-            parts = path_parts(rel_path, root=True)
-        except ValueError:
-            return frozenset()
+            comparisons = self._comparisons(vault_id) if possible else self._comparisons(vault_id)[:1]
+            parts = comparisons[0].canonical(path_parts(rel_path, root=True))
+        except (OSError, ValueError):
+            return (frozenset(),) * (2 if possible else 1)
         rules = self._rules(identity_id, vault_id)
-        alternatives = [_at_path(rules, parts, comparison) for comparison in self._comparisons(vault_id)]
-        return frozenset.intersection(*alternatives)
+        return tuple(_at_path(rules, parts, comparison) for comparison in comparisons)
 
     def _witnesses(self, rules: tuple[Rule, ...], comparison: Comparison,
                    extension: str, prefix: tuple[str, ...], *, count: int = 1) -> set[tuple[str, ...]]:
-        prefix_key = comparison.key(prefix)
         # Each folder region has fresh leaf names outside its immediate child rules.
-        occupied = {part for rule in rules for part in comparison.key(rule.parts)}
+        occupied = {part.lower() for rule in rules for part in rule.parts}
         leaves = []
         i = 0
         while len(leaves) < count:
             leaf = (f"witness-{i}{extension}",)
             i += 1
             if (leaf[0] not in self.discovery_exclusions
-                    and comparison.key(leaf)[0] not in occupied
-                    and comparison.key(_first_child(leaf))[0] not in occupied):
+                    and leaf[0] not in occupied
+                    and _first_child(leaf)[0] not in occupied):
                 leaves.append(leaf[0])
         candidates = {prefix + (leaf,) for leaf in leaves}
         if not prefix:
             candidates.add(())
         for rule in rules:
-            if comparison.key(rule.parts)[:len(prefix)] != prefix_key:
+            if len(rule.parts) < len(prefix) or comparison.compare(rule.parts[:len(prefix)], prefix) is False:
                 continue
             if rule.folder:
                 candidates.update(rule.parts + (leaf,) for leaf in leaves)
@@ -207,6 +232,10 @@ class Policy:
                    *, required: frozenset[str] = frozenset(), extension: str = "",
                    prefix: tuple[str, ...] = (), listed: bool = False) -> bool:
         for parts in self._witnesses(rules, comparison, extension, prefix):
+            try:
+                parts = comparison.canonical(parts)
+            except (OSError, ValueError):
+                continue
             if not parts and extension:
                 continue
             if listed and not _listed(parts, self.discovery_exclusions):
@@ -285,8 +314,8 @@ class Policy:
         if not extension:
             return required <= self.actions(identity_id, vault_id, "/")
         listed = canonical_name in {"search", "list_notes", "list_canvases", "get_tags", "find_orphans", "find_broken_links"}
-        return all(self._has_scope(rules, comparison, required=required, extension=extension, listed=listed)
-                   for comparison in self._comparisons(vault_id))
+        return self._has_scope(rules, self._comparisons(vault_id)[0],
+                               required=required, extension=extension, listed=listed)
 
     def _permits_mutation(self, identity_id: str, vault_id: str, required: frozenset[str], *, move: bool) -> bool:
         scopes = {key: self._rules(key, vault_id) for key in self.identities}
@@ -298,12 +327,22 @@ class Policy:
             return (parts and len(parts[-1].encode()) <= 255 and len(path) <= 4096
                     and not path.lower().endswith(blocked))
 
-        def permitted(comparison):
-            paths = {parts for parts in self._witnesses(combined, comparison, ".md", (), count=2) if valid(parts)}
+        comparison, optimistic = self._comparisons(vault_id)
+
+        def permitted():
+            paths = set()
+            for parts in self._witnesses(combined, comparison, ".md", (), count=2):
+                try:
+                    parts = comparison.canonical(parts)
+                except (OSError, ValueError):
+                    continue
+                if valid(parts):
+                    paths.add(parts)
             if not move:
                 return any(
                     valid(child) and required <= _at_path(scopes[identity_id], source, comparison)
                     and all(_at_path(rules, source, comparison) == _at_path(rules, child, comparison)
+                            == _at_path(rules, source, optimistic) == _at_path(rules, child, optimistic)
                             for rules in scopes.values())
                     for source in paths for child in (_first_child(source),)
                 )
@@ -312,27 +351,27 @@ class Policy:
                        for parts in paths}
             listed = {parts: _listed(parts, self.discovery_exclusions) for parts in paths}
             destinations = [parts for parts in paths if "create" in actions[parts][identity_id]]
+            audiences = {parts: {key: _at_path(rules, parts, optimistic) for key, rules in scopes.items()}
+                         for parts in destinations}
             for source in paths:
                 before = actions[source]
                 if not required <= before[identity_id]:
                     continue
-                source_key = comparison.key(source)
                 for destination in destinations:
-                    destination_key = comparison.key(destination)
-                    common = min(len(source_key), len(destination_key))
-                    if source_key[:common] == destination_key[:common]:
+                    common = min(len(source), len(destination))
+                    if comparison.compare(source[:common], destination[:common]) is not False:
                         continue
                     if "share" in before[identity_id]:
                         return True
                     if not any(
                         {"read", "discover"} & (after - before[key])
                         or "discover" in after and listed[destination] and not listed[source]
-                        for key, after in actions[destination].items()
+                        for key, after in audiences[destination].items()
                     ):
                         return True
             return False
 
-        return all(permitted(comparison) for comparison in self._comparisons(vault_id))
+        return permitted()
 
     def _permits_daily(self, identity_id: str, vault_id: str, required: frozenset[str]) -> bool:
         from .tools.daily import _daily_path, _daily_rule_dates, _shared_daily_settings
@@ -340,11 +379,11 @@ class Policy:
         if not shared_storage.verify_root(self, vault_id):
             return False
         try:
-            config = _shared_daily_settings(self.vaults[vault_id].path)
-        except ValueError:
+            config = _shared_daily_settings(str(shared_storage.physical_root(self.vaults[vault_id].path)))
+        except (OSError, ValueError):
             return False
         rules = self._rules(identity_id, vault_id)
-        comparisons = self._comparisons(vault_id)
+        comparison = self._comparisons(vault_id)[0]
         blocked = tuple(suffix.lower() for suffix in self.blocked_suffixes)
         witnesses = chain(
             (datetime.now(),),
@@ -354,12 +393,12 @@ class Policy:
         for captured in witnesses:
             target, _ = _daily_path(config, captured)
             try:
-                parts = path_parts(target)
-            except ValueError:
+                parts = comparison.canonical(path_parts(target))
+            except (OSError, ValueError):
                 continue
             if len(target) > 4096 or "create" in required and target.lower().endswith(blocked):
                 continue
-            if all(required <= _at_path(rules, parts, comparison) for comparison in comparisons):
+            if required <= _at_path(rules, parts, comparison):
                 return True
         return False
 
@@ -368,8 +407,12 @@ class Policy:
         rules = self._rules(identity_id, vault_id)
         trace = []
         for comparison in self._comparisons(vault_id):
-            matching = tuple(rule for rule in rules if _matches(parts, rule, comparison))
-            actions = _effective(matching, root=not parts)
+            try:
+                canonical = comparison.canonical(parts)
+            except (OSError, ValueError):
+                canonical = None
+            matching = _matching(canonical, rules, comparison) if canonical is not None else ()
+            actions = _effective(matching, root=not canonical)
             granted = frozenset().union(*(rule.allow for rule in matching))
             denied = frozenset().union(*(rule.deny for rule in matching))
             implications = []
@@ -378,7 +421,8 @@ class Policy:
             if "discover" in denied:
                 implications.append("Denying discovery removes read")
             trace.append({
-                "comparison": vars(comparison),
+                "comparison": {"root_available": comparison.root is not None,
+                               "optimistic": comparison.optimistic},
                 "matching": [rule.report() for rule in matching],
                 "granted": sorted(granted),
                 "denied": sorted(denied),
@@ -437,9 +481,12 @@ def _strings(data, label: str) -> list[str]:
 
 
 def _absolute(value, label: str) -> str:
-    if not isinstance(value, str) or not value or "\0" in value or not os.path.isabs(value):
+    if not isinstance(value, str) or not value or "\0" in value or not Path(value).is_absolute():
         raise ValueError(f"{label} must be an absolute path")
-    if value.startswith("//") or any(part in {".", ".."} for part in value.split(os.sep)):
+    spelling = value.replace(os.altsep, os.sep) if os.altsep else value
+    anchor = Path(spelling).anchor
+    if (spelling.startswith(os.sep * 2)
+            or any(part and not valid_component(part) for part in spelling[len(anchor):].split(os.sep))):
         raise ValueError(f"{label} must use an unambiguous path")
     return os.path.normpath(value)
 
@@ -573,7 +620,7 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
     vaults: dict[str, Vault] = {}
     for vault_id, spec in _mapping(settings.get("vaults"), "vaults").items():
         _id(vault_id, "Vault ID")
-        if vault_id.lower() in {key.lower() for key in vaults}:
+        if not valid_component(vault_id) or vault_id.lower() in {key.lower() for key in vaults}:
             raise ValueError("Vault IDs must have distinct storage names")
         raw = _mapping(spec, "Vault", {"path", "features"})
         vaults[vault_id] = Vault(_absolute(raw.get("path"), "Vault path"),
@@ -628,7 +675,7 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
         shared_storage.validate_layout(lock_path, vault_paths)
     except ValueError:
         raise ValueError("VAULT_LOCK_DIR must stay outside all vaults") from None
-    private_files.append(lock_path)
+    index_root = str(shared_storage.resolved_storage_path(index_root))
     exclusions = validation.get("excluded_dirs", [
         name.strip().lower() for name in os.getenv("VAULT_EXCLUDED_DIRS", "").split(",") if name.strip()
     ])
@@ -636,7 +683,7 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
         suffix.strip() for suffix in os.getenv("VAULT_BLOCKED_PATH_SUFFIXES", "").split(",") if suffix.strip()
     ]
     policy = Policy(vaults, identities, default_for(settings), index_root, overrides, disabled, validation,
-                    blocked_suffixes, exclusions, tuple(private_files))
+                    blocked_suffixes, exclusions, tuple(private_files), lock_path)
     if require_tokens:
         token_values(policy)
     return policy
@@ -650,9 +697,6 @@ def _run_operator(args) -> None:
                 vault_id: "available" if shared_storage.verify_root(policy, vault_id) else "unavailable"
                 for vault_id in sorted(policy.vaults)
             }}
-        elif args.command == "vault":
-            shared_storage.enroll_root(policy, args.vault_id)
-            output = {"vault": args.vault_id, "enrolled": True}
         else:
             identity = policy.identities.get(args.identity)
             if identity is None:
@@ -685,10 +729,6 @@ def configure_operator_commands(subparsers: argparse._SubParsersAction) -> None:
     config = subparsers.add_parser("config", help="Validate shared configuration")
     validate = config.add_subparsers(dest="operation", required=True).add_parser("validate")
     validate.set_defaults(func=_run_operator)
-    vault = subparsers.add_parser("vault", help="Enroll verified vault storage")
-    enroll = vault.add_subparsers(dest="operation", required=True).add_parser("enroll")
-    enroll.add_argument("vault_id")
-    enroll.set_defaults(func=_run_operator)
     access = subparsers.add_parser("access", help="Inspect effective shared access")
     operations = access.add_subparsers(dest="operation", required=True)
     for name in ("list", "explain"):

@@ -6,7 +6,7 @@ import os
 import posixpath
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -253,6 +253,12 @@ def check_restore(config, path, original, children, *, hub=b"", ranges=()):
         raise EditError(blockers[0], "Cannot safely restore the original and remove split children.")
 
 
+def public_plan_id(config, plan):
+    if not config.activation:
+        return plan.plan_id
+    return hashlib.sha256((config.activation + plan.plan_id).encode()).hexdigest()
+
+
 def plan_note_split(config, path, max_bytes=None, cursor=None):
     try:
         plan = build_plan(config, path, max_bytes)
@@ -260,7 +266,7 @@ def plan_note_split(config, path, max_bytes=None, cursor=None):
         if cursor is not None:
             raise EditError("STALE_PLAN", "Cannot reproduce this plan. Start a new plan.") from None
         raise
-    return plan_page(plan, cursor, config.max_read_response_bytes)
+    return plan_page(replace(plan, plan_id=public_plan_id(config, plan)), cursor, config.max_read_response_bytes)
 
 
 def plan_page(plan, cursor, budget, *, handle=None, undo_available=None):

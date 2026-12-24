@@ -3,13 +3,12 @@ import asyncio
 import json
 import os
 from collections import Counter
-from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
 from anyio import to_thread
 
-from .core.atomic_write import write_guard
+from .core.atomic_write import write_guard, write_root
 from .core.canvas import find_edge, find_node, parse_canvas
 from .core.frontmatter import extract_all_tags, parse_frontmatter
 from .core.note_navigation import find_in_note
@@ -205,7 +204,10 @@ async def write_file(ctx, name, args):
     required = (("create",) if creating else ("append",) if name == "append_to_note"
                 else ("read", "delete") if name == "delete_note" else ("read", "edit"))
     ctx.require(rel, *required)
-    target = ctx.path(rel, prospective=creating)
+    managed = not creating and name != "delete_note"
+    target = ctx.path(rel, prospective=creating, managed=managed)
+    rel = target.relative_to(ctx.root).as_posix()
+    args = {**args, key: rel}
     original = None if creating else target.lstat()
     before = None if creating else ctx.read_for_write(rel)
     result = {"kind": "created" if creating else "updated", "path": rel}
@@ -221,7 +223,8 @@ async def write_file(ctx, name, args):
     def check(path, raw):
         ctx.ensure_available()
         ctx.require(rel, *required)
-        if target != Path(path) or ctx.path(rel, prospective=creating) != target:
+        if (Path(path).relative_to(ctx.root).as_posix() != rel or
+                ctx.path(rel, prospective=creating, managed=managed).relative_to(ctx.root).as_posix() != rel):
             raise ValueError("NOT_FOUND")
         if len(raw) > ctx.config.max_source_bytes:
             raise ValueError("LIMIT_EXCEEDED")
@@ -231,31 +234,9 @@ async def write_file(ctx, name, args):
                     or ctx.read_for_write(rel) != before):
                 raise ValueError("STALE_REVISION")
         ctx.check_change(rel, before, raw)
-        # A local rename must not redirect a staged create to a different audience.
-        store.check_root()
-        with store.parent(rel) as (current_fd, _):
-            if not os.path.samestat(os.fstat(parent_fd), os.fstat(current_fd)):
-                raise ValueError("STALE_REVISION")
 
-    # Stage and publish through the same verified directory, even if the mount changes.
-    stack = ExitStack()
-    store = parent_fd = None
-
-    def anchor(path):
-        nonlocal store, parent_fd
-        from .core.split_storage import Storage
-        if Path(path) != target:
-            raise ValueError("NOT_FOUND")
-        store = stack.enter_context(Storage(ctx.root, ctx.config.root_identity))
-        if creating:
-            for folder in reversed(Path(rel).parents):
-                if folder.parts and not store.stat(str(folder)):
-                    store.check_root()
-                    store.mkdir(str(folder))
-        parent_fd, leaf = stack.enter_context(store.parent(rel))
-        return Path(f"/proc/self/fd/{parent_fd}") / leaf
-
-    token = write_guard.set((check, anchor))
+    root_token = write_root.set(ctx.config)
+    token = write_guard.set(check)
     try:
         if name in ("edit_note", "patch_note"):
             return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits)
@@ -293,7 +274,7 @@ async def write_file(ctx, name, args):
         return result
     finally:
         write_guard.reset(token)
-        stack.close()
+        write_root.reset(root_token)
 
 
 async def index_tool(ctx, name, args):

@@ -80,7 +80,7 @@ def test_policy_and_operator_explain_agree(settings, monkeypatch, capsys):
     args = parser.parse_args(["config", "validate"])
     args.func(args)
     assert json.loads(capsys.readouterr().out) == {
-        "configuration": "valid", "storage": {"personal": "unavailable", "work": "unavailable"},
+        "configuration": "valid", "storage": {"personal": "available", "work": "available"},
     }
     assert not Path(policy.index_root).exists()
 
@@ -105,7 +105,7 @@ def test_tool_scope_requires_matching_actions_on_the_same_file(settings):
     assert not policy.may_read_prefix("researcher", "work", "Research/Private")
 
 
-def test_unenrolled_ambiguity_and_enrolled_comparison_modes(settings, monkeypatch):
+def test_offline_eligibility_recomputes_for_live_directory(settings):
     data, _ = settings
     data.pop("default_vault")
     bot = data["identities"]["bot"]
@@ -114,7 +114,10 @@ def test_unenrolled_ambiguity_and_enrolled_comparison_modes(settings, monkeypatc
         {"note": "A.md", "allow": ["read"]},
         {"note": "a.md", "deny": ["discover"]},
     ]
+    root = Path(data["vaults"]["work"]["path"])
+    root.rmdir()
     policy = configured(settings)
+    assert not root.exists()
     assert policy.eligibility("bot", "work") is None
     assert policy.read_eligibility("bot", "work") is None
     with pytest.raises(ValueError, match="VAULT_REQUIRED"):
@@ -122,12 +125,11 @@ def test_unenrolled_ambiguity_and_enrolled_comparison_modes(settings, monkeypatc
     with pytest.raises(ValueError, match="VAULT_NOT_AVAILABLE"):
         policy.resolve("bot", "work")
 
-    for case_sensitive in (True, False):
-        monkeypatch.setattr(shared_storage, "read_record", lambda _policy, vault: {
-            "case_sensitive": case_sensitive, "unicode_normalized": False,
-        } if vault == "work" else None)
-        assert policy.accessible("bot", "work") is case_sensitive
-        assert bool(policy.actions("bot", "work", "A.md")) is case_sensitive
+    root.mkdir()
+    (root / "A.md").write_text("note")
+    case_sensitive = not (root / "a.md").exists()
+    assert policy.accessible("bot", "work") is case_sensitive
+    assert bool(policy.actions("bot", "work", "A.md")) is case_sensitive
 
 
 @pytest.mark.parametrize("invalid", ["overlap", "unknown-profile", "unknown-action", "empty-grant", "invalid-feature",
@@ -184,52 +186,50 @@ def test_network_credentials_and_strict_overrides(settings, monkeypatch):
     assert policy.discovery_exclusions == ["private"]
 
 
-def test_enrollment_distinguishes_replacement_and_rejects_aliases(settings):
+def test_path_policy_uses_observed_semantics_for_each_parent(settings, monkeypatch):
+    data, _ = settings
+    root = Path(data["vaults"]["personal"]["path"])
+    insensitive, sensitive = root / "Insensitive", root / "Sensitive"
+    insensitive.mkdir()
+    sensitive.mkdir()
+    default = shared_storage._case_rules
+
+    def case_rules(path):
+        if path in (sensitive, insensitive):
+            return path == sensitive, False
+        return default(path)
+
+    monkeypatch.setattr(shared_storage, "_case_rules", case_rules)
+    data["identities"]["bot"]["access"]["personal"] = [
+        {"folder": "/", "allow": ["create"]},
+        {"note": "Insensitive/A.md", "deny": ["create"]},
+        {"note": "Sensitive/A.md", "deny": ["create"]},
+    ]
     policy = configured(settings)
-    root = Path(policy.vaults["work"].path)
-    other = Path(policy.vaults["personal"].path)
-    assert not shared_storage.verify_root(policy, "work")
-    try:
-        shared_storage._root_details(root)
-    except (OSError, ValueError, AttributeError):
-        pytest.skip("Test filesystem provides no supported root identity")
-    shared_storage.enroll_root(policy, "work")
-    shared_storage.enroll_root(policy, "personal")
-    assert shared_storage.verify_root(policy, "work")
-    assert shared_storage.verify_root(policy, "personal")
-    source = root / "Source.md"
-    source.write_text("test")
-    (root / "alias.md").symlink_to(source)
-    assert not shared_storage.path_is_safe(str(root), "alias.md")
-    assert shared_storage.path_is_safe(str(root), "Source.md")
-    (root / "Hardlink.md").hardlink_to(source)
-    assert not shared_storage.path_is_safe(str(root), "Source.md")
-    assert shared_storage.path_is_safe(str(root), "Source.md", allow_hardlinks=True)
-    assert shared_storage.path_is_safe(str(root), "New/Prospective.md", prospective=True)
+    assert policy.actions("bot", "personal", "Insensitive/a.md") == set()
+    assert policy.actions("bot", "personal", "Sensitive/a.md") == {"create"}
 
-    old_root = root.with_name("old")
-    root.rename(old_root)
-    root.mkdir()
-    assert not shared_storage.verify_root(policy, "work")
-    assert shared_storage.verify_root(policy, "personal")
 
-    index = Path(policy.index_root) / "work" / "index.lance"
-    index.mkdir(parents=True)
-    with pytest.raises(ValueError, match="old per-vault service state"):
-        shared_storage.enroll_root(policy, "work")
-    root.rmdir()
-    old_root.rename(root)
-    assert shared_storage.verify_root(policy, "work")
+def test_existing_unicode_rule_uses_native_entry(settings):
+    data, _ = settings
+    root = Path(data["vaults"]["personal"]["path"])
+    composed, decomposed = "Café.md", "Cafe\N{COMBINING ACUTE ACCENT}.md"
+    (root / composed).write_text("private")
+    aliases = (root / decomposed).exists()
+    if not aliases:
+        (root / decomposed).write_text("public")
+    data["identities"]["bot"]["access"]["personal"] = [
+        {"folder": "/", "allow": ["read"]},
+        {"note": composed, "deny": ["*"]},
+    ]
+    policy = configured(settings)
+    assert policy.actions("bot", "personal", composed) == set()
+    assert policy.actions("bot", "personal", decomposed) == (set() if aliases else {"read", "discover"})
 
 
 def test_daily_discovery_respects_configured_folder(settings):
     policy = configured(settings)
     root = Path(policy.vaults["personal"].path)
-    try:
-        shared_storage._root_details(root)
-    except (OSError, ValueError, AttributeError):
-        pytest.skip("Test filesystem provides no supported root identity")
-    shared_storage.enroll_root(policy, "personal")
     data, _ = settings
     data["identities"]["bot"]["access"]["personal"] = [{"note": "Inbox.md", "allow": ["read", "create"]}]
     config = root / ".obsidian" / "daily-notes.json"
@@ -363,11 +363,6 @@ def test_daily_custom_historical_grants_match_reachable_dates(settings, selector
     ]
     policy = configured(settings)
     root = Path(policy.vaults["personal"].path)
-    try:
-        shared_storage._root_details(root)
-    except (OSError, ValueError, AttributeError):
-        pytest.skip("Test filesystem provides no supported root identity")
-    shared_storage.enroll_root(policy, "personal")
     config = root / ".obsidian" / "daily-notes.json"
     config.parent.mkdir()
     config.write_text('{"folder":"Daily/","format":"YYYY/MM/DD"}')
@@ -387,11 +382,19 @@ def test_daily_blocked_suffix_disables_create_only(settings, monkeypatch):
     data["identities"]["bot"]["access"]["personal"] = [{"folder": "/", "allow": ["read", "create"]}]
     monkeypatch.setenv("VAULT_BLOCKED_PATH_SUFFIXES", ".md")
     policy = configured(settings)
-    try:
-        shared_storage._root_details(Path(policy.vaults["personal"].path))
-    except (OSError, ValueError, AttributeError):
-        pytest.skip("Test filesystem provides no supported root identity")
-    shared_storage.enroll_root(policy, "personal")
 
     assert policy.permits_tool("bot", "personal", "get_daily_note")
     assert not policy.permits_tool("bot", "personal", "create_daily_note")
+
+
+def test_unknown_prospective_unicode_does_not_widen_access(settings, monkeypatch):
+    data, _ = settings
+    monkeypatch.setattr(shared_storage, "_case_rules", lambda path: (False, True))
+    data["identities"]["bot"]["access"]["personal"] = [
+        {"folder": "/", "allow": ["create"]},
+        {"note": "Café.md", "allow": ["read"], "deny": ["create"]},
+    ]
+    policy = configured(settings)
+    granted, possible = policy.action_bounds("bot", "personal", "Cafe\N{COMBINING ACUTE ACCENT}.md")
+    assert granted == set()
+    assert possible == {"create", "read", "discover"}

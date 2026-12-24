@@ -209,20 +209,21 @@ async def test_cli_navigation_only_skips_setup_and_exposes_only_readers(settings
                          (cli, "_wait_for_ollama")):
         monkeypatch.setattr(module, name, forbidden)
     monkeypatch.setattr("some_vault_some_mcp.tools.split.recover_note_splits", forbidden)
-    servers = []
-    monkeypatch.setattr(cli, "_run_transport", lambda cfg, server: servers.append(server))
+    async def inspect(server):
+        async with Client(server) as client:
+            assert {tool.name for tool in await client.list_tools()} == {
+                "get_note", "get_daily_note", "find_in_note", "get_note_outline", "get_note_section"}
+            for name, args, expected in (("get_note", {"path": "note.md"}, "needle"),
+                                         ("get_daily_note", {}, "today"),
+                                         ("find_in_note", {"path": "note.md", "query": "needle"}, "needle")):
+                result = await client.call_tool_mcp(name, args)
+                assert expected in result.content[0].text
+            for uri, expected in (("obsidian://daily", "today"), ("obsidian://note/note.md", "needle")):
+                assert expected in (await client.read_resource_mcp(uri)).contents[0].text
+
+    monkeypatch.setattr(cli, "_run_transport", lambda cfg, server: asyncio.run(inspect(server)))
     monkeypatch.setattr(sys, "argv", ["some-vault-some-mcp", "serve", "--navigation-only"])
-    cli.main()
-    async with Client(servers[0]) as client:
-        assert {tool.name for tool in await client.list_tools()} == {
-            "get_note", "get_daily_note", "find_in_note", "get_note_outline", "get_note_section"}
-        for name, args, expected in (("get_note", {"path": "note.md"}, "needle"),
-                                     ("get_daily_note", {}, "today"),
-                                     ("find_in_note", {"path": "note.md", "query": "needle"}, "needle")):
-            result = await client.call_tool_mcp(name, args)
-            assert expected in result.content[0].text
-        for uri, expected in (("obsidian://daily", "today"), ("obsidian://note/note.md", "needle")):
-            assert expected in (await client.read_resource_mcp(uri)).contents[0].text
+    await asyncio.to_thread(cli.main)
     sys.argv.append("--reindex-force")
     with pytest.raises(SystemExit) as exc:
         cli.main()

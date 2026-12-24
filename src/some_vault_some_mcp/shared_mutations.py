@@ -3,6 +3,7 @@
 import hmac
 import json
 import os
+import posixpath
 import secrets
 import stat
 from contextlib import suppress
@@ -11,30 +12,33 @@ from pathlib import Path
 
 from anyio import to_thread
 
+from .core.atomic_write import ensure_parents
 from .core.exclusive_move import _has_exact_leaf
 from .core.note_source import EditError, fits, json_text, revision
 from .core.note_split import build_plan, check_split_path, plan_page
 from .core.paths import EXCLUDED_DIRS, check_blocked_suffixes, ensure_md_extension
 from .core.split_references import _walk
 from .core.split_storage import ROOT, Storage, confined, identity, require
+from .core.storage_identity import root_witness
 from .core.split_transaction import (
     ID, MAX_JOURNAL, STABLE, Transaction, _encode, apply, change, inspect_journals, recover_note_splits,
 )
 from .tools.split import _run, durable_call, preflight_receipt, status_page
-from .tools.write import _ScannedNote, _identity, _plan_links
+from .tools.write import _ScannedNote, _delete_entry, _identity, _plan_links
 
 _HANDLE_KEY = secrets.token_bytes(32)
 _MOVE = f"{ROOT}/.move"
+_MOVE_DONE = f"{ROOT}/.done-move"
 
 
 def _handle(ctx, value):
-    return hmac.digest(_HANDLE_KEY, json_text([ctx.vault, ctx.identity, value]).encode(), "sha256").hex()[:40]
+    return hmac.digest(_HANDLE_KEY, json_text([ctx.vault, ctx.identity, getattr(ctx, "activation", None), value]).encode(), "sha256").hex()[:40]
 
 
 def _split_boundary(ctx, paths):
     for identity_id in ctx.policy.identities:
         source = ctx.policy.actions(identity_id, ctx.vault, paths[0])
-        if any(ctx.policy.actions(identity_id, ctx.vault, path) != source for path in paths[1:]):
+        if any(ctx.policy.action_bounds(identity_id, ctx.vault, path) != (source, source) for path in paths):
             raise EditError("SPLIT_REFUSED", "The split cannot preserve path permissions.")
 
 
@@ -145,7 +149,7 @@ def managed_link(config, rel):
                     continue
                 with suppress(OSError, EditError, ValueError, KeyError, TypeError, IndexError):
                     tx = Transaction(store, config, split_id).load()
-                    if not (tx.d.get("owner") and tx.d["state"] == "HUB_COMMITTED" and
+                    if not ((tx.d.get("owner") or [None])[0] == config.shared_vault and tx.d["state"] == "HUB_COMMITTED" and
                             not tx.pending_update and rel in tx.paths):
                         continue
                     slot = f"o{tx.paths.index(rel)}"
@@ -156,7 +160,7 @@ def managed_link(config, rel):
 
 
 def needs_recovery(config, state_dir, vault=None):
-    if os.path.lexists(os.path.join(config.vault_path, _MOVE)):
+    if _move_pending(config):
         return True
     owners = {}
     journals, warning = inspect_journals(config, owners=owners)
@@ -167,7 +171,7 @@ def needs_recovery(config, state_dir, vault=None):
 
 def recover_shared(config, state_dir, vault=None):
     vault = vault or state_dir.parent.name
-    _recover_move(config)
+    _recover_move(config, vault)
     recover_note_splits(config, vault)
     if needs_recovery(config, state_dir, vault):
         raise EditError("NEEDS_ATTENTION", "Inspect vault recovery state locally before enabling this vault.")
@@ -175,7 +179,7 @@ def recover_shared(config, state_dir, vault=None):
 
 def outstanding(config, state_dir):
     journals, warning = inspect_journals(config)
-    return bool(journals) or warning or os.path.lexists(os.path.join(config.vault_path, _MOVE))
+    return bool(journals) or warning or _move_pending(config)
 
 
 async def mutate(ctx, name, args):
@@ -191,61 +195,19 @@ async def delete_shared(ctx, rel, before, permanent):
 
 
 def _delete(store, _config, rel, before, permanent):
-    original, raw = before
-
-    def check(info):
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
-            raise ValueError("NOT_FOUND")
-        if _identity(info, 0) != _identity(original, 0):
-            raise ValueError("STALE_REVISION")
-
-    def verify_source(fd, leaf):
-        check(os.stat(leaf, dir_fd=fd, follow_symlinks=False))
-
     try:
-        with store.parent(rel) as (fd, leaf):
-            verify_source(fd, leaf)
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(leaf, flags, dir_fd=fd), "rb") as stream:
-                check(os.fstat(stream.fileno()))
-                if stream.read(len(raw) + 1) != raw:
-                    raise ValueError("STALE_REVISION")
-                if not permanent:
-                    os.fsync(stream.fileno())
-                verify_source(fd, leaf)
-
-        if permanent:
-            store.remove(rel, verify_source=verify_source)
-            return
-
-        parent = ""
-        source = Path(rel)
-        for part in (".trash", *source.parent.parts):
-            parent = os.path.join(parent, part)
-            info = store.stat(parent)
-            if info is None:
-                store.check_root()
-                store.mkdir(parent)
-            elif not stat.S_ISDIR(info.st_mode):
-                raise ValueError("INVALID_ARGUMENT")
-            with store.directory(parent):
-                pass
-
-        try:
-            store.move(rel, os.path.join(parent, source.name), verify_source=verify_source)
-        except FileExistsError:
-            suffix = f".{secrets.token_hex(8)}{source.suffix or '.md'}"
-            name = source.stem + suffix
-            if len(os.fsencode(name)) > 255:
-                name = "note" + suffix
-            store.move(rel, os.path.join(parent, name), verify_source=verify_source)
+        _delete_entry(store, rel, *before, permanent)
     except OSError:
         raise ValueError("NOT_FOUND") from None
 
 
-def _image(info, raw):
+def _image(info, raw, metadata):
     return {"inode": identity(info), "size": len(raw), "hash": revision(raw),
-            "metadata": [info.st_uid, info.st_gid, info.st_mode]}
+            "metadata": metadata}
+
+
+def _move_pending(config):
+    return any(os.path.lexists(Path(config.vault_path) / name) for name in (_MOVE, _MOVE_DONE))
 
 
 def _check_move_path(path, config=None):
@@ -254,42 +216,52 @@ def _check_move_path(path, config=None):
 
 
 class _MoveJournal:
-    def __init__(self, store):
+    def __init__(self, store, config, vault):
         self.s = store
+        self.config = config
+        self.lock = getattr(config, "root_lock", None)
+        self.owner = [vault, self.lock.owner if self.lock and vault else None]
 
-    def _load(self, name):
-        info, raw = self.s.read(f"{_MOVE}/{name}", MAX_JOURNAL, private=True)
+    def _load(self, path):
+        info, raw = self.s.read(path, MAX_JOURNAL, private=True)
         checksum, _, body = raw.partition(b"\n")
         require(info.st_nlink == 1 and revision(body).encode() == checksum)
         data = json.loads(body)
-        require(data["version"] == 1)
+        # Version 1 carried no restart-stable witness. Keep it for original-installation inspection.
+        require(data["version"] == 2 and data["owner"] == self.owner)
+        witness = root_witness(self.s.path)
+        require(witness and data["root"] == witness)
         source, destination = data["source"], data["destination"]
         for path in (source, destination, *(step["path"] for step in data["repairs"])):
             _check_move_path(path)
         require(source != destination and isinstance(data["case_only"], bool))
-        require(not data["case_only"] or
-                (os.path.dirname(source) == os.path.dirname(destination)
-                 and source.casefold() == destination.casefold()))
+        require(not data["case_only"] or posixpath.dirname(source) == posixpath.dirname(destination))
         paths = [step["path"] for step in data["repairs"]]
         require(source not in paths and len(paths) == len(set(paths)))
         require(destination not in paths or paths[-1] == destination)
         require(all(isinstance(step["before"], dict) and
                     (step["after"] is None or isinstance(step["after"], dict)) for step in data["repairs"]))
-        require(isinstance(data["dirs"], dict) and type(data["seq"]) is int)
+        require(isinstance(data["dirs"], dict) and type(data["seq"]) is int
+                and isinstance(data["terminal"], bool) and _MOVE in data["dirs"])
         return data
 
+    def _bind_dirs(self, data):
+        for folder, expected in data["dirs"].items():
+            require(self.s.directories.setdefault(folder, expected) == expected)
+
     def open(self):
-        self.data = self._load("journal")
+        self.data = self._load(f"{_MOVE}/journal")
+        self._bind_dirs(self.data)
         if self.s.stat(f"{_MOVE}/next"):
-            pending = self._load("next")
+            pending = self._load(f"{_MOVE}/next")
             require(pending["seq"] == self.data["seq"] + 1)
-            require(all(pending[key] == self.data[key] for key in self.data if key not in {"seq", "repairs"}))
-            require([item["path"] for item in pending["repairs"]] ==
-                    [item["path"] for item in self.data["repairs"]])
+            require(all(pending[key] == self.data[key] for key in self.data
+                        if key not in {"seq", "repairs", "terminal"}))
+            require(not self.data["terminal"] and
+                    [(step["path"], step["before"]) for step in pending["repairs"]] ==
+                    [(step["path"], step["before"]) for step in self.data["repairs"]])
             self.s.move(f"{_MOVE}/next", f"{_MOVE}/journal", replace_journal=True)
             self.data = pending
-        for path, value in self.data["dirs"].items():
-            require(self.s.directories.setdefault(path, value) == value)
 
     def save(self):
         self.data["seq"] += 1
@@ -301,35 +273,58 @@ class _MoveJournal:
             self.s.create(f"{_MOVE}/next", raw)
             self.s.move(f"{_MOVE}/next", f"{_MOVE}/journal", replace_journal=True)
 
-    def _matches(self, path, record):
+    def _read(self, path, limit, *, sync=False, allow_resize=False):
+        with self.s.parent(path) as (parent, leaf):
+            info, raw = self.s.read_at(parent, leaf, limit, sync=sync, allow_resize=allow_resize)
+            metadata = self.s.metadata_at(parent, leaf)
+            return info, raw, metadata
+
+    def _matches_at(self, parent, leaf, record):
         if record is None:
             return False
-        info = self.s.stat(path)
+        info = self.s.stat_at(parent, leaf)
         if not info or info.st_nlink != 1 or identity(info) != record["inode"]:
             return False
-        info, raw = self.s.read(path, record["size"], allow_resize=True)
-        return raw is not None and info.st_nlink == 1 and _image(info, raw) == record
+        info, raw = self.s.read_at(parent, leaf, record["size"], allow_resize=True)
+        return raw is not None and info.st_nlink == 1 and _image(
+            info, raw, self.s.metadata_at(parent, leaf)) == record
+
+    def _matches(self, path, record):
+        with self.s.parent(path) as (parent, leaf):
+            return self._matches_at(parent, leaf, record)
+
+    def _verify(self, record):
+        def verify(parent, leaf):
+            require(self._matches_at(parent, leaf, record))
+        return verify
 
     def _sync(self, *paths):
-        for folder in sorted({os.path.dirname(path) for path in paths}):
+        for folder in sorted({posixpath.dirname(path) for path in paths}):
             with self.s.directory(folder) as fd:
-                os.fsync(fd)
+                self.s.sync(fd)
 
     def _exact(self, path):
-        folder, leaf = os.path.split(path)
+        folder, leaf = posixpath.split(path)
         return leaf in self.s.entries(folder)
 
-    def create(self, config, old, new, updates, case_only):
-        info, raw = self.s.read(old, config.split_scan_max_file_bytes, sync=True)
+    def create(self, old, new, updates, case_only, authorize=None):
+        _check_move_path(old)
+        _check_move_path(new)
+        config = self.config
+        witness = root_witness(self.s.path)
+        if not witness:
+            raise EditError("UNSUPPORTED_FILESYSTEM", "Safe move recovery is unavailable.")
+        self.s.check_root()
+        info, raw, metadata = self._read(old, config.split_scan_max_file_bytes, sync=True)
         require(info.st_nlink == 1 and bool(info.st_ino))
-        original = _image(info, raw)
+        original = _image(info, raw, metadata)
         rewrites, images = {}, {}
+        root = Path(config.vault_path)
         if updates:
             target = new[:-3]
             if (not target or target != target.strip() or target.lower().endswith(".md")
                     or any(char in target for char in "#^|[]\r\n\\")):
                 raise EditError("MOVE_REFUSED", "The destination cannot be represented as a wikilink.")
-            root = Path(config.vault_path)
             scanned = {}
             total = 0
             for path, size in _walk(root, move=True):
@@ -338,9 +333,9 @@ class _MoveJournal:
                 total += size
                 require(len(scanned) < config.split_scan_max_files and total <= config.split_scan_max_total_bytes)
                 rel = path.relative_to(root).as_posix()
-                candidate, content = self.s.read(rel, config.split_scan_max_file_bytes)
+                candidate, content, metadata = self._read(rel, config.split_scan_max_file_bytes)
                 require(len(content) == size and bool(candidate.st_ino))
-                images[rel] = _image(candidate, content), candidate.st_nlink
+                images[rel] = _image(candidate, content, metadata), candidate.st_nlink
                 scanned[rel] = _ScannedNote(str(path), content, _identity(candidate, 0))
             require(old in images and images[old] == (original, 1))
             failed = []
@@ -352,31 +347,26 @@ class _MoveJournal:
             repair_path = new if path == old else path
             _check_move_path(repair_path)
             before, links = images[path]
-            physical = Path(config.vault_path) / path
-            require(links == 1 and before["metadata"][0] == os.geteuid() and
-                    os.access(physical, os.W_OK) and os.access(physical.parent, os.W_OK | os.X_OK))
+            physical = root / path
+            require(links == 1 and os.access(physical, os.W_OK) and os.access(physical.parent, os.W_OK | os.X_OK))
             if path != old:
                 self._sync(path)
             repairs.append({"path": repair_path, "before": before, "after": None})
 
-        root = Path(config.vault_path)
-        parent = root
-        for part in Path(new).parent.parts:
-            rel = (parent / part).relative_to(root).as_posix()
-            require(os.access(parent, os.X_OK))
-            if self.s.stat(rel) is None:
-                self.s.mkdir(rel)
-            else:
-                require(part in self.s.entries("" if parent == root else parent.relative_to(root).as_posix()))
-            parent /= part
-        require(os.access(parent, os.W_OK | os.X_OK) and
-                os.access(Path(config.vault_path) / Path(old).parent, os.W_OK | os.X_OK))
+        ensure_parents(self.s, new)
+        require(os.access(root / Path(new).parent, os.W_OK | os.X_OK) and
+                os.access(root / Path(old).parent, os.W_OK | os.X_OK))
         self._sync(old, new)
 
+        if self.lock:
+            self.lock.begin("move")
         if not self.s.stat(ROOT):
             self.s.mkdir(ROOT)
         self.s.mkdir(_MOVE)
-        self.data = {"version": 1, "seq": 0, "source": old, "destination": new, "original": original,
+        with self.s.directory(_MOVE):
+            pass
+        self.data = {"version": 2, "seq": 0, "source": old, "destination": new, "original": original,
+                     "root": witness, "owner": self.owner, "terminal": False,
                      "case_only": case_only, "repairs": repairs, "dirs": self.s.directories.copy()}
         self.save()
         for i, (step, raw) in enumerate(zip(repairs, rewrites.values(), strict=True)):
@@ -392,15 +382,17 @@ class _MoveJournal:
             require(set(images) == {path.relative_to(root).as_posix() for path, _ in _walk(root, move=True)
                                     if path.suffix.lower() == ".md"})
             for rel, (image, links) in images.items():
-                info, raw = self.s.read(rel, image["size"])
-                require(_image(info, raw) == image and info.st_nlink == links)
-        require(self._exact(old) and not self._exact(new) and self._matches(old, original))
+                info, raw, metadata = self._read(rel, image["size"])
+                require(_image(info, raw, metadata) == image and info.st_nlink == links)
+        if authorize:
+            authorize()
+        require(self._exact(old) and not self._exact(new))
+        verify = self._verify(original)
         if case_only:
-            self.s.move(old, f"{_MOVE}/entry")
-            require(self._matches(f"{_MOVE}/entry", original))
-            self.s.move(f"{_MOVE}/entry", new)
+            self.s.move(old, f"{_MOVE}/entry", verify_source=verify)
+            self.s.move(f"{_MOVE}/entry", new, verify_source=verify)
         else:
-            self.s.move(old, new)
+            self.s.move(old, new, verify_source=verify)
         self.finish()
 
     def finish(self):
@@ -412,8 +404,7 @@ class _MoveJournal:
         old, new, temporary = self._exact(source), self._exact(dest), self._exact(tmp)
         require(sum((old, new, temporary)) == 1 and (not temporary or self.data["case_only"]))
         if temporary:
-            require(self._matches(tmp, original))
-            self.s.move(tmp, source)
+            self.s.move(tmp, source, verify_source=self._verify(original))
             old = True
         if old:
             require(self._matches(source, original))
@@ -426,73 +417,113 @@ class _MoveJournal:
             stage = f"{_MOVE}/repair-{i}"
             path = step["path"]
             if self.s.stat(stage):
-                require(self._matches(stage, step["after"]))
+                verify = self._verify(step["after"])
                 if old:
-                    self.s.remove(stage)
+                    self.s.remove(stage, verify_source=verify)
                 else:
-                    require(self._matches(dest, original) and self._matches(path, step["before"]))
-                    self.s.move(stage, path, replace_journal=True)
+                    def verify_repair(parent, leaf):
+                        verify(parent, leaf)
+                        require(self._matches(dest, original) and self._matches(path, step["before"]))
+
+                    self.s.move(stage, path, replace_journal=True, verify_source=verify_repair)
                     require(self._matches(path, step["after"]))
             elif not old:
                 require(self._matches(path, step["after"]))
                 # A visible replacement may precede its directory sync.
                 self._sync(path)
-        self.s.remove(f"{_MOVE}/journal")
-        self.s.remove(_MOVE, directory=True)
+        if not self.data["terminal"]:
+            self.data["terminal"] = True
+            self.save()
+        require(self.s.entries(_MOVE) == ["journal"])
+        self.s.move(f"{_MOVE}/journal", _MOVE_DONE)
+        self.retire()
+
+    def retire(self):
+        terminal = self._load(_MOVE_DONE)
+        require(terminal["terminal"])
+        self._bind_dirs(terminal)
+        if self.s.stat(_MOVE):
+            require(not self.s.entries(_MOVE))
+        journals, warning = inspect_journals(self.config)
+        require(not warning and all(state in STABLE for state, *_ in journals.values()))
+        if self.lock:
+            self.lock.finish("move")
+        if self.s.stat(_MOVE):
+            self.s.remove(_MOVE, directory=True)
+
+        def verify_terminal(parent, leaf):
+            info, raw = self.s.read_at(parent, leaf, MAX_JOURNAL, private=True)
+            require(info.st_nlink == 1 and raw == _encode(terminal))
+
+        self.s.remove(_MOVE_DONE, verify_source=verify_terminal)
 
 
-def _start_move(store, config, source, destination, update_links, case_only):
-    require(not store.stat(ROOT) or not store.stat(_MOVE))
-    journal = _MoveJournal(store)
+def _start_move(store, config, source, destination, update_links, case_only, vault=None, authorize=None):
+    require(not store.stat(ROOT) or (not store.stat(_MOVE) and not store.stat(_MOVE_DONE)))
+    journal = _MoveJournal(store, config, vault)
     try:
-        journal.create(config, source, destination, update_links, case_only)
+        journal.create(source, destination, update_links, case_only, authorize)
     except (EditError, OSError, ValueError):
-        if hasattr(journal, "data"):
+        if hasattr(journal, "data") or _move_pending(config):
             _move_recovery_required()
         raise
 
 
-def _recover_move(config):
-    if not os.path.lexists(os.path.join(config.vault_path, _MOVE)):
+def _recover_move(config, vault=None):
+    if not _move_pending(config):
         return
 
     def recover(store, _config):
-        entries = store.entries(_MOVE)
-        if not entries:
-            store.remove(_MOVE, directory=True)
-            return
-        journal = _MoveJournal(store)
-        journal.open()
-        journal.finish()
+        journal = _MoveJournal(store, config, vault)
+        if store.stat(_MOVE_DONE):
+            journal.retire()
+        else:
+            journal.open()
+            journal.finish()
 
-    confined(config, recover)
+    try:
+        confined(config, recover)
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        raise EditError("NEEDS_ATTENTION", "Inspect vault move recovery state locally.") from error
 
 
 async def _move(ctx, old_path, new_path, update_links=True):
     config = ctx.config
     check_blocked_suffixes(new_path, config.blocked_path_suffixes)
-    old, new = ensure_md_extension(old_path), ensure_md_extension(new_path)
-    _check_move_path(old, config)
-    _check_move_path(new, config)
-    ctx.require(old, "read", "move")
-    ctx.require(new, "create")
-    if not update_links:
-        ctx.require("/", "operator")
-    for identity_id in ctx.policy.identities:
-        before = ctx.policy.actions(identity_id, ctx.vault, old)
-        after = ctx.policy.actions(identity_id, ctx.vault, new)
-        if ({"read", "discover"} & (after - before) or
-                "discover" in after and ctx.listed(new) and not ctx.listed(old)):
-            ctx.require(old, "share")
-            break
-    source = ctx.path(old)
-    dest = ctx.path(new, prospective=True)
+    requested_old, requested_new = ensure_md_extension(old_path), ensure_md_extension(new_path)
+    _check_move_path(requested_old, config)
+    _check_move_path(requested_new, config)
+    ctx.require(requested_old, "read", "move")
+    ctx.require(requested_new, "create")
+    source = ctx.path(requested_old)
+    canonical = ctx.path(requested_new, prospective=True)
+    dest = canonical.with_name(Path(requested_new).name)
+    root = Path(config.vault_path)
+    old, new = source.relative_to(root).as_posix(), dest.relative_to(root).as_posix()
+
+    def authorize():
+        ctx.ensure_available()
+        ctx.require(old, "read", "move")
+        ctx.require(new, "create")
+        if not update_links:
+            ctx.require("/", "operator")
+        for identity_id in ctx.policy.identities:
+            before, _ = ctx.policy.action_bounds(identity_id, ctx.vault, old)
+            _, after = ctx.policy.action_bounds(identity_id, ctx.vault, new)
+            if ({"read", "discover"} & (after - before) or
+                    "discover" in after and ctx.listed(new) and not ctx.listed(old)):
+                ctx.require(old, "share")
+                break
+        require(ctx.path(requested_old).relative_to(root).as_posix() == old)
+        require(ctx.path(requested_new, prospective=True).relative_to(root).as_posix() ==
+                canonical.relative_to(root).as_posix())
+
+    authorize()
     if old == new:
         raise EditError("MOVE_REFUSED", "Choose a distinct destination.")
     case_only = False
     if os.path.lexists(dest):
-        case_only = (not ctx.case_sensitive and source.parent == dest.parent
-                     and source.name.casefold() == dest.name.casefold()
+        case_only = (source.parent == dest.parent
                      and _has_exact_leaf(source) and not _has_exact_leaf(dest)
                      and os.path.samefile(source, dest))
         if not case_only:
@@ -501,9 +532,9 @@ async def _move(ctx, old_path, new_path, update_links=True):
     if not fits(receipt, ctx.budget):
         raise EditError("INVALID_PAGE_BUDGET", "Increase the response limit for move receipts.")
     try:
-        await durable_call(config, _start_move, old, new, update_links, case_only)
+        await durable_call(config, _start_move, old, new, update_links, case_only, ctx.vault, authorize)
     except (EditError, OSError, ValueError, KeyError, TypeError) as error:
-        if os.path.lexists(os.path.join(config.vault_path, _MOVE)):
+        if _move_pending(config):
             _move_recovery_required()
         if isinstance(error, EditError) and error.code in {"UNSUPPORTED_FILESYSTEM", "MOVE_RECOVERY_REQUIRED"}:
             raise

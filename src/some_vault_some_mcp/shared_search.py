@@ -69,7 +69,12 @@ async def _in_vault(ctx, cancelled, function, *args):
         with _worker_lock:
             if not ctx.runtime.ready or worker in _retiring:
                 raise _Unavailable("offline")
-        return function(ctx, cancelled, *args)
+        if not ctx.available:
+            raise _Unavailable("offline")
+        result = function(ctx, cancelled, *args)
+        if not ctx.available:
+            raise _Unavailable("offline")
+        return result
 
     with _worker_lock:
         worker = _workers.get(key)
@@ -552,6 +557,9 @@ async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = 
         for ctx in ready:
             if selected := [hit for hit in hits if hit["vault"] == ctx.vault]:
                 await _in_vault(ctx, cancelled, _qualify_hits, selected, exact)
+        if any(not ctx.available for ctx in ready if not any(
+                item["vault"] == ctx.vault for item in unavailable)):
+            raise _Changed
         coverage = {"partial": bool(partial or unavailable),
                     "unavailable": sorted(unavailable, key=lambda entry: entry["vault"])}
         if not wildcard:

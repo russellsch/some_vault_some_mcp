@@ -30,11 +30,19 @@ class View:
         self.vault = "work"
         self.identity = "owner"
         self.case_sensitive = True
-        self.config = VaultMcpConfig(vault_path=str(root), excluded_dirs=["unlisted"])
+        self.config = VaultMcpConfig(vault_path=str(root), excluded_dirs=["unlisted"], shared_vault="work")
         self.names = {"get_note_split_status": "split_report", "undo_note_split": "reverse_split"}
         self.budget = 490
         self.grants = {("owner", "/"): ALL, ("guest", "/"): frozenset()}
-        self.policy = SimpleNamespace(identities=["owner", "guest"], actions=self.effective_actions)
+        self.policy = SimpleNamespace(identities=["owner", "guest"], actions=self.effective_actions,
+                                      action_bounds=self.action_bounds)
+
+    def action_bounds(self, identity, vault, rel):
+        actions = self.effective_actions(identity, vault, rel)
+        return actions, actions
+
+    def ensure_available(self):
+        assert self.root.is_dir()
 
     def path(self, rel, **kwargs):
         return checked_path(self.config, rel, **kwargs)
@@ -156,6 +164,26 @@ async def test_move_restart_repairs_only_committed_changes(view, monkeypatch, in
             assert (root / "B.md").read_text() == "[[B|self]]"
             assert (root / "Ref.md").read_text() == "[[B#anchor]]"
             assert not (root / "A.md").exists()
+
+
+async def test_move_recovers_terminal_only_after_crash(view, monkeypatch):
+    root = view.root
+    (root / "A.md").write_bytes(b"source")
+    move = Storage.move
+
+    def crash_after_marker(store, src, dst, **kwargs):
+        move(store, src, dst, **kwargs)
+        if dst == f"{ROOT}/.done-move":
+            raise Crash
+
+    with monkeypatch.context() as patch, pytest.raises(Crash):
+        patch.setattr(Storage, "move", crash_after_marker)
+        await mutate(view, "move_note", {"old_path": "A", "new_path": "B"})
+    assert (root / ROOT / ".done-move").is_file()
+    for _ in range(2):
+        recover_shared(view.config, view.state_dir)
+        assert not outstanding(view.config, view.state_dir)
+        assert (root / "B.md").read_bytes() == b"source"
 
 
 async def _plan(view, path="A", **kwargs):

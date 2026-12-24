@@ -1,9 +1,10 @@
 """Canvas tools: list, read, create, add/update/remove nodes, add/update/remove edges."""
 
 import logging
+import os
 from pathlib import Path
 
-from some_vault_some_mcp.core.atomic_write import atomic_create, atomic_write, with_file_lock
+from some_vault_some_mcp.core.atomic_write import atomic_create, atomic_replace_bytes, with_file_lock
 from some_vault_some_mcp.core.canvas import (
     auto_position,
     find_edge,
@@ -13,6 +14,7 @@ from some_vault_some_mcp.core.canvas import (
     remove_dangling_edges,
     serialize_canvas,
 )
+from some_vault_some_mcp.core.note_source import EditError
 from some_vault_some_mcp.core.paths import (
     VaultPathError,
     check_blocked_suffixes,
@@ -63,7 +65,7 @@ async def create_canvas(
         check_blocked_suffixes(path, blocked_suffixes, blocked_message)  # raises ValueError
     resolved_path = ensure_canvas_extension(path)
     try:
-        full_path = resolve_vault_path(vault_path, resolved_path)
+        full_path = resolve_vault_path(vault_path, resolved_path, allow_file_symlink=False)
     except VaultPathError as e:
         raise ValueError(str(e))
 
@@ -122,6 +124,21 @@ def _resolve_file_node_target(vault_path: str, file_ref: str) -> str:
     return resolved
 
 
+def _canvas_snapshot(path):
+    with path.open("rb") as stream:
+        return os.fstat(stream.fileno()), stream.read()
+
+
+async def _replace_canvas(path, before, canvas):
+    def verify():
+        info, raw = _canvas_snapshot(path)
+        original, expected = before
+        if not os.path.samestat(info, original) or raw != expected:
+            raise EditError("STALE_REVISION", "The canvas changed. Open it again before editing.")
+
+    await atomic_replace_bytes(str(path), serialize_canvas(canvas).encode("utf-8"), verify)
+
+
 async def add_canvas_node(
     vault_path: str,
     canvas_path: str,
@@ -139,7 +156,7 @@ async def add_canvas_node(
 ) -> dict:
     resolved_path = ensure_canvas_extension(canvas_path)
     try:
-        full_path = resolve_vault_path(vault_path, resolved_path)
+        full_path = resolve_vault_path(vault_path, resolved_path, allow_file_symlink=False)
     except VaultPathError as e:
         raise ValueError(str(e))
 
@@ -155,8 +172,8 @@ async def add_canvas_node(
         if not p.exists():
             raise FileNotFoundError(f"Canvas not found: {resolved_path}")
 
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        canvas = parse_canvas(raw)
+        before = _canvas_snapshot(p)
+        canvas = parse_canvas(before[1].decode("utf-8", errors="replace"))
 
         pos_x, pos_y = x, y
         if pos_x is None or pos_y is None:
@@ -170,7 +187,7 @@ async def add_canvas_node(
             color=color, text=text, file=file, url=url, label=label,
         )
         canvas.nodes.append(node)
-        await atomic_write(full_path, serialize_canvas(canvas))
+        await _replace_canvas(p, before, canvas)
         result = {"id": node_id, "x": pos_x, "y": pos_y}
 
     await with_file_lock(full_path, _add)
@@ -194,7 +211,7 @@ async def update_canvas_node(
 ) -> None:
     resolved_path = ensure_canvas_extension(canvas_path)
     try:
-        full_path = resolve_vault_path(vault_path, resolved_path)
+        full_path = resolve_vault_path(vault_path, resolved_path, allow_file_symlink=False)
     except VaultPathError as e:
         raise ValueError(str(e))
 
@@ -215,8 +232,8 @@ async def update_canvas_node(
         if not p.exists():
             raise FileNotFoundError(f"Canvas not found: {resolved_path}")
 
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        canvas = parse_canvas(raw)
+        before = _canvas_snapshot(p)
+        canvas = parse_canvas(before[1].decode("utf-8", errors="replace"))
         node = find_node(canvas, node_id)
         if node is None:
             raise ValueError(f"Node not found: {node_id}")
@@ -224,7 +241,7 @@ async def update_canvas_node(
         for k, v in updates.items():
             setattr(node, k, v)
 
-        await atomic_write(full_path, serialize_canvas(canvas))
+        await _replace_canvas(p, before, canvas)
 
     await with_file_lock(full_path, _update)
 
@@ -236,7 +253,7 @@ async def remove_canvas_nodes(
 ) -> dict:
     resolved_path = ensure_canvas_extension(canvas_path)
     try:
-        full_path = resolve_vault_path(vault_path, resolved_path)
+        full_path = resolve_vault_path(vault_path, resolved_path, allow_file_symlink=False)
     except VaultPathError as e:
         raise ValueError(str(e))
 
@@ -248,8 +265,8 @@ async def remove_canvas_nodes(
         if not p.exists():
             raise FileNotFoundError(f"Canvas not found: {resolved_path}")
 
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        canvas = parse_canvas(raw)
+        before = _canvas_snapshot(p)
+        canvas = parse_canvas(before[1].decode("utf-8", errors="replace"))
 
         ids_to_remove = set(node_ids)
         existing_ids = {n.id for n in canvas.nodes}
@@ -259,7 +276,7 @@ async def remove_canvas_nodes(
         canvas.nodes = [n for n in canvas.nodes if n.id not in actual_remove]
         removed_edges = remove_dangling_edges(canvas, actual_remove)
 
-        await atomic_write(full_path, serialize_canvas(canvas))
+        await _replace_canvas(p, before, canvas)
         result = {
             "removed_nodes": sorted(actual_remove),
             "removed_edges": removed_edges,
@@ -284,7 +301,7 @@ async def add_canvas_edge(
 ) -> str:
     resolved_path = ensure_canvas_extension(canvas_path)
     try:
-        full_path = resolve_vault_path(vault_path, resolved_path)
+        full_path = resolve_vault_path(vault_path, resolved_path, allow_file_symlink=False)
     except VaultPathError as e:
         raise ValueError(str(e))
 
@@ -295,8 +312,8 @@ async def add_canvas_edge(
         if not p.exists():
             raise FileNotFoundError(f"Canvas not found: {resolved_path}")
 
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        canvas = parse_canvas(raw)
+        before = _canvas_snapshot(p)
+        canvas = parse_canvas(before[1].decode("utf-8", errors="replace"))
 
         node_ids = {n.id for n in canvas.nodes}
         if from_node not in node_ids:
@@ -311,7 +328,7 @@ async def add_canvas_edge(
             color=color, label=label,
         )
         canvas.edges.append(edge)
-        await atomic_write(full_path, serialize_canvas(canvas))
+        await _replace_canvas(p, before, canvas)
 
     await with_file_lock(full_path, _add)
     return edge_id
@@ -330,7 +347,7 @@ async def update_canvas_edge(
 ) -> None:
     resolved_path = ensure_canvas_extension(canvas_path)
     try:
-        full_path = resolve_vault_path(vault_path, resolved_path)
+        full_path = resolve_vault_path(vault_path, resolved_path, allow_file_symlink=False)
     except VaultPathError as e:
         raise ValueError(str(e))
 
@@ -349,8 +366,8 @@ async def update_canvas_edge(
         if not p.exists():
             raise FileNotFoundError(f"Canvas not found: {resolved_path}")
 
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        canvas = parse_canvas(raw)
+        before = _canvas_snapshot(p)
+        canvas = parse_canvas(before[1].decode("utf-8", errors="replace"))
         edge = find_edge(canvas, edge_id)
         if edge is None:
             raise ValueError(f"Edge not found: {edge_id}")
@@ -358,7 +375,7 @@ async def update_canvas_edge(
         for k, v in updates.items():
             setattr(edge, k, v)
 
-        await atomic_write(full_path, serialize_canvas(canvas))
+        await _replace_canvas(p, before, canvas)
 
     await with_file_lock(full_path, _update)
 
@@ -370,7 +387,7 @@ async def remove_canvas_edges(
 ) -> dict:
     resolved_path = ensure_canvas_extension(canvas_path)
     try:
-        full_path = resolve_vault_path(vault_path, resolved_path)
+        full_path = resolve_vault_path(vault_path, resolved_path, allow_file_symlink=False)
     except VaultPathError as e:
         raise ValueError(str(e))
 
@@ -382,8 +399,8 @@ async def remove_canvas_edges(
         if not p.exists():
             raise FileNotFoundError(f"Canvas not found: {resolved_path}")
 
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        canvas = parse_canvas(raw)
+        before = _canvas_snapshot(p)
+        canvas = parse_canvas(before[1].decode("utf-8", errors="replace"))
 
         ids_to_remove = set(edge_ids)
         existing_ids = {e.id for e in canvas.edges}
@@ -392,7 +409,7 @@ async def remove_canvas_edges(
 
         canvas.edges = [e for e in canvas.edges if e.id not in actual_remove]
 
-        await atomic_write(full_path, serialize_canvas(canvas))
+        await _replace_canvas(p, before, canvas)
         result = {
             "removed": sorted(actual_remove),
             "not_found": not_found,

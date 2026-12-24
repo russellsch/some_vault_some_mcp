@@ -145,21 +145,21 @@ identities:
 
 Profiles share rules between identities. Each rule selects either a recursive folder ending in `/` or one file with its extension. Use `folder: "/"` for the whole vault. Matching grants combine, and a denial wins for its action. `read` also grants discovery, and `discover` alone permits names-only listings. With only `append`, the capture identity can append to the existing inbox and receive an acknowledgment. `operator`, `diagnostics` and `reindex` require root rules. `share` is required for a move that broadens the audience.
 
-### Enroll and inspect access
+### Configure storage and inspect access
 
-Prepare private, service-owned index storage outside all vaults. Keep YAML, overrides and bearer tokens outside vaults. Enrollment currently requires Linux with a supported ext4 or overlay filesystem that exposes a stable directory file handle, case-sensitive names and no nested mounts. Use the same vault paths, service account and mount layout for enrollment and serving. An unverified or absent mount keeps that vault offline. Review outstanding transactions and retire old service state before enrolling replacement storage.
+Point each vault at an existing local directory. Keep the index, host locks, YAML, overrides and bearer tokens outside all vaults and synced folders. Use private service-owned directories. No enrollment or vault marker is needed. A missing vault stays offline while the others remain available. When the folder returns, refresh `list_vaults` and tool discovery. Reconnect for writes and obtain new cursors and split plans.
+
+Permissions follow the configured path. An empty directory counts as a vault, including a bare mount point. Check removable drives before startup. A replacement directory gets a separate index. Legacy servers must restart if their root changes. Nested mounts, redirected folders, unmanaged hard links and ambiguous paths can block access.
 
 ```sh
 export VAULT_CONFIG=/etc/vault-mcp/vaults.yaml
 export VAULT_LOCK_DIR=/var/lib/vault-mcp/locks
 some-vault-some-mcp config validate
-some-vault-some-mcp vault enroll work
-some-vault-some-mcp vault enroll personal
 some-vault-some-mcp access list --identity reader
 some-vault-some-mcp access explain --identity reader --vault work --path Research/Private/Ideas.md
 ```
 
-Provision one private, absolute lock directory on a local POSIX filesystem outside every vault. Use that same physical directory for all v2 instances on the host, including legacy instances, navigation-only launches and containers. Shared mode holds an exclusive lock per physical vault. Legacy instances take shared locks. Stop older binaries before switching modes, and finish shared recovery and split finalization before handing the vault back to legacy mode.
+Provision one private, absolute lock directory on local storage outside every vault. Use that same physical directory for all v2 instances on the host, including legacy instances, navigation-only launches and containers. Shared mode holds an exclusive lock per physical vault. Legacy instances take shared locks. Stop older binaries before switching modes, and finish shared recovery and split finalization before handing the vault back to legacy mode.
 
 ### Connect clients
 
@@ -244,7 +244,7 @@ Before either launch, create `/var/lib/vault-mcp/locks` as a private directory w
 
 The example runs the image in legacy mode as UID 1000, mounts the vault read-only at `/opt/vault` and persists the index under `/opt/data`. The service user needs read access to the vault and write access to the index directory. Fastembed runs in the container.
 
-For shared mode, set `VAULT_CONFIG` and mount the YAML read-only. Mount each vault and private writable index root at the paths in the YAML. Use the same `VAULT_LOCK_DIR` environment setting and bind mount as the legacy example. Use the same mounts and environment for enrollment with `--entrypoint some-vault-some-mcp` and arguments such as `vault enroll work`. Shared mode reads its roots and index location from YAML.
+For shared mode, set `VAULT_CONFIG` and mount the YAML read-only. Mount each vault and private writable index root at the paths in the YAML. Use the same `VAULT_LOCK_DIR` environment setting and bind mount as the legacy example. Shared mode reads its roots and index location from YAML.
 
 The shared network listener is loopback-only in the container's network namespace. Use host networking on Linux, or run the TLS reverse proxy in the same network namespace. A bridge-mode port publication alone cannot reach that listener. Shared container health checks the local service process. Check readiness with an authenticated MCP request.
 
@@ -407,7 +407,13 @@ In v2, both split tools place children beside the source note. Remove `destinati
 
 The supported split grammar includes ATX headings, paragraphs, fenced code, lists, quotes, basic inline styling, ordinary links, images and wikilinks. The server cannot detect arbitrary plugin semantics. Unsupported syntax, ambiguous links, inbound anchors, embeds and Canvas file references can block a split. Scans include hidden and excluded folders, apart from Git, trash and transaction storage. Budgets must cover the original and children together. Review the findings before enabling apply.
 
-Split writes require a writable Linux x86-64 or ARM64 host with Landlock ABI 3+, `/proc` file descriptor information, exclusive rename, anonymous temporary files, hard links and directory sync on one mount. The source must be owner-readable, owned by the service account, without extra hard links, ACLs or extended attributes. Generated notes use mode `0600`. Unsupported storage refuses publication. The default read-only Docker mount supports reading and planning.
+Native targets are local Linux storage, macOS APFS on Apple Silicon and Windows x64 NTFS. Split publication needs private storage on the vault volume, stable file identities, exclusive rename and hard links. A filesystem or access control policy that cannot preserve those properties can block the operation. The default read-only Docker mount supports reading and planning. Keep a tested backup. These checks cover interrupted processes, without a power-loss guarantee.
+
+**Sync folders.** Use fully downloaded local files. Close editors and peer writers, let final changes converge, check every peer and pause sync before starting writable servers. Keep it paused through restarts and recovery. Before resuming, finish or undo and finalize splits, drain calls, stop servers and check the vault and lock directory for outstanding work. Keep sync paused on any discrepancy. Use `--navigation-only` for active sync on clean storage. A provider that uploads private staging files or blocks hard links needs separate qualification. Network shares and concurrent writers on multiple hosts are unsupported.
+
+**Upgrade and recovery.** Finish pending work with its creating version on the original storage first. Stop all instances, including legacy and container processes. Back up the vault, private service state, journals and lock directory together. Old enrollment records are unused. Indexes rebuild in a storage-specific location. Renew plans and cursors. A missing or changed lock volume cannot prove that a previous owner has stopped. Reconcile it offline before restart. Never use an empty lock directory to force a handoff.
+
+Preserve unidentified files in `.vault-mcp-stages` and any transaction evidence. Compare them with live notes and backups with writers stopped. Save divergent copies outside the sync tree and verify the final version before cleanup. Restoring files may change their identities. If automatic recovery refuses a restore or old journal, reconcile manually into a separate clean tree, rebuild its index, and check an allowed and a denied read before reopening it. Never edit recorded identities or run an older binary against unresolved journals.
 
 Pause other editors, sync services and writers with open handles during publication and recovery. The server coordinates its own writers only. For `RECOVERY_BLOCKED_READ_ONLY`, restart with the original writable mount. For `NEEDS_ATTENTION`, stop writers and preserve the vault and `.vault-mcp-transactions/<split_id>/` together. Inspect the journal, independent `backup`, moved original and any quarantined files. Compare them with live files and your external backup before restoring anything manually. Keep divergent copies. Never delete a pending journal to clear an error.
 

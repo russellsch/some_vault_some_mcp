@@ -1,279 +1,509 @@
-"""Operator enrollment and verification of shared storage identities."""
+"""Live storage checks and native interpretation of vault-relative paths."""
 
 import ctypes
-import json
 import os
 import re
 import stat
 import sys
-import tempfile
-from pathlib import Path
 from collections.abc import Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+from .core.paths import EXCLUDED_DIRS, valid_component
 
 if TYPE_CHECKING:
     from .shared_policy import Policy
 
-# Linux's ext4 links directory names byte-for-byte unless the directory
-# explicitly enables casefold. Check the flag along the accessed path.
-_FS_CASEFOLD_FL = 0x40000000
-_RECORD_KEYS = {"version", "vault", "root", "volume", "directory", "case_sensitive", "unicode_normalized"}
 _MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+_LOCAL_LINUX = {"ext4", "overlay", "btrfs", "xfs", "tmpfs"}
 
 
 def _unescape(value: str) -> str:
     return _MOUNT_ESCAPE.sub(lambda match: chr(int(match[1], 8)), value)
 
 
-def _mounts() -> dict[int, tuple[str, Path, Path, str, str]]:
+def _linux_mounts() -> dict[int, tuple[str, Path, Path, str]]:
     result = {}
     for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="surrogateescape").splitlines():
         before, after = line.split(" - ", 1)
         mount_id, _, device, root, target, *_ = before.split()
-        fs, source, *_ = after.split()
-        result[int(mount_id)] = device, Path(_unescape(root)), Path(_unescape(target)), fs, _unescape(source)
+        filesystem, *_ = after.split()
+        result[int(mount_id)] = device, Path(_unescape(root)), Path(_unescape(target)), filesystem
     return result
 
 
-def _file_handle(path: Path) -> tuple[int, str]:
-    class FileHandle(ctypes.Structure):
-        _fields_ = [("length", ctypes.c_uint), ("kind", ctypes.c_int), ("data", ctypes.c_ubyte * 128)]
+def _mac_mounts() -> dict[tuple, tuple[str, Path, Path, str]]:
+    # Darwin's 64-bit statfs layout, used by both supported macOS architectures.
+    import platform
 
-    name_to_handle_at = ctypes.CDLL(None, use_errno=True).name_to_handle_at
-    handle = FileHandle(length=128)
-    mount_id = ctypes.c_int()
-    if name_to_handle_at(-100, os.fsencode(path), ctypes.byref(handle), ctypes.byref(mount_id), 0):
-        raise OSError(ctypes.get_errno(), "Cannot obtain a stable directory identity")
-    if not 0 < handle.length <= len(handle.data):
-        raise OSError("Cannot obtain a stable directory identity")
-    return mount_id.value, f"{handle.kind}:{bytes(handle.data[:handle.length]).hex()}"
+    class Mount(ctypes.Structure):
+        _fields_ = [
+            ("size", ctypes.c_uint32), ("iosize", ctypes.c_int32),
+            ("counts", ctypes.c_uint64 * 5), ("fsid", ctypes.c_int32 * 2),
+            ("owner", ctypes.c_uint32), ("type", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+            ("subtype", ctypes.c_uint32), ("filesystem", ctypes.c_char * 16),
+            ("target", ctypes.c_char * 1024), ("source", ctypes.c_char * 1024),
+            ("reserved", ctypes.c_uint32 * 8),
+        ]
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    getfsstat = libc.getfsstat if platform.machine() == "arm64" else getattr(libc, "getfsstat$INODE64")
+    count = getfsstat(None, 0, 2)  # MNT_NOWAIT
+    if count < 0:
+        raise OSError(ctypes.get_errno(), "Cannot inspect mounts")
+    mounts = (Mount * (count + 8))()
+    length = getfsstat(ctypes.byref(mounts), ctypes.sizeof(mounts), 2)
+    if not 0 <= length < len(mounts):
+        raise OSError("Cannot inspect complete mount table")
+    result = {}
+    for mount in mounts[:length]:
+        target = Path(os.fsdecode(mount.target))
+        filesystem = os.fsdecode(mount.filesystem) if mount.flags & 0x1000 else ""  # MNT_LOCAL
+        device = os.fsdecode(mount.source)
+        result[(tuple(mount.fsid), target)] = device, Path("/"), target, filesystem
+    return result
 
 
-def _directory_flags(fd: int) -> int:
-    import array
-    import fcntl
-
-    data = array.array("L", [0])
-    get_flags = 0x80006601 | (data.itemsize << 16)  # FS_IOC_GETFLAGS
-    fcntl.ioctl(fd, get_flags, data, True)
-    return data[0]
+def _mounts() -> dict:
+    if sys.platform.startswith("linux"):
+        return _linux_mounts()
+    if sys.platform == "darwin":
+        return _mac_mounts()
+    return {}
 
 
-def path_is_safe(root: str, relative: str, *, prospective: bool = False, allow_hardlinks: bool = False,
-                 raise_io: bool = False) -> bool:
-    """Reject aliases, casefold directories, special files, and mount crossings."""
-    if not sys.platform.startswith("linux"):
-        return False
-    parts = relative.split("/") if relative else []
-    if any(part in {"", ".", ".."} or "\\" in part or "\0" in part for part in parts):
-        return False
-    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def _mount(path: Path, mounts: dict):
+    candidates = [(key, mount) for key, mount in mounts.items() if path.is_relative_to(mount[2])]
+    return max(candidates, key=lambda candidate: len(candidate[1][2].parts), default=None)
+
+
+def _mount_location(path: Path, mounts: dict) -> tuple[str, Path] | None:
+    entry = _mount(path, mounts)
+    if entry is None:
+        return None
+    _, (device, mount_root, target, _) = entry
+    return device, mount_root / path.relative_to(target)
+
+
+def _windows_api(name, result, *arguments):
+    function = getattr(ctypes.WinDLL("kernel32", use_last_error=True), name)
+    function.restype = result
+    function.argtypes = arguments
+    return function
+
+
+def _windows_entry(path: Path, *, allow_symlink: bool) -> str:
+    from ctypes import wintypes as w
+
+    class FindData(ctypes.Structure):
+        _fields_ = [
+            ("attributes", w.DWORD), ("times", w.FILETIME * 3), ("size", w.DWORD * 2),
+            ("tag", w.DWORD), ("reserved", w.DWORD), ("name", w.WCHAR * 260),
+            ("alternate", w.WCHAR * 14),
+        ]
+
+    data = FindData()
+    find = _windows_api("FindFirstFileW", w.HANDLE, w.LPCWSTR, ctypes.POINTER(FindData))
+    handle = find(str(path), ctypes.byref(data))
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.get_last_error()
+        if error in (2, 3):
+            raise FileNotFoundError(str(path))
+        raise ctypes.WinError(error)
+    _windows_api("FindClose", w.BOOL, w.HANDLE)(handle)
+    if path.name != data.name and data.alternate:
+        compare = _windows_api("CompareStringOrdinal", ctypes.c_int, w.LPCWSTR, ctypes.c_int,
+                              w.LPCWSTR, ctypes.c_int, w.BOOL)
+        if compare(path.name, -1, data.alternate, -1, True) not in (1, 3):
+            raise ValueError("Short filename aliases are unavailable")
+    # Only known hydrated Cloud Files tags may pass as ordinary entries.
+    if data.attributes & (0x1000 | 0x40000 | 0x400000):  # OFFLINE / RECALL
+        raise ValueError("File data is unavailable locally")
+    if data.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        cloud = data.tag & ~0xF000 == 0x9000001A
+        if not cloud and not (allow_symlink and data.tag == stat.IO_REPARSE_TAG_SYMLINK):
+            raise ValueError("Reparse points are unavailable")
+    return data.name
+
+
+def _linux_entry(path: Path, *, mount: bool = False):
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
     try:
-        fd = os.open(root, directory)
+        info = os.fstat(fd)
+        actual = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if not os.path.samestat(info, os.lstat(actual)):
+            raise ValueError("Directory entry changed during path resolution")
+        mount_id = None
+        if mount:
+            with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as stream:
+                mount_id = next((line.partition(":")[2].strip() for line in stream if line.startswith("mnt_id:")), None)
+            if mount_id is None:
+                raise ValueError("Vault mount identity is unavailable")
+        return actual, info, mount_id
+    finally:
+        os.close(fd)
+
+
+def _entry(parent: Path, name: str, *, allow_symlink: bool = False) -> tuple[str, os.stat_result]:
+    path = parent / name
+    if os.name == "nt":
+        actual = _windows_entry(path, allow_symlink=allow_symlink)
+        info = (parent / actual).lstat()
+        if actual != name and not os.path.samestat(info, path.lstat()):
+            raise ValueError("Ambiguous directory entry")
+        return actual, info
+    if sys.platform.startswith("linux"):
+        actual, info, _ = _linux_entry(path)
+        return actual.name, info
+    info = path.lstat()
+    if not info.st_ino:
+        raise ValueError("Directory entry identity is unavailable")
+    equivalents = []
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            if entry.name == name:
+                return name, info
+            if entry.inode() == info.st_ino:
+                equivalents.append(entry.name)
+    if len(equivalents) != 1 or not os.path.samestat(info, path.lstat()):
+        raise ValueError("Ambiguous directory entry")
+    actual = equivalents[0]
+    if not os.path.samestat(info, (parent / actual).lstat()):
+        raise ValueError("Ambiguous directory entry")
+    return actual, info
+
+
+def _resolved(path: Path) -> Path:
+    """Resolve existing ancestors and keep a missing suffix for layout reservations."""
+    try:
+        resolved = path.resolve(strict=True)
+    except FileNotFoundError:
+        # A dangling configured link also reserves the spelling of its target.
+        if path.is_symlink():
+            target = Path(os.readlink(path))
+            return _resolved(path.parent / target)
+        if path == path.parent:
+            return path
+        return _resolved(path.parent) / path.name
+    # Python's POSIX realpath does not necessarily return on-disk spellings.
+    if sys.platform != "darwin":
+        return resolved
+    current = Path(resolved.anchor)
+    for name in resolved.parts[1:]:
+        actual, _ = _entry(current, name)
+        current /= actual
+    return current
+
+
+def physical_root(path: str | Path) -> Path:
+    root = _resolved(Path(path).absolute())
+    if not stat.S_ISDIR(root.lstat().st_mode) or root.is_symlink():
+        raise ValueError("Vault must be a physical directory")
+    if sys.platform.startswith("linux"):
+        root, _, _ = _linux_entry(root)
+    return root
+
+
+def resolved_storage_path(path: str | Path) -> Path:
+    """Resolve an external service path before any of its directories are created."""
+    return _resolved(Path(path).absolute())
+
+
+def root_topology(root: str | Path, *, mounts: dict | None = None) -> tuple:
+    root = Path(root)
+    mounts = _mounts() if mounts is None else mounts
+    own = _mount(root, mounts)
+    if own is not None:
+        key, (device, mount_root, target, filesystem) = own
+        if filesystem not in _LOCAL_LINUX | {"apfs"}:
+            raise ValueError("Vault storage is not a supported local filesystem")
+        if any(other != key and mount[2].is_relative_to(root) for other, mount in mounts.items()):
+            raise ValueError("Vault contains a nested mount")
+        return key, device, mount_root, target, filesystem
+    if os.name == "nt":
+        from ctypes import wintypes as w
+
+        drive_type = _windows_api("GetDriveTypeW", w.UINT, w.LPCWSTR)
+        # Removable and fixed local drives. UNC and mapped network paths cannot qualify.
+        if root.drive.startswith("\\") or drive_type(root.anchor) not in (2, 3):
+            raise ValueError("Vault storage is not a supported local volume")
+        volume = ctypes.create_unicode_buffer(32)
+        volume_info = _windows_api("GetVolumeInformationW", w.BOOL, w.LPCWSTR, w.LPWSTR, w.DWORD,
+                                  w.LPDWORD, w.LPDWORD, w.LPDWORD, w.LPWSTR, w.DWORD)
+        if not volume_info(root.anchor, None, 0, None, None, None, volume, len(volume)) or volume.value != "NTFS":
+            raise ValueError("Vault storage is not an NTFS volume")
+        return root.lstat().st_dev, volume.value
+    raise ValueError("Vault mount identity is unavailable")
+
+
+def canonical_relative(root: str | Path, relative: str, *, prospective: bool = False,
+                       allow_hardlinks: bool = False, allow_file_symlink: bool = False,
+                       allow_reserved: bool = False, literal_backslash: bool = False) -> str:
+    """Return the actual directory entries, with any missing suffix left literal."""
+    parts = relative.split("/") if relative else []
+    def valid(part):
+        return (valid_component(part, literal_backslash=literal_backslash)
+                and (allow_reserved or part.lower() not in EXCLUDED_DIRS))
+
+    if not all(map(valid, parts)):
+        raise ValueError("Invalid vault-relative path")
+    root = Path(root)
+    if os.name == "nt" and root.name:
+        _windows_entry(root, allow_symlink=False)
+    linux = sys.platform.startswith("linux")
+    if linux:
+        root, root_info, root_mount = _linux_entry(root, mount=True)
+    else:
+        root_info = root.lstat()
+        mounts = _mounts()
+        nested = {mount[2] for mount in mounts.values() if mount[2] != root and mount[2].is_relative_to(root)}
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise ValueError("Vault must be a physical directory")
+    resolved = []
+    parent = root
+    for i, part in enumerate(parts):
+        final = i == len(parts) - 1
         try:
-            root_device = os.fstat(fd).st_dev
-            for position, part in enumerate(parts):
-                if _directory_flags(fd) & _FS_CASEFOLD_FL:
-                    return False
-                try:
-                    info = os.stat(part, dir_fd=fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    return prospective
-                if info.st_dev != root_device:
-                    return False
-                if stat.S_ISDIR(info.st_mode):
-                    next_fd = os.open(part, directory, dir_fd=fd)
-                    os.close(fd)
-                    fd = next_fd
-                else:
-                    return (position == len(parts) - 1 and stat.S_ISREG(info.st_mode)
-                            and (allow_hardlinks or info.st_nlink == 1))
-            return not (_directory_flags(fd) & _FS_CASEFOLD_FL)
-        finally:
-            os.close(fd)
+            if linux:
+                node, info, mount_id = _linux_entry(parent / part, mount=True)
+                if mount_id != root_mount or node.parent != parent:
+                    raise ValueError("Vault path crosses a mount or alias")
+                actual = node.name
+            else:
+                actual, info = _entry(parent, part, allow_symlink=allow_file_symlink and final)
+        except FileNotFoundError:
+            if prospective:
+                return "/".join(resolved + parts[i:])
+            raise
+        resolved.append(actual)
+        parent /= actual
+        if not valid(actual):
+            raise ValueError("Invalid vault-relative path")
+        if info.st_dev != root_info.st_dev or not linux and parent in nested:
+            raise ValueError("Vault path crosses a mount")
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        if final and allow_file_symlink and stat.S_ISLNK(info.st_mode):
+            link = os.readlink(parent)
+            if os.name == "nt" and link.startswith("\\\\?\\") and link[5:7] == ":\\":
+                link = link[4:]
+            target = Path(os.path.abspath(parent.parent / link))
+            if not target.is_relative_to(root):
+                raise ValueError("Path traversal detected")
+            resolved = canonical_relative(root, target.relative_to(root).as_posix(),
+                                          allow_hardlinks=allow_hardlinks, allow_reserved=allow_reserved,
+                                          literal_backslash=literal_backslash)
+            if not stat.S_ISREG((root / resolved).lstat().st_mode):
+                raise ValueError("The target is not a regular file")
+            return resolved
+        if not final or not stat.S_ISREG(info.st_mode) or not (allow_hardlinks or info.st_nlink == 1):
+            raise ValueError("Unsafe vault entry")
+    return "/".join(resolved)
+
+
+def path_is_safe(root: str | Path, relative: str, *, prospective: bool = False, allow_hardlinks: bool = False,
+                 raise_io: bool = False) -> bool:
+    """Check physical safety, including for server-internal relative paths."""
+    try:
+        canonical_relative(root, relative, prospective=prospective, allow_hardlinks=allow_hardlinks,
+                           allow_reserved=True)
+        return True
     except OSError:
         if raise_io:
             raise
+    except (ValueError, RuntimeError):
+        pass
+    return False
+
+
+def _case_rules(parent: Path) -> tuple[bool | None, bool | None]:
+    """Return proven case sensitivity and whether normalization can alias names."""
+    if sys.platform.startswith("linux"):
+        import array
+        import fcntl
+
+        fs = (ctypes.c_long * 32)()
+        if ctypes.CDLL(None).statfs(os.fsencode(parent), ctypes.byref(fs)):
+            return None, None
+        if fs[0] in {0xEF53, 0x794C7630, 0x01021994}:  # ext4, overlay, tmpfs
+            flags = array.array("L", [0])
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                get_flags = 0x80006601 | (flags.itemsize << 16)  # FS_IOC_GETFLAGS
+                fcntl.ioctl(fd, get_flags, flags, True)
+                folded = bool(flags[0] & 0x40000000)  # FS_CASEFOLD_FL
+                return not folded, folded
+            finally:
+                os.close(fd)
+    elif sys.platform == "darwin":
+        class AttrList(ctypes.Structure):
+            _fields_ = [("count", ctypes.c_uint16), ("reserved", ctypes.c_uint16),
+                        ("common", ctypes.c_uint32), ("volume", ctypes.c_uint32),
+                        ("directory", ctypes.c_uint32), ("file", ctypes.c_uint32),
+                        ("fork", ctypes.c_uint32)]
+
+        fields = AttrList(count=5, volume=0x80020000)  # ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES
+        buffer = (ctypes.c_uint32 * 9)()
+        if ctypes.CDLL(None).getattrlist(os.fsencode(parent), ctypes.byref(fields),
+                                        ctypes.byref(buffer), ctypes.sizeof(buffer), 0) == 0 and buffer[5] & 0x100:
+            return bool(buffer[1] & 0x100), True  # VOL_CAP_FMT_CASE_SENSITIVE
+    elif os.name == "nt":
+        from ctypes import wintypes as w
+
+        create = _windows_api("CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID,
+                              w.DWORD, w.DWORD, w.HANDLE)
+        handle = create(str(parent), 0x80, 7, None, 3, 0x02200000, None)
+        if handle != ctypes.c_void_p(-1).value:
+            try:
+                flags = w.DWORD()
+                get_info = _windows_api("GetFileInformationByHandleEx", w.BOOL, w.HANDLE,
+                                        ctypes.c_int, w.LPVOID, w.DWORD)
+                if get_info(handle, 23, ctypes.byref(flags), ctypes.sizeof(flags)):  # FileCaseSensitiveInfo
+                    return bool(flags.value & 1), False
+            finally:
+                _windows_api("CloseHandle", w.BOOL, w.HANDLE)(handle)
+    return None, None
+
+
+def case_sensitive(root: Path) -> bool:
+    try:
+        return _case_rules(root)[0] is not False
+    except OSError:
+        return True
+
+
+def _missing_names(parent: Path | None, left: str, right: str) -> bool | None:
+    try:
+        sensitive, normalized = _case_rules(parent) if parent is not None else (None, None)
+    except OSError:
+        sensitive, normalized = None, None
+    if sensitive is True and normalized is False:
         return False
-    except ValueError:
-        return False
-
-
-def _root_details(root: Path) -> tuple[str, str]:
-    if not sys.platform.startswith("linux"):
-        raise ValueError("Storage identities are unavailable on this platform")
-    if root.resolve(strict=True) != root or not root.is_dir() or not path_is_safe(str(root), ""):
-        raise ValueError("Vault must be a real directory with verified path comparison rules")
-    mount_id, handle = _file_handle(root)
-    mounts = _mounts()
-    if mount_id not in mounts:
-        raise OSError("Vault mount identity is unavailable")
-    _, _, target, filesystem, source = mounts[mount_id]
-    if filesystem not in {"ext4", "overlay"} or not root.is_relative_to(target):
-        raise ValueError("Vault mount does not support verified path comparison rules")
-    if any(other_id != mount_id and other[2].is_relative_to(root) for other_id, other in mounts.items()):
-        raise ValueError("Vault contains a nested mount")
-    fsid = os.statvfs(root).f_fsid
-    if not fsid:
-        raise ValueError("Vault volume identity is unavailable")
-    return f"{filesystem}:{source}:{fsid}", handle
-
-
-def _mount_location(path: Path, mounts: dict) -> Path | None:
-    candidates = [mount for mount in mounts.values() if path.is_relative_to(mount[2])]
-    if candidates:
-        device, mount_root, target, _, _ = max(candidates, key=lambda mount: len(mount[2].parts))
-        return Path(device) / mount_root.relative_to("/") / path.relative_to(target)
+    if left.isascii() and right.isascii():
+        if left.lower() != right.lower() or sensitive is True:
+            return False
+        if sensitive is False:
+            return True
+    # Unicode equivalence on absent names cannot be inferred from Python's tables.
     return None
 
 
-def _physical_namespace(path: Path, mounts: dict) -> tuple[Path, Path | None, Path | None]:
-    try:
-        resolved = path.resolve()
-    except (OSError, RuntimeError):
-        return path, None, None
-    return path, resolved, _mount_location(resolved, mounts)
+def compare_prefix(root: Path | None, left: tuple[str, ...], right: tuple[str, ...]) -> bool | None:
+    """Compare equal-length relative prefixes with uncertainty for absent names."""
+    if left == right:
+        return True
+    parent = root
+    uncertain = False
+    for a, b in zip(left, right, strict=True):
+        entries = []
+        if parent is not None:
+            for name in (a, b) if a != b else (a,):
+                try:
+                    entries.append(_entry(parent, name))
+                except FileNotFoundError:
+                    entries.append(None)
+                except (OSError, ValueError):
+                    return None
+        existing = [entry for entry in entries if entry is not None]
+        if a != b:
+            if len(existing) == 2:
+                if existing[0][0] != existing[1][0]:
+                    return False
+            elif existing:
+                return False
+            else:
+                same = _missing_names(parent, a, b)
+                if same is False:
+                    return False
+                uncertain |= same is None
+        if existing and stat.S_ISDIR(existing[0][1].st_mode) and not stat.S_ISLNK(existing[0][1].st_mode):
+            parent = parent / existing[0][0]
+        else:
+            parent = None
+    return None if uncertain else True
+
+
+def _ancestors(path: Path) -> dict[tuple[int, int], tuple[Path, tuple[str, ...]]]:
+    result = {}
+    tail = ()
+    while True:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            pass
+        else:
+            if info.st_ino:
+                result[info.st_dev, info.st_ino] = path, tail
+        if path == path.parent:
+            return result
+        tail = (path.name, *tail)
+        path = path.parent
 
 
 def _overlap(left: Path, right: Path, mounts: dict) -> bool:
-    return any(a.is_relative_to(b) or b.is_relative_to(a)
-               for a, b in zip(_physical_namespace(left, mounts), _physical_namespace(right, mounts))
-               if a is not None and b is not None)
-
-
-def _overlaps_root(root: Path, others: Sequence[Path], mounts: dict) -> bool:
-    return any(_overlap(root, other, mounts) for other in others)
+    a, b = _resolved(left), _resolved(right)
+    for x, y in ((left, right), (a, b)):
+        # pathlib folds all Windows paths, even below a case-sensitive directory.
+        common = min(len(x.parts), len(y.parts))
+        if x.parts[:common] == y.parts[:common]:
+            return True
+    loc_a, loc_b = _mount_location(a, mounts), _mount_location(b, mounts)
+    if loc_a and loc_b and loc_a[0] == loc_b[0]:
+        if loc_a[1].is_relative_to(loc_b[1]) or loc_b[1].is_relative_to(loc_a[1]):
+            return True
+    # Compare from the deepest common physical ancestor, including alternate mounts.
+    ancestors_a, ancestors_b = _ancestors(a), _ancestors(b)
+    for identity, (parent, tail_a) in ancestors_a.items():
+        if identity not in ancestors_b:
+            continue
+        _, tail_b = ancestors_b[identity]
+        common = min(len(tail_a), len(tail_b))
+        return compare_prefix(parent, tail_a[:common], tail_b[:common]) is not False
+    return False
 
 
 def validate_layout(index_root: str, vault_paths: Sequence[str], private_files: Sequence[str] = ()) -> None:
-    mounts = _mounts() if sys.platform.startswith("linux") else {}
+    mounts = _mounts()
     roots = [Path(path) for path in vault_paths]
     for i, root in enumerate(roots):
-        if _overlaps_root(root, roots[i + 1:], mounts):
+        if any(_overlap(root, other, mounts) for other in roots[i + 1:]):
             raise ValueError("Vault storage roots overlap")
         if _overlap(root, Path(index_root), mounts):
             raise ValueError("Vault and service storage overlap")
-        if _overlaps_root(root, [Path(private) for private in private_files], mounts):
-            raise ValueError("Shared configuration and overrides must stay outside vaults")
-
-
-def _enrollment_dir(policy: "Policy") -> Path:
-    root = Path(policy.index_root)
-    directory = root / ".enrollment"
-    if directory.resolve() != directory:
-        raise ValueError("Service enrollment directory cannot use links")
-    return directory
-
-
-def _record_path(policy: "Policy", vault_id: str) -> Path:
-    return _enrollment_dir(policy) / f"{vault_id}.json"
-
-
-def _private(path: Path, *, directory: bool) -> bool:
-    info = path.lstat()
-    expected = stat.S_ISDIR if directory else stat.S_ISREG
-    return (expected(info.st_mode) and info.st_uid == os.geteuid() and not (info.st_mode & 0o077)
-            and (directory or info.st_nlink == 1))
-
-
-def read_record(policy: "Policy", vault_id: str) -> dict | None:
-    if vault_id not in policy.vaults:
-        return None
-    try:
-        path = _record_path(policy, vault_id)
-        if not _private(path.parent, directory=True) or not _private(path, directory=False):
-            return None
-        record = json.loads(path.read_text(encoding="utf-8"))
-        if (not isinstance(record, dict) or record.keys() != _RECORD_KEYS or type(record["version"]) is not int
-                or record["version"] != 1 or record["vault"] != vault_id or record["root"] != policy.vaults[vault_id].path
-                or any(type(record[field]) is not bool for field in ("case_sensitive", "unicode_normalized"))
-                or any(not isinstance(record[field], str) or not record[field] for field in ("volume", "directory"))):
-            return None
-        return record
-    except (OSError, ValueError, RuntimeError):
-        return None
+        if any(_overlap(root, Path(private), mounts) for private in private_files):
+            raise ValueError("Configuration and overrides must stay outside vaults")
 
 
 def _validate_service_paths(policy: "Policy", vault_id: str) -> None:
     index_root = Path(policy.index_root)
     index = index_root / vault_id
-    paths = [index_root, index, index / "index.lance", index / "state", _enrollment_dir(policy)]
-    for path in paths:
-        if path.resolve() != path:
+    for path in (index_root, index, index / "index.lance", index / "state"):
+        if _resolved(path) != path or path.is_symlink():
             raise ValueError("Shared service storage cannot use links")
         if path.exists() and not path.is_dir():
             raise ValueError("Shared service storage must use directories")
-    if index_root.exists() and not _private(index_root, directory=True):
-        raise ValueError("Shared service storage must be private and operator-owned")
+    if os.name == "posix" and index_root.exists():
+        info = index_root.lstat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("Shared service storage must be private and operator-owned")
 
 
-def verify_root(policy: "Policy", vault_id: str) -> bool:
-    record = read_record(policy, vault_id)
-    if not record or not record["case_sensitive"] or record["unicode_normalized"]:
-        return False
+def verify_root(policy: "Policy", vault_id: str, *, reservations: Sequence[Path] = ()) -> bool:
+    """Check the directory currently configured, without creating any storage."""
     try:
-        root = policy.vaults[vault_id].path
-        # Enrolled roots are canonical. Consult the mount table without accessing a stalled peer.
+        root = physical_root(policy.vaults[vault_id].path)
         mounts = _mounts()
-        here = _mount_location(Path(root), mounts)
-        if here is None:
+        root_topology(root, mounts=mounts)
+        others = [Path(spec.path) for other, spec in policy.vaults.items() if other != vault_id]
+        if any(_overlap(root, peer, mounts) for peer in (*others, *reservations)):
             return False
-        for other, spec in policy.vaults.items():
-            if other != vault_id and (peer := _mount_location(Path(spec.path), mounts)) is not None:
-                if here.is_relative_to(peer) or peer.is_relative_to(here):
-                    return False
-        validate_layout(policy.index_root, [root], policy.private_files)
+        lock_path = Path(policy.lock_path)
+        index = Path(policy.index_root)
+        controls = (index, lock_path, *(Path(path) for path in policy.private_files))
+        if (_overlap(lock_path, index, mounts) or any(_overlap(vault, control, mounts)
+                for vault in (root, *others, *reservations) for control in controls)):
+            return False
         _validate_service_paths(policy, vault_id)
-        volume, handle = _root_details(Path(root))
-        return volume == record["volume"] and handle == record["directory"]
-    except (OSError, ValueError, AttributeError, RuntimeError):
+        return True
+    except (OSError, ValueError, KeyError, AttributeError, RuntimeError):
         return False
-
-
-def enroll_root(policy: "Policy", vault_id: str) -> None:
-    vault = policy.vaults.get(vault_id)
-    if vault is None:
-        raise ValueError("Unknown vault")
-    _validate_service_paths(policy, vault_id)
-    try:
-        volume, handle = _root_details(Path(vault.path))
-    except (OSError, AttributeError, RuntimeError):
-        raise ValueError("Vault storage identity is unavailable") from None
-    existing = read_record(policy, vault_id)
-    if existing and existing["volume"] == volume and existing["directory"] == handle and verify_root(policy, vault_id):
-        return
-    state_dir = Path(policy.index_root) / vault_id
-    # A replacement needs a fresh index and local review of transaction state.
-    if state_dir.exists() and any(state_dir.iterdir()):
-        raise ValueError("Review pending transactions and retire the old per-vault service state before enrollment")
-    transaction_dir = Path(vault.path) / ".vault-mcp-transactions"
-    if transaction_dir.is_symlink() or transaction_dir.exists() and any(transaction_dir.iterdir()):
-        raise ValueError("Review pending vault transactions before enrollment")
-    record = {"version": 1, "vault": vault_id, "root": vault.path,
-              "volume": volume, "directory": handle, "case_sensitive": True, "unicode_normalized": False}
-    path = _record_path(policy, vault_id)
-    path.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    if not _private(path.parent, directory=True):
-        raise ValueError("Enrollment requires a private operator-owned directory")
-    try:
-        if not _private(path, directory=False):
-            raise ValueError("Enrollment record must be a private operator-owned regular file")
-    except FileNotFoundError:
-        pass
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-        staging = Path(file.name)
-        try:
-            json.dump(record, file, sort_keys=True)
-            file.flush()
-            os.fsync(file.fileno())
-            os.replace(staging, path)
-            # Persist the name and any newly created containing directories.
-            for directory in (path.parent, path.parent.parent, path.parent.parent.parent):
-                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-        finally:
-            staging.unlink(missing_ok=True)

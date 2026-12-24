@@ -1,6 +1,8 @@
 """Wire-bounded pages for text reports, including single oversized lines."""
 
 import hashlib
+
+from .storage_identity import cursor_root
 import re
 
 from .note_source import EditError, fits, json_text, wire_size
@@ -10,7 +12,7 @@ def text_page(text, cursor, budget, scope):
     if cursor is None and len(text) <= budget and wire_size(text) <= budget:
         return text
 
-    digest = hashlib.sha256(json_text(scope).encode())
+    digest = hashlib.sha256(json_text([cursor_root.get(), scope]).encode())
     digest.update(text.encode())
     key = digest.hexdigest()[:32]
     start = 0

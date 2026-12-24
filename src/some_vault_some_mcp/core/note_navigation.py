@@ -2,6 +2,8 @@
 
 import base64
 import hashlib
+
+from .storage_identity import cursor_root
 import re
 from array import array
 from bisect import bisect_right
@@ -217,7 +219,7 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
     if len(query) > budget:
         raise EditError("LIMIT_EXCEEDED", "Use a shorter query.")
     try:
-        digest = hashlib.sha256(query.encode()).hexdigest()
+        digest = hashlib.sha256(cursor_root.get().encode() + query.encode()).hexdigest()
     except UnicodeError:
         raise EditError("INVALID_ARGUMENT", "Use a UTF-8 query.") from None
     if snapshot is None:

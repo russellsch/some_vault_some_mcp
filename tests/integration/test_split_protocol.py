@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import platform
 
 import pytest
 from fastmcp import Client
@@ -71,7 +70,6 @@ async def test_gate_covers_all_writer_classes(tmp_path, monkeypatch):
         assert (tmp_path / "2026-12-20.md").exists()
 
 
-@pytest.mark.skipif(platform.system() != "Linux", reason="Linux split confinement")
 async def test_split_edit_detach_finalize(tmp_path):
     config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_editing=True,
                             enable_note_split_apply=True, note_split_grammar="basic-v1")
@@ -87,8 +85,6 @@ async def test_split_edit_detach_finalize(tmp_path):
         assert plan["applicable"] and len(plan["children"]) == 2
         receipt = await invoke("apply_note_split", **args, plan_id=plan["plan_id"],
                                expected_revision=plan["revision"])
-        if receipt.get("code") == "UNSUPPORTED_FILESYSTEM":
-            pytest.skip("Kernel or mount lacks safe split support")
         sid = receipt["split_id"]
         status = await invoke("get_note_split_status", split_id=sid)
         assert status["state"] == "HUB_COMMITTED"

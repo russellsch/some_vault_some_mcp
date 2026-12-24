@@ -500,7 +500,8 @@ def _arrow_schema(dimensions: int):
 def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
                          excluded_dirs=None, may_visit=None, may_read=None,
                          check_cancelled=None) -> VaultScan:
-    from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded
+    from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded, _legacy_link
+    from ..shared_storage import canonical_relative
 
     vault = Path(vault_path)
     vault_root = vault.resolve()
@@ -550,6 +551,14 @@ def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
                 if not path.resolve().is_relative_to(vault_root):
                     continue
                 info = entry.stat(follow_symlinks=True)
+                if not shared and (info.st_nlink != 1 or entry.is_symlink()):
+                    try:
+                        actual = canonical_relative(vault_root, rel, allow_hardlinks=True, allow_file_symlink=True,
+                                                    literal_backslash=True)
+                    except ValueError:
+                        continue
+                    if not _legacy_link(vault_root, actual, info):
+                        continue
                 if stat.S_ISREG(info.st_mode):
                     result.files[rel] = ScannedFile(rel, info.st_mtime)
             except (OSError, RuntimeError) as exc:

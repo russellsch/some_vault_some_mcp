@@ -12,11 +12,11 @@ from .shared_runtime import checked_path, logical_path, read_bytes
 class View:
     def __init__(self, runtime, identity, names):
         self.runtime = runtime
+        self.activation = runtime.activation
         self.policy, self.vault, self.identity = runtime.policy, runtime.vault, identity
         self.config, self.features = runtime.config, runtime.features
         self.root = self.config.vault_path
         self.state_dir, self.provider = runtime.state_dir, runtime.provider
-        self.pending_daily = not runtime.ready
         self.names = {k: v for k, v in names.items() if self.permits(k)}
         self.budget = self.config.max_read_response_bytes
         self.limits = NoteLimits(self.budget, self.config.max_source_bytes)
@@ -39,7 +39,7 @@ class View:
 
     @property
     def available(self):
-        return self.runtime.ready and self.runtime.valid()
+        return self.activation == self.runtime.activation and self.runtime.valid()
 
     def ensure_available(self):
         if not self.available:
@@ -98,8 +98,7 @@ class View:
         candidate = ensure_md_extension(logical_path(path))
         if self.visible(candidate):
             try:
-                self.path(candidate, managed=True)
-                return candidate
+                return self.path(candidate, managed=True).relative_to(self.root).as_posix()
             except (OSError, ValueError):
                 pass
         if fallback:
@@ -112,8 +111,7 @@ class View:
         logical_path(raw)
         if "discover" in self.actions(raw):
             try:
-                self.path(raw, managed=True)
-                return raw
+                return self.path(raw, managed=True).relative_to(self.root).as_posix()
             except (ValueError, OSError):
                 pass
         candidate = resolve_note_path(raw, list(self.paths(action="discover")))

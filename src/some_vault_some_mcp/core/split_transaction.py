@@ -4,6 +4,7 @@ import errno
 import hashlib
 import json
 import os
+import posixpath
 import re
 import secrets
 from contextlib import suppress
@@ -12,12 +13,14 @@ from copy import copy
 from . import note_split
 from .note_source import EditError, json_text, revision
 from .split_storage import ROOT, Storage, confined, identity, require, unsupported
+from .storage_identity import root_witness
 
 ID = re.compile("[0-9a-f]{32}")
 STABLE = {"HUB_COMMITTED", "UNDONE"}
 ATTENTION = "NEEDS_ATTENTION"
 JOURNAL = "journal.json"
 MAX_JOURNAL = 128 * 1024 * 1024
+STORAGE_VERSION = 1
 _FAILURES = (EditError, OSError, ValueError, KeyError, TypeError, IndexError, RecursionError)
 
 
@@ -26,12 +29,21 @@ def _encode(data):
     return revision(raw).encode() + b"\n" + raw
 
 
+def _witness(store):
+    store.check_root()
+    witness = root_witness(store.path)
+    store.check_root()
+    return witness
+
+
 def _load(store, path, split_id):
     info, raw = store.read(path, MAX_JOURNAL, private=True)
     checksum, _, body = raw.partition(b"\n")
     require(info.st_nlink == 1 and revision(body).encode() == checksum)
     data = json.loads(body)
     require(isinstance(data, dict) and data["id"] == split_id and data["version"] in (1, 2))
+    require(data.get("storage_version") == STORAGE_VERSION and data.get("storage")
+            and data["storage"] == _witness(store))
     require(data["state"] in STABLE | {ATTENTION, "PREPARING", "CHILDREN_READY",
                                      "SOURCE_MOVED", "ROLLING_BACK", "UNDOING", "FINALIZING"})
     for path in data["paths"]:
@@ -48,10 +60,10 @@ def _load(store, path, split_id):
         require(manifest["shared"] is bool(owner))
         require(owner is None or isinstance(owner, list) and len(owner) == 2 and
                 all(isinstance(part, str) and part for part in owner))
-        require(len({os.path.dirname(path) for path in data["paths"]}) == 1)
+        require(len({posixpath.dirname(path) for path in data["paths"]}) == 1)
     else:
         require("owner" not in data and manifest["destination_folder"] ==
-                (data["destination"] if data["destination"] is not None else os.path.dirname(data["paths"][0])))
+                (data["destination"] if data["destination"] is not None else posixpath.dirname(data["paths"][0])))
     require(data["source"]["hash"] == manifest["revision"])
     require(isinstance(data["files"], dict) and 0 <= data["count"] < len(data["paths"]))
     if data["state"] in STABLE:
@@ -85,16 +97,29 @@ class Transaction:
         if self.pending_update:
             pending = _load(self.s, self.private("next"), self.id)
             require(pending["seq"] == self.d["seq"] + 1 and pending["plan"] == self.d["plan"] and
+                    all(pending[field] == self.d[field] for field in ("storage", "paths", "dirs", "source", "metadata")) and
                     pending.get("owner") == self.d.get("owner"))
+        self.paths = self.d["paths"]
+        self.files = self.d["files"]
+        state = pending["state"] if self.pending_update else self.d["state"]
+        self.check_directories(public=state not in STABLE | {"FINALIZING", ATTENTION})
+        if self.pending_update:
             if resume:
                 self.s.move(self.private("next"), self.private(JOURNAL), replace_journal=True)
                 self.pending_update = False
             self.d = pending
-        self.paths = self.d["paths"]
-        self.files = self.d["files"]
-        for path, key in self.d["dirs"].items():
-            require(self.s.directories.setdefault(path, key) == key)
+            self.files = self.d["files"]
         return self
+
+    def check_directories(self, *, public=True):
+        dirs = self.d["dirs"]
+        required = {"", ROOT, self.folder, *(posixpath.dirname(path) for path in self.paths)}
+        require(required <= dirs.keys())
+        for path, key in dirs.items():
+            require(self.s.directories.setdefault(path, key) == key)
+            if public or path in ("", ROOT, self.folder):
+                with self.s.directory(path) as parent:
+                    require(self.s.parent_identity(parent) == key)
 
     def save(self, **changes):
         self.d.update(changes)
@@ -117,12 +142,13 @@ class Transaction:
         info, raw = self.s.read(path, record["size"], allow_resize=allow_live_edit)
         require(identity(info) == record["inode"])
         if key == "original":
-            require([info.st_uid, info.st_gid, info.st_mode] == self.d["metadata"])
+            require(self.s.metadata(path) == self.d["metadata"])
             require(info.st_nlink == 1)
         elif key == "backup":
-            require(info.st_nlink == 1 and not info.st_mode & 0o077)
+            require(info.st_nlink == 1)
+            self.s.private_file(path, info)
         elif not allow_live_edit:
-            require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
+            self.s.private_file(path, info)
         if raw is None or revision(raw) != record["hash"]:
             require(allow_live_edit)
             live = self.s.stat(self.paths[int(key[1:])])
@@ -136,10 +162,16 @@ class Transaction:
             self.read("original")
 
     def stage(self, key, raw):
+        if not self.s.anonymous:
+            self.save(creating=key)
+
         def remember(inode):
             self.files[key] = dict(inode=inode, hash=revision(raw), size=len(raw))
             self.save(creating=key)
-        self.s.create(self.private(key), raw, remember)
+        if self.s.anonymous:
+            self.s.create(self.private(key), raw, remember)
+        else:
+            self.s.create(self.private(key), raw, opened=remember)
         self.read(key)
         self.save(creating=None)
 
@@ -164,28 +196,37 @@ class Transaction:
         if plan.plan_id != self.d["plan"] or plan.hub != self.output(0):
             raise EditError("STALE_PLAN", "Plan changed during publication.")
         plan.require_safe()
-        for path, key in self.d["dirs"].items():
-            with self.s.directory(path) as fd:
-                require(identity(os.fstat(fd)) == key)
+        self.check_directories()
         self.originals()
 
-    def live_original(self):
-        info, raw = self.s.read(self.paths[0], self.d["source"]["size"])
+    def live_original(self, parent=None, leaf=None):
+        if parent is None:
+            with self.s.parent(self.paths[0]) as (parent, leaf):
+                return self.live_original(parent, leaf)
+        info, raw = self.s.read_at(parent, leaf, self.d["source"]["size"])
         require(identity(info) == self.d["source"]["inode"] and info.st_nlink == 1 and
                 revision(raw) == self.d["source"]["hash"] and
-                [info.st_uid, info.st_gid, info.st_mode] == self.d["metadata"])
+                self.s.metadata_at(parent, leaf) == self.d["metadata"])
         return raw
 
     def apply(self, plan, target, owner=None):
+        witness = _witness(self.s)
+        if not witness:
+            unsupported()
         self.paths = [plan.path, *plan.children]
         info, raw = self.s.read(plan.path, self.config.max_source_bytes, sync=True)
-        if info.st_uid != os.geteuid() or not info.st_mode & 0o400 or info.st_nlink != 1:
+        if info.st_nlink != 1 or not info.st_ino or (os.name != "nt" and
+                (info.st_uid != os.geteuid() or not info.st_mode & 0o400)):
             unsupported()
+        metadata = self.s.metadata(plan.path)
         if raw != plan.original:
             raise EditError("STALE_PLAN", "Source changed.")
         for path in plan.children:
             if self.s.stat(path):
                 raise EditError("STALE_PLAN", "Destination already exists.")
+        lock = getattr(self.config, "root_lock", None)
+        if lock is not None:
+            lock.begin(self.id)
         if not self.s.stat(ROOT):
             self.s.mkdir(ROOT)
         folder = self.folder
@@ -193,12 +234,13 @@ class Transaction:
             self.folder = f"{ROOT}/.initial-{self.id}"
         self.s.mkdir(self.folder)
         self.files = {}
-        self.d = dict(version=plan.manifest["version"], id=self.id, state="PREPARING", seq=0,
+        self.d = dict(version=plan.manifest["version"], storage_version=STORAGE_VERSION, storage=witness,
+                      id=self.id, state="PREPARING", seq=0,
                       paths=self.paths, files=self.files, count=0, pending=None,
                       plan=plan.plan_id, manifest=plan.manifest,
                       target=target, dirs=dict(self.s.directories),
                       source=dict(inode=identity(info), hash=plan.revision, size=len(raw)),
-                      metadata=[info.st_uid, info.st_gid, info.st_mode], xattrs={})
+                      metadata=metadata)
         if self.d["version"] == 1:
             self.d["destination"] = plan.manifest["destination_folder"]
         else:
@@ -211,6 +253,8 @@ class Transaction:
             # Only the creating call may discard its still-empty, identity-checked folder.
             if not self.s.entries(self.folder):
                 self.s.remove(self.folder, directory=True)
+                if lock is not None:
+                    lock.finish(self.id)
             raise
         if owner is not None:
             self.s.move(self.folder, folder)
@@ -233,7 +277,7 @@ class Transaction:
         self.save(state="CHILDREN_READY")
         self.validate()
         self.live_original()
-        self.s.move(plan.path, self.private("original"))
+        self.s.move(plan.path, self.private("original"), verify_source=self.live_original)
         self.files["original"] = self.d["source"]
         self.originals()
         self.save(state="SOURCE_MOVED")
@@ -368,7 +412,7 @@ class Transaction:
         require(self.s.entries(self.folder) == [JOURNAL])
         done = f"{ROOT}/.done-{self.id}"
         self.s.move(self.private(JOURNAL), done)
-        _finish(self.s, done, self.id)
+        _finish(self.s, self.config, done, self.id)
         return {"split_id": self.id, "state": "FINALIZED"}
 
     def resume(self, *, rollback=False):
@@ -376,16 +420,16 @@ class Transaction:
         # A visible rename or link may have been interrupted before its directory sync.
         folders = [self.folder]
         if self.d.get("restoring"):
-            folders.insert(0, os.path.dirname(self.paths[0]))
+            folders.insert(0, posixpath.dirname(self.paths[0]))
         elif state == "CHILDREN_READY":
-            folders.append(os.path.dirname(self.paths[0]))
+            folders.append(posixpath.dirname(self.paths[0]))
         for key in ("pending", "quarantining"):
             index = self.d.get(key)
             if index is not None:
-                folders.append(os.path.dirname(self.paths[index]))
+                folders.append(posixpath.dirname(self.paths[index]))
         for folder in folders:
             with self.s.directory(folder) as fd:
-                os.fsync(fd)
+                self.s.sync(fd)
         if state in STABLE:
             self.verify_private()
             return self.receipt()
@@ -395,8 +439,12 @@ class Transaction:
             return self.restore()
         require(state in ("PREPARING", "CHILDREN_READY", "SOURCE_MOVED"))
         creating = self.d.get("creating")
-        if creating and not self.s.stat(self.private(creating)):
-            del self.files[creating]
+        if creating:
+            if self.s.stat(self.private(creating)):
+                require(creating in self.files)
+                self.read(creating)
+            else:
+                self.files.pop(creating, None)
             self.save(creating=None)
         pending = self.d["pending"]
         if pending and self.s.stat(self.paths[pending]):
@@ -417,7 +465,10 @@ class Transaction:
 def _terminal(store, marker, split_id):
     # A durable terminal journal distinguishes cleanup from a pre-journal crash.
     data = _load(store, marker, split_id)
-    require(data["state"] == "FINALIZING" and not data["files"])
+    require(data["state"] == "FINALIZING" and not data["files"] and not data.get("deleting"))
+    require(store.directories[""] == data["dirs"][""])
+    with store.directory(ROOT) as parent:
+        require(store.parent_identity(parent) == data["dirs"][ROOT])
     folder = f"{ROOT}/{split_id}"
     info = store.stat(folder)
     if info:
@@ -425,12 +476,26 @@ def _terminal(store, marker, split_id):
     return data
 
 
-def _finish(store, marker, split_id):
-    _terminal(store, marker, split_id)
+def _finish(store, config, marker, split_id):
+    evidence = store.stat(marker)
+    require(evidence is not None)
+    data = _terminal(store, marker, split_id)
+    lock = getattr(config, "root_lock", None)
+    if lock is not None:
+        lock.finish(split_id)
     folder = f"{ROOT}/{split_id}"
     if store.stat(folder):
-        store.remove(folder, directory=True)
-    store.remove(marker)
+        def check_folder(parent, leaf):
+            current = store.stat_at(parent, leaf)
+            require(current is not None and identity(current) == data["dirs"][folder])
+
+        store.remove(folder, directory=True, verify_source=check_folder)
+
+    def check_marker(parent, leaf):
+        current, raw = store.read_at(parent, leaf, MAX_JOURNAL, private=True)
+        require(os.path.samestat(current, evidence) and current.st_nlink == 1 and raw == _encode(data))
+
+    store.remove(marker, verify_source=check_marker)
 
 
 def _entries(store):
@@ -454,6 +519,23 @@ def _recover(store, config, name, *, rollback=False):
         return {"split_id": name, "state": ATTENTION, "action": "Preserve files for manual inspection."}
 
 
+def _terminal_inventory(store, config, marker):
+    split_id = marker[6:]
+    for name in _entries(store):
+        if name in (marker, split_id):
+            continue
+        if name.startswith(".done-") and ID.fullmatch(name[6:]):
+            _terminal(store, f"{ROOT}/{name}", name[6:])
+            continue
+        if not ID.fullmatch(name):
+            return False
+        tx = Transaction(store, config, name).load()
+        if tx.pending_update or tx.d["state"] not in STABLE:
+            return False
+        tx.verify_private()
+    return True
+
+
 def recover_note_splits(config, vault=None):
     def recover(store, config):
         for name in _entries(store):
@@ -470,22 +552,26 @@ def recover_note_splits(config, vault=None):
                 with suppress(*_FAILURES):
                     marker = f"{ROOT}/{name}"
                     owner = _terminal(store, marker, name[6:]).get("owner")
-                    if (owner[0] if owner else None) == vault:
-                        _finish(store, marker, name[6:])
+                    if (owner[0] if owner else None) == vault and _terminal_inventory(store, config, name):
+                        _finish(store, config, marker, name[6:])
             elif vault is not None and name.startswith(".initial-") and ID.fullmatch(name[9:]):
                 with suppress(*_FAILURES):
                     split_id = name[9:]
                     folder = f"{ROOT}/{name}"
                     require(not store.stat(f"{ROOT}/{split_id}"))
                     contents = store.entries(folder)
-                    if contents:
-                        require(contents == [JOURNAL])
-                        data = _load(store, f"{folder}/{JOURNAL}", split_id)
-                        require(data["state"] == "PREPARING" and data["seq"] == 1 and not data["files"] and
-                                data["owner"][0] == vault and data["dirs"][f"{ROOT}/{split_id}"] ==
-                                identity(store.stat(folder)))
-                        store.remove(f"{folder}/{JOURNAL}")
-                    store.remove(folder, directory=True)
+                    require(contents == [JOURNAL])
+                    data = _load(store, f"{folder}/{JOURNAL}", split_id)
+                    require(data["state"] == "PREPARING" and data["seq"] == 1 and not data["files"] and
+                            data["owner"][0] == vault and data["dirs"][f"{ROOT}/{split_id}"] ==
+                            identity(store.stat(folder)))
+                    for path, key in data["dirs"].items():
+                        if path != f"{ROOT}/{split_id}":
+                            with store.directory(path) as parent:
+                                require(store.parent_identity(parent) == key)
+                    # The durable intent proves publication never started.
+                    store.move(folder, f"{ROOT}/{split_id}")
+                    _recover(store, config, split_id)
 
     with suppress(*_FAILURES):
         with Storage(config.vault_path, config.root_identity) as store:
@@ -501,7 +587,7 @@ def inspect_journals(config, *, owners=None, visible=None):
         with Storage(config.vault_path, config.root_identity) as store:
             names = set(_entries(store))
             ids = set()
-            for name in names:
+            for name in names - {".move", ".done-move"}:
                 key = name.removeprefix(".done-")
                 if ID.fullmatch(key):
                     ids.add(key)
@@ -530,10 +616,10 @@ def inspect_journals(config, *, owners=None, visible=None):
                             writable.add(ROOT)
                         elif data["state"] not in STABLE:
                             if "original" in tx.files or data["state"] in ("CHILDREN_READY", "SOURCE_MOVED"):
-                                writable.add(os.path.dirname(tx.paths[0]))
+                                writable.add(posixpath.dirname(tx.paths[0]))
                             for i in range(1, (data["pending"] or data["count"]) + 1):
                                 if f"q{i}" not in tx.files:
-                                    writable.add(os.path.dirname(tx.paths[i]))
+                                    writable.add(posixpath.dirname(tx.paths[i]))
                     state = data["state"]
                     if needs_write and state != ATTENTION:
                         if any(not os.access(os.path.join(config.vault_path, folder), os.W_OK)

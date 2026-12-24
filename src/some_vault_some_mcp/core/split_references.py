@@ -318,7 +318,7 @@ def _incomplete():
 
 def _walk(directory, *, root=True, move=False):
     for entry in sorted(os.scandir(directory), key=lambda e: e.name):
-        excluded = EXCLUDED_DIRS if move else {".git", ".trash"}
+        excluded = EXCLUDED_DIRS if move else {".git", ".trash", ".vault-mcp-stages"}
         if entry.name.casefold() in excluded or root and entry.name == TRANSACTIONS:
             continue
         info = entry.stat(follow_symlinks=False)

@@ -33,7 +33,7 @@ async def test_temp_file_cleanup_on_error(tmp_path):
     """If atomic_write fails mid-write, no temp files remain."""
     target = str(tmp_path / "fail-target.md")
 
-    with patch("some_vault_some_mcp.core.atomic_write.os.replace", side_effect=OSError("injected")):
+    with patch("some_vault_some_mcp.core.split_storage.Storage.move_at", side_effect=OSError("injected")):
         with pytest.raises(OSError, match="injected"):
             await atomic_write(target, "should not persist")
 

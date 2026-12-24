@@ -1,7 +1,6 @@
 """Atomic file write utilities with per-path locking.
 
-Uses temp-file + rename (POSIX rename(2) is atomic on same filesystem) to
-ensure readers see either old content or new content, never partial writes.
+A private same-volume stage keeps incomplete bytes out of the live tree.
 Per-path asyncio.Lock serialises concurrent MCP calls to the same file.
 """
 
@@ -9,11 +8,10 @@ import asyncio
 import os
 import secrets
 import stat
-import tempfile
 import unicodedata
 from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -25,6 +23,8 @@ _generations: dict[str, int] = {}
 
 # Request-local validation at the last boundary before publication.
 write_guard = ContextVar("write_guard", default=None)
+write_root = ContextVar("write_root", default=None)
+STAGES = ".vault-mcp-stages"
 
 
 def _key(path: str) -> str:
@@ -58,95 +58,147 @@ async def file_locks(*paths: str):
         yield
 
 
-def _target(full_path):
-    guard = write_guard.get()
-    return guard[1](full_path) if guard else Path(full_path)
+def ensure_parents(store, rel):
+    for folder in reversed(Path(rel).parents):
+        if folder.parts and store.stat(folder.as_posix()) is None:
+            try:
+                store.mkdir(folder.as_posix())
+            except FileExistsError:
+                pass  # Another writer may have just created this directory.
+
+
+@contextmanager
+def _stage_directory(store):
+    from .note_source import EditError
+    from .split_storage import identity
+
+    if store.stat(STAGES) is None:
+        try:
+            store.mkdir(STAGES)
+        except FileExistsError:
+            pass
+    with store.parent(STAGES) as (parent, leaf):
+        expected = None
+        try:
+            with store.directory(STAGES) as fd:
+                expected = store.parent_identity(fd)
+                yield fd
+        finally:
+            # Windows pins the directory against deletion until it closes.
+            with suppress(OSError, EditError):
+                current = store.stat_at(parent, leaf)
+                if current is not None and identity(current) == expected:
+                    store.remove_at(parent, leaf, directory=True)
+                    store.sync(parent)
+
+
+def _publish(full_path, raw, *, create=False, verify=None):
+    from .note_source import EditError
+    from .split_storage import Storage, identity
+
+    target = Path(os.path.abspath(full_path))
+    config = write_root.get()
+    root, expected = (config.vault_path, config.root_identity) if config else (target.parent, None)
+    rel = target.relative_to(root).as_posix()
+    if config is None and create and not target.parent.exists():
+        # Direct library callers have no vault configuration. Open an existing
+        # ancestor so missing directories are still created by the pinned store.
+        root = next(parent for parent in target.parents if parent.is_dir())
+        rel = target.relative_to(root).as_posix()
+    with Storage(root, expected) as store:
+        if create:
+            ensure_parents(store, rel)
+        with store.parent(rel) as (dst, leaf):
+            before = store.stat_at(dst, leaf)
+            if create and before is not None:
+                raise FileExistsError(full_path)
+            if before is not None:
+                if not stat.S_ISREG(before.st_mode):
+                    raise ValueError("Only regular files can be edited.")
+                if before.st_nlink != 1 and config is not None:
+                    from ..shared_mutations import managed_link
+                    if not managed_link(config, rel):
+                        raise ValueError("Only verified files can be edited.")
+                metadata = store.metadata_at(dst, leaf)
+            else:
+                if verify is not None:
+                    raise FileNotFoundError(full_path)
+                metadata = store.metadata_for_create(dst)
+
+            stage = secrets.token_hex(16)
+            staged_id = None
+
+            def remember(inode):
+                nonlocal staged_id
+                staged_id = inode
+
+            with _stage_directory(store) as src:
+                try:
+                    store.create(f"{STAGES}/{stage}", raw, opened=remember, metadata=metadata)
+                    if verify is not None:
+                        verify()
+                    if guard := write_guard.get():
+                        guard(full_path, raw)
+
+                    # Compare the name again while retaining the approved parent
+                    # for the filesystem call, including when the name goes away.
+                    with store.parent(rel) as (current, _):
+                        if store.parent_identity(current) != store.parent_identity(dst):
+                            raise EditError("STALE_REVISION", "The destination directory changed.")
+                    if before is not None:
+                        live = store.stat_at(dst, leaf)
+                        if (live is None or not os.path.samestat(live, before)
+                                or (live.st_ctime_ns, live.st_mtime_ns, live.st_size) !=
+                                (before.st_ctime_ns, before.st_mtime_ns, before.st_size)
+                                or store.metadata_at(dst, leaf) != metadata):
+                            raise EditError("STALE_REVISION", "The destination changed.")
+                    store.check_root()
+
+                    try:
+                        store.move_at(src, stage, dst, leaf, replace=before is not None)
+                    except OSError:
+                        remaining = store.stat_at(src, stage)
+                        if remaining is not None and identity(remaining) == staged_id:
+                            after_error = store.stat_at(dst, leaf)
+                            if before is None or after_error is not None and os.path.samestat(after_error, before):
+                                raise
+                        raise EditError("WRITE_OUTCOME_UNCERTAIN", "Check the live file before retrying.") from None
+                    mark_mutation(full_path)
+                    try:
+                        published, actual = store.read_at(dst, leaf, len(raw))
+                        if (identity(published) != staged_id or actual != raw
+                                or metadata is not None and store.metadata_at(dst, leaf) != metadata):
+                            raise EditError("WRITE_OUTCOME_UNCERTAIN", "Check the live file before retrying.")
+                        store.sync(dst)
+                        store.sync(src)
+                        store.check_root()
+                        with store.parent(rel) as (current, _):
+                            if store.parent_identity(current) != store.parent_identity(dst):
+                                raise EditError("WRITE_OUTCOME_UNCERTAIN", "Check the live file before retrying.")
+                    except (OSError, EditError):
+                        raise EditError("WRITE_OUTCOME_UNCERTAIN", "Check the live file before retrying.") from None
+                finally:
+                    # Leave unknown crash or substitution evidence for inspection.
+                    with suppress(OSError, EditError):
+                        remaining = store.stat_at(src, stage)
+                        if remaining is not None and staged_id is not None and identity(remaining) == staged_id:
+                            store.remove_at(src, stage)
+                            store.sync(src)
 
 
 async def atomic_replace_bytes(full_path: str, content: bytes, verify: Callable[[], None]) -> None:
-    """Publish a guarded edit under the caller's lock. Replacement commits it."""
-    target = _target(full_path)
-    mode = stat.S_IMODE(os.stat(target).st_mode)
-    fd, staged = tempfile.mkstemp(dir=target.parent, prefix=".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(content)
-        os.chmod(staged, mode)
-        verify()
-        if guard := write_guard.get():
-            guard[0](full_path, content)
-        os.replace(staged, str(target))
-        mark_mutation(full_path)
-    except BaseException:
-        if os.name == "nt":
-            with suppress(OSError):
-                os.chmod(staged, stat.S_IWRITE)
-        with suppress(OSError):
-            os.unlink(staged)
-        raise
+    """Publish a guarded edit under the caller's lock."""
+    _publish(full_path, content, verify=verify)
 
 
 async def atomic_write(full_path: str, content: str) -> None:
-    """Write content to full_path atomically via a sibling temp file + rename.
-
-    Caller must hold the per-path lock (use with_file_lock).
-    """
-    p = _target(full_path)
-    tmp = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-    try:
-        tmp.write_text(content, encoding="utf-8")
-        # Preserve the destination's permission bits (the temp file is created
-        # with default umask, which would otherwise reset mode on every write).
-        try:
-            os.chmod(str(tmp), os.stat(p).st_mode)
-        except FileNotFoundError:
-            pass  # new file — keep default mode
-        if guard := write_guard.get():
-            guard[0](full_path, tmp.read_bytes())
-        os.replace(str(tmp), str(p))
-        mark_mutation(full_path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    """Atomically write a file under the caller's lock."""
+    _publish(full_path, content.encode("utf-8"))
 
 
 async def atomic_create(full_path: str, content: str) -> None:
-    """Create a NEW file atomically; raise FileExistsError if it already exists.
-
-    Writes a sibling temp file then hard-links it into place. ``os.link`` fails
-    with FileExistsError if the target exists, so the create is exclusive without
-    a separate check-then-write window (closes the TOCTOU in create_note/create_canvas).
-    Caller must hold the per-path lock (use with_file_lock).
-    """
-    p = _target(full_path)
-    if guard := write_guard.get():
-        from .exclusive_move import exclusive_move
-        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".create-")
-        try:
-            raw = content.encode()
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-            guard[0](full_path, raw)
-            exclusive_move(tmp, p, p.parent)
-            mark_mutation(full_path)
-        finally:
-            Path(tmp).unlink(missing_ok=True)
-        return
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-    try:
-        tmp.write_text(content, encoding="utf-8")
-        os.link(str(tmp), full_path)  # atomic; raises FileExistsError if target exists
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+    """Publish a new file exclusively under the caller's lock."""
+    _publish(full_path, content.encode("utf-8"), create=True)
 
 
 async def with_file_lock(full_path: str, fn) -> None:

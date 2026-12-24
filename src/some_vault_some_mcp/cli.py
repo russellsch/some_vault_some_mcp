@@ -78,10 +78,21 @@ def serve(args) -> None:
     if not config.vault_path or not os.path.isdir(config.vault_path):
         raise SystemExit("Set VAULT_PATH to an existing vault directory.")
     try:
-        lock = RootLock(config.vault_path, shared=False)
+        from .shared_storage import physical_root, validate_layout, root_topology
+        root = physical_root(config.vault_path)
+        root_topology(root)
+        if not args.navigation_only:
+            validate_layout(str(Path(config.db_path).expanduser().resolve()), [str(root)])
+        lock = RootLock(root, shared=False, configured=config.vault_path)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Vault unavailable: {exc}") from None
     try:
+        config.root_identity = lock.claim
+        config.root_lock = lock
+        config.vault_path = str(root)
+        config.db_path = str(Path(config.db_path).expanduser().resolve() / (lock.witness or lock.activation))
+        with lock.legacy(config, write=not args.navigation_only, recover=not args.navigation_only):
+            pass
         _serve_legacy(args, config)
     finally:
         lock.close()
@@ -201,9 +212,17 @@ def _serve_legacy(args, config) -> None:
 
     # Capture changes before any scan. Full publication is refused if capture
     # cannot start, because a scan/cutover gap would otherwise lose changes.
-    watcher = start_watcher(config.vault_path, config.db_path, provider, buffering=True)
+    watcher = start_watcher(config.vault_path, config.db_path, provider, buffering=True,
+                            index_options={"legacy_config": config})
 
     def _background_index():
+        try:
+            with config.root_lock.legacy(config):
+                _build()
+        except Exception as exc:
+            gate.set_failed(str(exc))
+
+    def _build():
         try:
             if needs_full_index:
                 if watcher is None:

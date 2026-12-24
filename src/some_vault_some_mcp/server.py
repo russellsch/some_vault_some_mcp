@@ -80,6 +80,44 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
     """Create and configure the FastMCP server with all tools registered."""
     mcp = FastMCP("some-vault-some-mcp")
 
+    if catalog is None and config.vault_path:
+        import os
+        import secrets
+        from dataclasses import replace
+        from .core.storage_identity import root_witness
+        from .core.atomic_write import write_root
+        from .core.storage_identity import cursor_root
+        from contextlib import nullcontext
+
+        # Keep public plan handles activation-scoped without changing journal digests.
+        root = os.path.realpath(config.vault_path)
+        config = replace(config, vault_path=root, activation=secrets.token_hex(16),
+                         root_identity=os.stat(root))
+        binding = root_witness(root) or config.activation
+
+        async def owned(ctx, call_next):
+            if ctx.method not in {"tools/call", "resources/read"}:
+                return await call_next(ctx)
+            lock = config.root_lock
+            write = ctx.method == "tools/call" and (ctx.params or {}).get("name") not in {
+                names.get(key) for key in _READ_ONLY}
+            guard = lock.legacy(config, write=write) if lock else nullcontext()
+            scope = cursor_root.set(binding)
+            token = write_root.set(config)
+            try:
+                with guard:
+                    if not os.path.samestat(config.root_identity, os.stat(root)):
+                        raise ValueError("Vault changed. Restart the server.")
+                    result = await call_next(ctx)
+                    if not os.path.samestat(config.root_identity, os.stat(root)):
+                        raise ValueError("Vault changed. Restart the server.")
+                    return result
+            finally:
+                write_root.reset(token)
+                cursor_root.reset(scope)
+
+        mcp._mcp_server.middleware.append(owned)
+
     vault_path = config.vault_path
     db_path = config.db_path
     overrides = config.tool_overrides
@@ -141,7 +179,7 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     # Startup is single-threaded. Recover before exposing any write operation.
     from .tools.split import recover_note_splits
-    if catalog is None:
+    if catalog is None and config.root_lock is None:
         recover_note_splits(config)
 
     # ── search ──────────────────────────────────────────────────────────

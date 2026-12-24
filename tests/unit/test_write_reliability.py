@@ -10,6 +10,7 @@ from some_vault_some_mcp.core import atomic_write, indexer, note_navigation
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.frontmatter import parse_frontmatter
 from some_vault_some_mcp.core.note_source import EditError, read_snapshot
+from some_vault_some_mcp.core.split_storage import Storage
 from some_vault_some_mcp.tools import edit, links, write
 
 
@@ -22,13 +23,13 @@ async def test_trash_never_replaces_a_previous_copy(tmp_path, monkeypatch):
     assert sorted(p.read_text() for p in trash.iterdir()) == ["one", "three", "two"]
 
     await write.create_note(vault, "dir/b", "four")
-    native = write._native_exclusive_move
+    native = Storage.move_at
 
-    def race(source, destination):
-        destination.write_bytes(b"concurrent")
-        native(source, destination)
+    def race(store, src, name, dst, leaf, **options):
+        (trash / leaf).write_bytes(b"concurrent")
+        native(store, src, name, dst, leaf, **options)
 
-    monkeypatch.setattr(write, "_native_exclusive_move", race)
+    monkeypatch.setattr(Storage, "move_at", race)
     with pytest.raises(FileExistsError):
         await write.delete_note(vault, "dir/b")
     assert (tmp_path / "dir/b.md").read_bytes() == b"four"
@@ -41,16 +42,17 @@ async def test_trash_refuses_reparse_parent(tmp_path, monkeypatch):
     note.write_bytes(b"keep")
     parent = tmp_path / ".trash/dir"
     parent.mkdir(parents=True)
-    lstat = type(parent).lstat
+    original = Storage.stat_at
+    identity = parent.stat()
 
-    def junction(path):
-        info = lstat(path)
-        if path == parent:
-            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    def junction(store, directory, leaf):
+        info = original(store, directory, leaf)
+        if info is not None and os.path.samestat(info, identity):
+            raise EditError("NEEDS_ATTENTION", "Preserve the journal and inspect the vault.")
         return info
 
-    monkeypatch.setattr(type(parent), "lstat", junction)
-    with pytest.raises(ValueError, match="Trash"):
+    monkeypatch.setattr(Storage, "stat_at", junction)
+    with pytest.raises(ValueError, match="INVALID_ARGUMENT"):
         await write.delete_note(str(tmp_path), "dir/a")
     assert note.read_bytes() == b"keep"
 
@@ -312,7 +314,9 @@ async def test_move_same_timestamp_reloads_aliases(tmp_path, monkeypatch, linked
         await write.create_note(vault, ".hidden/data", "body", {"aliases": ["Alpha"]})
         (root / "Z.md").symlink_to(root / ".hidden/data.md")
         assert targets() == ["Z.md", "B.md"]
-        await write.update_note_frontmatter(vault, "Z", {"aliases": ["Other"]})
+        with pytest.raises(ValueError, match="Unsafe"):
+            await write.update_note_frontmatter(vault, "Z", {"aliases": ["Other"]})
+        await write.update_note_frontmatter(vault, ".hidden/data", {"aliases": ["Other"]})
         assert targets() == ["0.md", "B.md"]
 
 
@@ -321,10 +325,10 @@ async def test_trash_native_failure_leaves_source(tmp_path, monkeypatch):
     path.write_bytes(b"original")
     generation = atomic_write.file_generation(str(path))
 
-    def unavailable(*args):
+    def unavailable(*args, **kwargs):
         raise OSError("unsupported")
 
-    monkeypatch.setattr(write, "_native_exclusive_move", unavailable)
+    monkeypatch.setattr(Storage, "move_at", unavailable)
     with pytest.raises(OSError, match="unsupported"):
         await write.delete_note(str(tmp_path), "file")
     assert path.read_bytes() == b"original"
@@ -371,7 +375,7 @@ async def test_move_cannot_follow_a_destination_link(tmp_path, updates, dest):
         (tmp_path / "dest.md").symlink_to(other)
     except OSError as exc:
         pytest.skip(f"symlink unavailable: {exc}")
-    with pytest.raises(FileExistsError):
+    with pytest.raises((FileExistsError, ValueError)):
         await write.move_note(str(tmp_path), "old", dest, update_links=updates)
     assert source.read_bytes() == b"old" and other.read_bytes() == b"other"
     assert not (other.parent / "dest.md").exists()
@@ -530,19 +534,25 @@ async def test_public_write_reports_invalid_utf8(tmp_path, tool, args):
     assert path.read_bytes() == b"keep\xff"
 
 
-async def test_trash_collision_without_file_ids(tmp_path, monkeypatch):
-    original = os.stat
+async def test_trash_refuses_source_without_file_id(tmp_path, monkeypatch):
+    (tmp_path / ".trash").mkdir()
+    old = tmp_path / ".trash/note.md"
+    old.write_bytes(b"old")
+    source = tmp_path / "note.md"
+    source.write_bytes(b"current")
+    original = Storage.stat_at
 
-    def zero_inode(*args, **kwargs):
-        info = original(*args, **kwargs)
-        return os.stat_result((info.st_mode, 0, *info[2:]))
+    def zero_inode(store, parent, leaf):
+        info = original(store, parent, leaf)
+        if leaf == "note.md" and info is not None:
+            return os.stat_result((info.st_mode, 0, *info[2:]))
+        return info
 
-    with monkeypatch.context() as context:
-        context.setattr(os, "stat", zero_inode)
-        for body in (b"a", b"b"):
-            (tmp_path / "note.md").write_bytes(body)
-            await write.delete_note(str(tmp_path), "note")
-    assert sorted(p.read_bytes() for p in (tmp_path / ".trash").iterdir()) == [b"a", b"b"]
+    monkeypatch.setattr(Storage, "stat_at", zero_inode)
+    with pytest.raises(ValueError, match="regular"):
+        await write.delete_note(str(tmp_path), "note")
+    assert old.read_bytes() == b"old"
+    assert source.read_bytes() == b"current"
 
 
 def test_walk_keeps_readable_notes_on_stat_failure(tmp_path, monkeypatch):
@@ -580,7 +590,7 @@ async def test_empty_note_and_publication_failure(tmp_path, monkeypatch, bom, fn
     path = tmp_path / "empty.md"
     path.write_bytes(bom)
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError("publication failed")
 
     with monkeypatch.context() as context:

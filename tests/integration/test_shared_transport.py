@@ -14,7 +14,6 @@ import yaml
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import Service
-from some_vault_some_mcp.shared_storage import enroll_root
 from some_vault_some_mcp.shared_transport import build_app, serve_network
 
 
@@ -44,13 +43,6 @@ def service(tmp_path, monkeypatch):
     path = tmp_path / "policy.yaml"
     path.write_text(yaml.safe_dump(data))
     policy = load_shared(str(path), require_tokens=True)
-    for identity in data["vaults"]:
-        try:
-            enroll_root(policy, identity)
-        except ValueError as exc:
-            if "storage identity is unavailable" in str(exc) or "verified path comparison rules" in str(exc):
-                pytest.skip(str(exc))
-            raise
     with Service(policy, VaultMcpConfig(), navigation_only=True) as shared:
         yield shared, tokens
 
