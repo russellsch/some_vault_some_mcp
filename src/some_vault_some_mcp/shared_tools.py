@@ -240,10 +240,14 @@ async def write_file(ctx, name, args):
     input_path = logical_path(args[key])
     rel = (ensure_canvas_extension if is_canvas else ensure_md_extension)(input_path)
     creating = name in ("create_canvas", "create_note")
+    deleting = name == "delete_note"
+    permanent = deleting and args.get("permanent", False)
     required = (("create",) if creating else ("append",) if name == "append_to_note"
-                else ("read", "delete") if name == "delete_note" else ("read", "edit"))
+                else ("read", "delete_soft") if deleting else ("read", "edit"))
+    if permanent:
+        required += ("delete_hard",)
     ctx.require(rel, *required)
-    managed = not creating and name != "delete_note"
+    managed = not creating and not deleting
     target = ctx.path(rel, prospective=creating, managed=managed)
     rel = target.relative_to(ctx.root).as_posix()
     args = {**args, key: rel}
@@ -252,8 +256,8 @@ async def write_file(ctx, name, args):
     result = {"kind": "created" if creating else "updated", "path": rel}
     if name == "append_to_note":
         result = {"appended": True}
-    if name == "delete_note":
-        if ctx.config.soft_delete_is_permanent and not args.get("permanent"):
+    if deleting:
+        if ctx.config.soft_delete_is_permanent and not permanent:
             raise ValueError("PERMANENT_REQUIRED")
         result["kind"] = "deleted"
     if name not in ("edit_note", "patch_note") and wire_size(json_text(result)) > ctx.budget:
@@ -289,9 +293,9 @@ async def write_file(ctx, name, args):
                 args["expected_revision"] = expected
             return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits,
                                              protected_tags=ctx.config.protected_tags)
-        if name == "delete_note":
+        if deleting:
             from .shared_mutations import delete_shared
-            await delete_shared(ctx, rel, (original, before), args.get("permanent", False))
+            await delete_shared(ctx, rel, (original, before), permanent)
         elif is_canvas:
             for field in ("nodes", "edges", "node_ids", "edge_ids"):
                 if args.get(field) is not None:

@@ -145,6 +145,12 @@ identities:
 
 Profiles share rules between identities. Each rule selects either a recursive folder ending in `/` or one file with its extension. Use `folder: "/"` for the whole vault. Matching grants combine, and a denial wins for its action. `read` also grants discovery, and `discover` alone permits names-only listings. With only `append`, the capture identity can append to the existing inbox and receive an acknowledgment. `operator`, `diagnostics` and `reindex` require root rules. `share` is required for a move that broadens the audience.
 
+Shared `delete_note` moves notes to `.trash` by default. The caller needs `read` and `delete_soft` on the same note. Passing `permanent=true` also requires `delete_hard` on that note. With `VAULT_SOFT_DELETE_IS_PERMANENT=true`, the tool appears only for identities that can permanently delete notes in at least one vault.
+
+**Upgrading shared policies.** Replace `delete` with `delete_soft` in both grants and denials before restarting. Validation rejects the old name. Grant `delete_hard` only where irreversible deletion is intended. Use the new CLI to run `config validate` on the migrated policy before restarting the service.
+
+Finish outstanding splits before changing grants. Undo and finalization require equivalent permissions on the hub and children for every identity. Undo uses `delete_soft` on readable children to move them into the split journal. Finalization uses `read` and `edit` to clean up private journal copies.
+
 ### Configure storage and inspect access
 
 Point each vault at an existing local directory. Keep the index, host locks, YAML, overrides and bearer tokens outside all vaults and synced folders. Use private service-owned directories. No enrollment or vault marker is needed. A missing vault stays offline while the others remain available. When the folder returns, refresh `list_vaults` and tool discovery. Reconnect for writes and obtain new cursors and split plans.
@@ -499,7 +505,7 @@ With link updates enabled, the server checks existing link targets before moving
 
 #### `delete_note`
 
-Delete a note. By default the server moves it to `.trash` and uses a unique name on collision. If the filesystem cannot guarantee an exclusive move, the delete fails. Use `permanent=true` for irreversible deletion. When `VAULT_SOFT_DELETE_IS_PERMANENT=true`, omitting `permanent` or passing `false` returns an error and leaves the note unchanged.
+Delete a note. By default the server moves it to `.trash` and uses a unique name on collision. If the filesystem cannot guarantee an exclusive move, the delete fails. Use `permanent=true` for irreversible deletion. In shared mode this requires `delete_hard` in addition to `read` and `delete_soft` on the note. When `VAULT_SOFT_DELETE_IS_PERMANENT=true`, omitting `permanent` or passing `false` returns an error and leaves the note unchanged.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|

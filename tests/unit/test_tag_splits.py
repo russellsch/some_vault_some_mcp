@@ -32,7 +32,7 @@ def view(root, *, protected=frozenset({"private"}), excluded=frozenset(), legacy
                             enable_note_split_apply=True, note_split_grammar="basic-v1",
                             max_read_response_bytes=budget)
     policy = None if legacy else SimpleNamespace(
-        identities=["owner", "guest"], actions=lambda *_: ACTIONS, permits_tool=lambda *_: True,
+        identities=["owner", "guest"], actions=lambda *_: ACTIONS, permits_tool=lambda *_, trash_disabled=False: True,
         action_bounds=lambda *_: (ACTIONS, ACTIONS),
         exclusions=lambda user, _: excluded if user == "owner" else protected,
     )

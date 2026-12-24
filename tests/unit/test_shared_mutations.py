@@ -20,7 +20,7 @@ from some_vault_some_mcp.shared_runtime import checked_path, logical_path
 from some_vault_some_mcp.tools.write import move_note
 
 
-ALL = frozenset(("read", "discover", "create", "edit", "delete", "move", "share", "operator"))
+ALL = frozenset(("read", "discover", "create", "edit", "delete_soft", "move", "share", "operator"))
 
 
 class Crash(BaseException):
