@@ -12,9 +12,10 @@
    | Compatible feature | `./scripts/release.sh minor` | 2.2.0 |
    | Breaking change | `./scripts/release.sh major` | 3.0.0 |
 
-2. Review the generated `release/vX.Y.Z` PR. Check the version, `uv.lock`, release notes preview and [qualification evidence](#qualification). The script returns to `main`. It leaves tagging and publication to GitHub Actions.
-3. Wait for the PR checks. Merge the release PR when ready to publish. Keep the branch name and limit the diff to `pyproject.toml` and `uv.lock`.
-4. Follow [Main CI and release](https://github.com/russellsch/some_vault_some_mcp/actions/workflows/publish.yml) for that merge. Verify the [PyPI files](https://pypi.org/project/some-vault-some-mcp/#files) and [GitHub release](https://github.com/russellsch/some_vault_some_mcp/releases).
+2. Check the bump type and both version numbers. Enter `y` or `yes` to proceed. Press Enter to cancel before any Git changes. If pulling `main` changes the version, the script stops so you can run it again and review the new bump.
+3. Review the generated `release/vX.Y.Z` PR. Check the version, `uv.lock`, release notes preview and [qualification evidence](#qualification). The script returns to `main`. It leaves tagging and publication to GitHub Actions.
+4. Wait for the PR checks. Merge the release PR when ready to publish. Keep the branch name and limit the diff to `pyproject.toml` and `uv.lock`.
+5. Follow [Main CI and release](https://github.com/russellsch/some_vault_some_mcp/actions/workflows/publish.yml) for that merge. Verify the [PyPI files](https://pypi.org/project/some-vault-some-mcp/#files) and [GitHub release](https://github.com/russellsch/some_vault_some_mcp/releases).
 
 The release workflow runs CI on every push to `main`. Publication requires a version increase from a matching merged PR in this repository. Direct version edits fail the check. A later merge can advance `main` while the tested release commit stays fixed.
 
