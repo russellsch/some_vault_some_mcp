@@ -35,7 +35,8 @@ class View:
             return True
         if name in {"get_daily_note", "create_daily_note"} and not self.runtime.ready:
             return False
-        return self.policy.permits_tool(self.identity, self.vault, name)
+        return self.policy.permits_tool(self.identity, self.vault, name,
+                                        trash_disabled=self.config.soft_delete_is_permanent)
 
     @property
     def available(self):

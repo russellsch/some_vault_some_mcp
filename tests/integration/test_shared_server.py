@@ -49,10 +49,10 @@ def setup(tmp_path, monkeypatch):
     )
     config = tmp_path / "config.yml"
 
-    def start(budget=12000, provider=None):
+    def start(budget=12000, provider=None, **options):
         config.write_text(yaml.safe_dump(data))
         policy = load_shared(str(config))
-        return Service(policy, VaultMcpConfig(max_read_response_bytes=budget), provider)
+        return Service(policy, VaultMcpConfig(max_read_response_bytes=budget, **options), provider)
 
     return work, other, data, start
 
@@ -61,6 +61,64 @@ async def call(client, name, **args):
     result = await client.call_tool_mcp(name, args)
     assert not result.is_error, result.content
     return json.loads(result.content[0].text)
+
+
+@pytest.mark.asyncio
+async def test_shared_delete_requires_path_scoped_permanent_permission(setup):
+    work, _, data, start = setup
+    rules = data["identities"]["user"]["access"]["work"]
+    rules.extend([
+        {"folder": "Folder/", "allow": ["permanent_delete"]},
+        {"note": "Folder/Soft.md", "deny": ["permanent_delete"]},
+        {"note": "Folder/Keep.md", "deny": ["delete"]},
+        {"note": "Name.md", "allow": ["permanent_delete"]},
+    ])
+    for note in ("Hard", "Soft", "Keep"):
+        (work / "Folder" / f"{note}.md").write_text(note)
+    trash = work / ".trash"
+    with start() as service:
+        async with (Client(build_shared_server(service, "user")) as user,
+                    Client(build_shared_server(service, "viewer")) as viewer):
+            tools = {tool.name: tool for tool in await user.list_tools()}
+            assert "permanent_delete" in tools["delete_note"].description
+            assert "delete_note" not in {tool.name for tool in await viewer.list_tools()}
+            for path in ("Inbox", "Folder/Soft", "Folder/Keep", "Name", "Hidden"):
+                note = work / f"{path}.md"
+                original = note.read_bytes()
+                result = await user.call_tool_mcp("delete_note", {"path": path, "permanent": True})
+                assert result.is_error and json.loads(result.content[0].text)["code"] == "NOT_FOUND"
+                assert note.read_bytes() == original
+                assert not trash.exists()
+            await call(user, "delete_note", path="Folder/Hard", permanent=True)
+            assert not (work / "Folder/Hard.md").exists()
+            assert not trash.exists()
+            await call(user, "delete_note", path="Folder/Soft", permanent=False)
+            await call(user, "delete_note", path="Inbox")
+            assert not (work / "Folder/Soft.md").exists()
+            assert not (work / "Inbox.md").exists()
+            assert (trash / "Folder/Soft.md").read_text() == "Soft"
+            assert (trash / "Inbox.md").read_text() == "prior"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant", [False, True])
+async def test_shared_delete_with_trash_disabled(setup, grant):
+    work, _, data, start = setup
+    if grant:
+        data["identities"]["user"]["access"]["work"].append({"note": "Inbox.md", "allow": ["permanent_delete"]})
+    note = work / "Inbox.md"
+    with start(soft_delete_is_permanent=True) as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            assert ("delete_note" in {tool.name for tool in await user.list_tools()}) == grant
+            for mode in ({}, {"permanent": False}):
+                result = await user.call_tool_mcp("delete_note", {"path": "Inbox", **mode})
+                assert result.is_error and note.read_text() == "prior"
+                if grant:
+                    assert json.loads(result.content[0].text)["code"] == "PERMANENT_REQUIRED"
+            result = await user.call_tool_mcp("delete_note", {"path": "Inbox", "permanent": True})
+            assert bool(result.is_error) != grant
+            assert note.exists() != grant
+            assert not (work / ".trash").exists()
 
 
 @pytest.mark.asyncio

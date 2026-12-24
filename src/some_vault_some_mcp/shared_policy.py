@@ -18,7 +18,9 @@ from .core.paths import EXCLUDED_DIRS, valid_component
 from .core.privacy import normalize_tag
 
 ADMIN_ACTIONS = frozenset({"operator", "diagnostics", "reindex"})
-ACTIONS = ADMIN_ACTIONS | {"discover", "read", "create", "edit", "append", "move", "delete", "share"}
+ACTIONS = ADMIN_ACTIONS | {
+    "discover", "read", "create", "edit", "append", "move", "delete", "permanent_delete", "share",
+}
 FEATURES = frozenset({"canvas", "daily_notes", "graph", "editing", "splitting", "semantic_search"})
 _ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\Z")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -300,7 +302,7 @@ class Policy:
             raise ValueError("VAULT_NOT_AVAILABLE")
         return accessible[0]
 
-    def permits_tool(self, identity_id: str, vault_id: str, canonical_name: str) -> bool:
+    def permits_tool(self, identity_id: str, vault_id: str, canonical_name: str, *, trash_disabled=False) -> bool:
         if canonical_name in self.disabled_tools or identity_id not in self.identities:
             return False
         if canonical_name == "list_vaults":
@@ -309,6 +311,8 @@ class Policy:
         if not requirement or not self.accessible(identity_id, vault_id):
             return False
         feature, extension, required = requirement
+        if canonical_name == "delete_note" and trash_disabled:
+            required |= {"permanent_delete"}
         if feature and not self.vaults[vault_id].features[feature]:
             return False
         if canonical_name == "apply_note_split" and "get_note_split_status" in self.disabled_tools:

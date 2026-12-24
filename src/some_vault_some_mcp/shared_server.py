@@ -276,6 +276,9 @@ def build_shared_server(service, identity):
             description += " Omit vault for the default."
             if key == "search":
                 description += " Use vault='*' for all readable vaults."
+            elif key == "delete_note":
+                description += (" Requires read and delete access to the note."
+                                " Permanent deletion also requires permanent_delete access.")
         call.__name__ = key
         call.__signature__ = signature.replace(parameters=fields, return_annotation=inspect.Signature.empty)
         call.__annotations__ = {p.name: p.annotation for p in fields}
