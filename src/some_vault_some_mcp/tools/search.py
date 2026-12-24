@@ -251,11 +251,11 @@ def _locator_line(path, hit):
     return "\n   Locator: " + json_text({"path": path, **fields})
 
 
-def _format_results(results, mode, top_k, limits, lookup_name, skipped):
+def _format_results(results, mode, top_k, limits, lookup_name, skipped, *, truncated=False):
     from some_vault_some_mcp.core.note_source import wire_size
 
     exact = mode == "exact"
-    truncated = len(results) > top_k
+    truncated |= len(results) > top_k
     advice = "\nTruncated: true\nNarrow the query or folder."
     if exact and lookup_name:
         advice += f" Use {lookup_name} within a note for more hits."

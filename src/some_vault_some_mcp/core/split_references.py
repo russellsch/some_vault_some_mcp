@@ -72,7 +72,9 @@ def metadata(raw, *, link_lines=None):
             data = {}
         if isinstance(data, dict):
             return start, data
-    except (EditError, ValueError, TypeError, yaml.YAMLError, RecursionError, OverflowError):
+    # PyYAML's explicit scalar constructors can raise non-YAMLError exceptions.
+    except (EditError, ValueError, TypeError, yaml.YAMLError, RecursionError, OverflowError,
+            AttributeError, LookupError):
         pass
     raise EditError("INVALID_FRONTMATTER", "Cannot verify bounded YAML frontmatter.")
 

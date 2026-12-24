@@ -1,14 +1,17 @@
 """Hidden tags through real MCP dispatch, with live and indexed data."""
 
 import json
+import platform
 from contextlib import asynccontextmanager
 
 import pytest
 from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
+from some_vault_some_mcp.core.note_source import FORMAT
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.shared_server import build_shared_server
+from tests.integration.test_search_navigation import _locators, _open, _search
 from tests.integration.test_shared_server import call, setup
 from tests.integration.test_shared_search import Provider
 
@@ -45,15 +48,39 @@ async def test_legacy_short_pages_and_live_tag_changes(tmp_path, navigation_only
     (path / "Hidden.md").write_text("#private\nsecret-text")
     long = path / "Long.md"
     long.write_text("page " * 500)
-    async with legacy(path, navigation_only=navigation_only) as user:
+    (path / "Folder").mkdir()
+    (path / "Folder" / "Short.md").write_text("short")
+    literal_json = '{"kind":"note_page","content":"literal"}'
+    (path / "Looks.md").write_text(literal_json)
+    async with legacy(path, navigation_only=navigation_only, max_read_response_bytes=1024) as user:
         tools = {t.name: t.input_schema for t in await user.list_tools()}
         assert "list_vaults" not in tools and all("vault" not in t["properties"] for t in tools.values())
         assert "See [[Hidden]]" in (await user.call_tool_mcp("get_note", {"path": "Open"})).content[0].text
         assert (await user.read_resource("obsidian://note/Open.md"))[0].text == "See [[Hidden]]"
-        assert await refuse(user, "get_note", path="Hidden") == await refuse(user, "get_note", path="Missing")
-        with pytest.raises(Exception, match="resource|Resource"):
-            await user.read_resource("obsidian://note/Hidden.md")
-        page = await call(user, "get_note", path="Long", max_bytes=1024)
+        literal = await user.call_tool_mcp("get_note", {"path": "Looks"})
+        assert literal.content[0].text == literal_json and FORMAT not in (literal.meta or {})
+        spellings = ["Short"]
+        if not (path / "Folder" / "short.md").exists():
+            spellings.append("Folder/short")
+        for spelling in spellings:
+            result = await user.call_tool_mcp("get_note", {"path": spelling})
+            assert result.meta[FORMAT] == "note_page"
+            fallback_page = json.loads(result.content[0].text)
+            assert fallback_page["resolved_path"] == "Folder/Short.md" and fallback_page["content"] == "short"
+        hidden = await user.call_tool_mcp("get_note", {"path": "Hidden"})
+        assert hidden.is_error and hidden.meta[FORMAT] == "error"
+        assert hidden.content[0].text == await refuse(user, "get_note", path="Missing")
+        hidden_resource, = await user.read_resource("obsidian://note/Hidden.md")
+        missing_resource, = await user.read_resource("obsidian://note/Missing.md")
+        assert hidden_resource.meta[FORMAT] == missing_resource.meta[FORMAT] == "error"
+        assert hidden_resource.text == missing_resource.text
+        resource_page, = await user.read_resource("obsidian://note/Long.md")
+        assert resource_page.meta[FORMAT] == "note_page"
+        assert json.loads(resource_page.text)["next_cursor"]
+        result = await user.call_tool_mcp("get_note", {"path": "Long", "max_bytes": 1024})
+        assert result.meta[FORMAT] == "note_page"
+        assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 1024
+        page = json.loads(result.content[0].text)
         assert "vault" not in page and page["next_cursor"]
         long.write_text("#private\n" + long.read_text())
         blocked = await refuse(user, "get_note", path="Long.md", cursor=page["next_cursor"])
@@ -118,11 +145,15 @@ async def test_legacy_read_write_and_ranked_search(tmp_path):
     (root / "Open.md").write_text("apple public")
     (root / "Private.md").write_text("apple classified #private")
     (root / "Malformed.md").write_bytes(b"apple\xff")
-    async with legacy(root, provider=Provider()) as user:
+    async with legacy(root, provider=Provider(), max_read_response_bytes=1024) as user:
         for mode in ("exact", "semantic", "hybrid"):
-            result = await call(user, "search", mode=mode, query="apple")
-            assert [hit["path"] for hit in result["hits"]] == ["Open.md"]
-            assert not result["partial"] and "vault" not in str(result)
+            result = await _search(user, mode, query="apple", budget=1024, top_k=1)
+            assert result.startswith(f"Found 1 results ({mode}):") and "apple public" in result
+            assert all(value not in result for value in ("Private.md", "Malformed.md", "Truncated", "Partial", "vault"))
+            locator, = _locators(result)
+            assert locator["path"] == "Open.md"
+            kind = "match" if mode == "exact" else "source"
+            assert (await _open(user, locator, kind)).startswith(b"apple")
         assert await call(user, "vault_index_status") == {"search": "ready"}
         await refuse(user, "vault_reindex", path="Private.md")
         await refuse(user, "create_note", path="New", content="new #private")
@@ -131,6 +162,9 @@ async def test_legacy_read_write_and_ranked_search(tmp_path):
         await call(user, "create_note", path="New", content="ordinary")
         await call(user, "edit_note", path="New", old_string="ordinary", new_string="revised")
         assert (root / "New.md").read_text() == "revised"
+        (root / "Open.md").write_text("apple\n" * 21)
+        result = await _search(user, "exact", query="apple", budget=1024)
+        assert "Truncated: true" in result and "find_in_note" in result and "Line 21:" not in result
 
 
 @pytest.mark.asyncio
@@ -170,6 +204,7 @@ async def test_shared_index_and_diagnostics_follow_live_classifications(setup):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(platform.system() != "Linux", reason="Linux split storage")
 async def test_single_vault_privacy_preserves_split_ownership_and_hidden_maintenance(tmp_path):
     root = tmp_path / "vault"
     root.mkdir()

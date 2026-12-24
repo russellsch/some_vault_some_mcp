@@ -12,18 +12,19 @@ from urllib.parse import quote
 
 from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware
-from fastmcp.resources import ResourceResult
+from fastmcp.resources import ResourceContent, ResourceResult
 from fastmcp.tools import ToolResult
 
 from .config import apply_override
-from .core.note_source import EditError, json_text, response_overhead, wire_size
-from .editing_tools import NoteArguments, _bound_sdk, _OptionalText
+from .core.note_source import FORMAT, EditError, json_text, response_overhead, wire_size
+from .editing_tools import NoteArguments, _bound_sdk, _OptionalText, _result
 from .server import build_server
 from .shared_policy import _REQUIREMENTS
 from .shared_tools import SPLITS, execute
 from .shared_view import View
 
 log = logging.getLogger(__name__)
+_MIXED_READERS = {"get_note", "get_daily_note"}
 
 
 class Gateway:
@@ -150,11 +151,9 @@ class Gateway:
         if name == "search":
             from .shared_search import search
             with ctx.guard():
-                result = await search([ctx], args, wildcard=False)
-            if self.legacy:
-                result.pop("vault", None)
-                for hit in result.get("hits", []):
-                    hit.pop("vault", None)
+                result = await search([ctx], args, wildcard=False, legacy_text=self.legacy)
+            if self.legacy and isinstance(result, dict):
+                return result["message"]
             return result
         scope = (name, resolved, ctx.activation)
         if args.get("cursor") is not None:
@@ -183,7 +182,8 @@ class Gateway:
     async def result(self, name, args, uri=None):
         try:
             data = await self.run(name, args, uri)
-            if wire_size(data if isinstance(data, str) else json_text(data), uri=uri) > self.budget:
+            marker = data["kind"] if self.legacy and name in _MIXED_READERS and isinstance(data, dict) else None
+            if wire_size(data if isinstance(data, str) else json_text(data), marker, uri) > self.budget:
                 raise ValueError("LIMIT_EXCEEDED")
             return data
         except EditError as exc:
@@ -262,6 +262,8 @@ def build_shared_server(service, identity):
     def register(key, alias, description, annotations, original):
         async def call(**params):
             data = await gateway.result(key, params)
+            if legacy and key in _MIXED_READERS:
+                return _result(data, gateway.budget, mixed=True)
             if isinstance(data, str):
                 return ToolResult(content=data)
             return ToolResult(content=json_text(data), is_error=data.get("kind") == "error")
@@ -290,6 +292,8 @@ def build_shared_server(service, identity):
             data = await gateway.result(key, params, uri)
             if isinstance(data, str):
                 return ResourceResult(data)
+            if legacy and key in _MIXED_READERS:
+                return ResourceResult([ResourceContent(json_text(data), meta={FORMAT: data["kind"]})])
             if data.get("kind") == "error":
                 raise ValueError("Resource unavailable")
             return ResourceResult(json_text(data))

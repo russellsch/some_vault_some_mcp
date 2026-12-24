@@ -245,7 +245,7 @@ def _serve_legacy(args, config) -> None:
             # A compatible published generation remains usable when a staged
             # rebuild fails. Keep search available in degraded mode; only fail
             # closed when there is no valid table to serve.
-            if not has_compatible_index(config.db_path, provider):
+            if not has_compatible_index(config.db_path, provider, shared=bool(config.excluded_tags)):
                 gate.set_failed(str(e))
             else:
                 gate.set_ready()

@@ -47,14 +47,17 @@ def note_page(ctx, name, args, uri):
         return find_in_note(ctx.root, rel, snapshot=note, limits=ctx.limits, **args)
     parsed = parse_cursor(args.pop("cursor", None))
     clock = date = None
+    literal = True
     if mode == "daily":
         rel, date, clock = daily_target(ctx, args.get("date"), parsed[4] if parsed else None)
         args.pop("date", None)
     else:
         fallback = not parsed and not args.get("expected_revision") and args.get("start_byte") is None
-        rel = ctx.resolve(args.pop("path"), fallback=fallback and mode != "section")
+        path = args.pop("path")
+        rel = ctx.resolve(path, fallback=fallback and mode != "section")
+        literal = rel == ensure_md_extension(path)
     note = ctx.snapshot(rel)
-    if (ctx.legacy and mode in ("daily", "note") and not parsed
+    if (ctx.legacy and mode in ("daily", "note") and literal and not parsed
             and not any(args.get(k) is not None for k in ("expected_revision", "start_byte", "max_bytes"))):
         from .tools.read import _legacy_text
         try:
@@ -255,12 +258,15 @@ async def write_file(ctx, name, args):
     try:
         if name in ("edit_note", "patch_note"):
             if ctx.excluded_tags:
-                # A preview must use the very revision that passed classification.
+                # A section ordinal needs the caller's revision even when we pin the preview.
+                if args.get("section_id") is not None and args.get("expected_revision") is None:
+                    raise ValueError("INVALID_ARGUMENT")
                 expected = revision(before)
                 if args.get("expected_revision") not in (None, expected):
                     raise ValueError("STALE_REVISION")
                 args["expected_revision"] = expected
-            return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits)
+            return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits,
+                                             protected_tags=ctx.config.protected_tags)
         if name == "delete_note":
             if ctx.legacy:
                 check(target, before)

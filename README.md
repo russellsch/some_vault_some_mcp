@@ -214,6 +214,8 @@ Use `tags: [private]` in YAML frontmatter or `#private` in prose. Names are case
 
 A hidden note disappears from discovery, graph resolution, daily notes and search. Even blind append is refused. Readable text stays intact, so links and copied details in readable notes can still reveal information. Automatic link maintenance can rewrite targets in hidden notes. Agents cannot add, remove or change protected classifications, even if they can read the note. Make those changes outside MCP. When splitting an authorized note, the hub and every child inherit all its protected tags in frontmatter as needed.
 
+Single-vault clients keep their tool arguments and note and search formats. Enabling exclusions switches listings, graph results and write receipts to bounded JSON. Index status shows readiness only. The first indexed launch may rebuild an older index before ranked search becomes available.
+
 **The index and embedding provider can receive private note contents.** Choose a provider trusted with the whole vault. Keep the index outside the vault and restrict direct access to files, backups, credentials and other servers. Before changing protection, finish recovery with clients disconnected and check earlier split outputs individually. New exclusions do not retroactively propagate tags to siblings. Stop affected clients before rolling back to a server without tag filtering.
 
 ## Environment variables
