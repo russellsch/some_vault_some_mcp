@@ -155,7 +155,8 @@ class Gateway:
             if self.legacy and isinstance(result, dict):
                 return result["message"]
             return result
-        scope = (name, resolved, ctx.activation)
+        fallback = legacy_resource and name == "get_daily_note" and name not in ctx.names
+        scope = ("get_note" if fallback else name, resolved, ctx.activation)
         if args.get("cursor") is not None:
             args["cursor"] = self.restore(scope, args["cursor"])
         if name in SPLITS or name == "move_note":
@@ -220,8 +221,7 @@ def build_filtered_legacy(config, provider, gate, navigation_only):
     config = replace(config, vault_path=str(Path(config.vault_path).resolve()),
                      protected_tags=config.excluded_tags)
     if not navigation_only:
-        if config.db_path and Path(config.db_path).expanduser().resolve().is_relative_to(Path(config.vault_path)):
-            raise ValueError("Private indexes must be outside the vault")
+        config.db_path = config.private_index_path()
         if config.root_lock is None:
             recover_note_splits(config)
     runtime = Runtime(None, "local", config, provider, navigation_only)

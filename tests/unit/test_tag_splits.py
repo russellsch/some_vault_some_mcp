@@ -219,3 +219,23 @@ async def test_restart_uses_recorded_renderer_after_handoff(tmp_path, monkeypatc
         await mutate(after, "finalize_note_split", {"split_id": split_id.name})
     assert error.value.code == "NOT_FOUND"
     assert (split_id / "backup").read_bytes() == original
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_smaller_read_limit_hides_oversized_retained_source(tmp_path, legacy):
+    source = tmp_path / "A.md"
+    original = "".join(f"# Part {i}\n\n{'x' * 1200}\n\n" for i in range(4)).encode()
+    source.write_bytes(original)
+    owner = view(tmp_path, excluded=frozenset({"private"}), legacy=legacy)
+    args = {"path": source.name, "max_bytes": 1500}
+    plan = await mutate(owner, "plan_note_split", args)
+    receipt = await mutate(owner, "apply_note_split", apply_args(args, plan))
+    key = {"split_id": receipt["split_id"]}
+    owner.config.max_source_bytes = 2048
+    assert max(path.stat().st_size for path in tmp_path.glob("*.md")) < owner.config.max_source_bytes
+    assert (await mutate(owner, "get_note_split_status", {}))["splits"] == []
+    for tool in ("get_note_split_status", "undo_note_split", "finalize_note_split"):
+        with pytest.raises(EditError) as caught:
+            await mutate(owner, tool, key)
+        assert caught.value.code == "NOT_FOUND"
+    assert (tmp_path / ROOT / key["split_id"] / "backup").read_bytes() == original

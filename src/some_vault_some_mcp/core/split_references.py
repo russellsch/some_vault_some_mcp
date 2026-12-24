@@ -18,7 +18,7 @@ from markdown_it import MarkdownIt
 from markdown_it.rules_inline import backtick, image, link
 
 from ..models import CanvasData
-from .frontmatter import _normalize_frontmatter, frontmatter_boundary
+from .frontmatter import YAML_PARSE_ERRORS, _normalize_frontmatter, frontmatter_boundary
 from .note_source import EditError, body_offset, json_text, revision
 from .paths import redirected, EXCLUDED_DIRS, discoverable_note_path, strip_md_suffix
 
@@ -72,9 +72,7 @@ def metadata(raw, *, link_lines=None):
             data = {}
         if isinstance(data, dict):
             return start, data
-    # PyYAML's explicit scalar constructors can raise non-YAMLError exceptions.
-    except (EditError, ValueError, TypeError, yaml.YAMLError, RecursionError, OverflowError,
-            AttributeError, LookupError):
+    except (EditError, *YAML_PARSE_ERRORS):
         pass
     raise EditError("INVALID_FRONTMATTER", "Cannot verify bounded YAML frontmatter.")
 

@@ -21,6 +21,9 @@ MAX_FRONTMATTER_DEPTH = 32
 MAX_FRONTMATTER_NODES = 10_000
 MAX_FRONTMATTER_NORMALIZED_BYTES = MAX_FRONTMATTER_BYTES
 
+# Explicit PyYAML scalar constructors can also fail with ordinary Python errors.
+YAML_PARSE_ERRORS = (yaml.YAMLError, ValueError, TypeError, OverflowError, RecursionError, AttributeError, LookupError)
+
 # Round-trip YAML for the WRITE path only — preserves comments, key order, and
 # style. The read path (parse_frontmatter and its consumers) stays on PyYAML and
 # returns plain dicts; ruamel's CommentedMap must not leak out of this module.
@@ -180,13 +183,7 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
         metadata = _normalize_frontmatter(metadata)
         if not isinstance(metadata, dict):
             metadata = {}
-    except (
-        yaml.YAMLError,
-        ValueError,
-        OverflowError,
-        RecursionError,
-        _FrontmatterNormalizationError,
-    ):
+    except YAML_PARSE_ERRORS:
         metadata = {}
     return metadata, body
 

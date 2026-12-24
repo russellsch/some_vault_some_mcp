@@ -82,7 +82,10 @@ def serve(args) -> None:
         root = physical_root(config.vault_path)
         root_topology(root)
         if not args.navigation_only:
-            validate_layout(str(Path(config.db_path).expanduser().resolve()), [str(root)])
+            if config.excluded_tags:
+                config.db_path = config.private_index_path()
+            else:
+                validate_layout(str(Path(config.db_path).expanduser().resolve()), [str(root)])
         lock = RootLock(root, shared=False, configured=config.vault_path)
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Vault unavailable: {exc}") from None
@@ -146,6 +149,11 @@ def _serve_legacy(args, config) -> None:
         _run_legacy_transport(config, build_server(config, None, navigation_only=True))
         return
 
+    if config.excluded_tags:
+        try:
+            config.db_path = config.private_index_path()
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise SystemExit(str(exc)) from None
     logger.info(f"LanceDB path: {config.db_path}")
     logger.info(f"Transport: {config.transport}")
 

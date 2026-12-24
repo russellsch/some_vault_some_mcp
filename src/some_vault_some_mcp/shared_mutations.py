@@ -92,6 +92,8 @@ def _journal_visible(ctx, owner, data, tx):
         return True
     if tx is None:
         return False
+    if any(record["size"] > ctx.config.max_source_bytes for record in tx.files.values()):
+        return False
     protected = ctx.config.protected_tags
     with suppress(EditError, OSError, ValueError):
         for index, path in enumerate(data["paths"]):

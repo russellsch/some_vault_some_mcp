@@ -64,6 +64,18 @@ class VaultMcpConfig:
     excluded_tags: frozenset[str] = frozenset()
     protected_tags: frozenset[str] = frozenset()
 
+    def private_index_path(self) -> str:
+        from urllib.parse import urlsplit
+
+        # LanceDB accepts URIs, but generation manifests use local filesystem paths.
+        raw = Path(self.db_path)
+        if not self.db_path or (not raw.drive and urlsplit(str(self.db_path)).scheme):
+            raise ValueError("Set LANCE_DB_PATH to a local filesystem path outside the vault")
+        path = raw.expanduser().resolve()
+        if path.is_relative_to(Path(self.vault_path).resolve()):
+            raise ValueError("Set LANCE_DB_PATH outside the vault when VAULT_EXCLUDED_TAGS is enabled")
+        return str(path)
+
     def __post_init__(self):
         for name, ceiling in (("split_scan_max_file_bytes", 64 * 1024**2),
                               ("split_scan_max_total_bytes", 4 * 1024**3),
