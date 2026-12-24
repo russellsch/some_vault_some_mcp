@@ -17,9 +17,18 @@
 4. Wait for the PR checks. Merge the release PR when ready to publish. Keep the branch name and limit the diff to `pyproject.toml` and `uv.lock`.
 5. Follow [Main CI and release](https://github.com/russellsch/some_vault_some_mcp/actions/workflows/publish.yml) for that merge. Verify the [PyPI files](https://pypi.org/project/some-vault-some-mcp/#files) and [GitHub release](https://github.com/russellsch/some_vault_some_mcp/releases).
 
-The release workflow runs CI on every push to `main`. Publication requires a version increase from a matching merged PR in this repository. Direct version edits fail the check. A later merge can advance `main` while the tested release commit stays fixed.
+## When CI runs
 
-CI builds a source archive and wheel once per run and tests the installed wheel across platforms. After all required checks pass, the workflow tags that exact commit. A separate job publishes the tested files via PyPI Trusted Publishing. The last job verifies both PyPI hashes and publishes the GitHub release. GitHub generates final notes from merged PRs since the previous tag, so the preview can change.
+| Change | Checks |
+| --- | --- |
+| Feature PR | Build distributions and run the full test matrix. |
+| Ordinary merge to `main` | Skip CI. Changes to `pyproject.toml` still trigger a version check. |
+| Release PR | Validate the version bump, PyPI availability and lockfile, then build both distributions. |
+| Release merge to `main` | Verify the merged PR, build distributions and run the full test matrix before tagging and publishing. |
+
+Only a matching release PR in this repository can change the version. A later merge can advance `main` while the tested release commit stays fixed.
+
+On the release merge, CI builds a source archive and wheel once and tests the installed wheel across platforms. After all required checks pass, the workflow tags that exact commit. A separate job publishes the tested files via PyPI Trusted Publishing. The last job verifies both PyPI hashes and publishes the GitHub release. GitHub generates final notes from merged PRs since the previous tag, so the preview can change.
 
 ## Recovery
 
