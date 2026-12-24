@@ -16,6 +16,8 @@ jobs:
     needs: ci
     if: needs.ci.outputs.tag != ''
     runs-on: ubuntu-latest
+    outputs:
+      checked: ${{ steps.preflight.outputs.attempt }}
     permissions:
       contents: write
     steps:
@@ -26,11 +28,13 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Verify distributions and tag the tested merge
+        id: preflight
         env:
           TAG: ${{ needs.ci.outputs.tag }}
         run: |
           python3 scripts/verify_release.py "$TAG" partial
           bash scripts/release_tag.sh "$TAG" "$GITHUB_SHA"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   publish:
     needs: [ci, tag]
@@ -44,6 +48,11 @@ jobs:
           artifact-ids: ${{ needs.ci.outputs.artifact }}
           merge-multiple: true
           path: dist
+      - name: Require fresh tag and distribution checks on retries
+        if: needs.tag.outputs.checked != github.run_attempt
+        run: |
+          echo "::error::Re-run the tag job and its dependents to recheck the release before upload."
+          exit 1
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           # Retries may find one file already uploaded. Check digests before and after.

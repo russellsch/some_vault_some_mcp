@@ -23,9 +23,10 @@ CI builds a source archive and wheel once per run and tests the installed wheel 
 ## Recovery
 
 - If PR creation fails after pushing the branch, open the PR from that branch. Do not bump again.
-- If the merged run fails, inspect the failed step and use **Re-run failed jobs** on the original run. This preserves the commit and reuses existing build artifacts when available.
+- If CI fails before tagging, inspect the failure and use **Re-run failed jobs** on the original run.
 - The workflow accepts an existing tag only at the same commit. Never move a conflicting tag. Investigate it before proceeding.
-- If PyPI has only one file, retry the original publish job. Existing files must match the tested hashes. If both files are present and only the GitHub release failed, retry the failed release job.
+- For a tag or PyPI failure, **re-run the `tag` job** on the original run. Its dependent jobs run again using the tested distributions. This rechecks the tag and any existing PyPI files even after a partial upload. Retrying only `publish` stops before uploading.
+- If both files are present and only the GitHub release failed, retry the `release` job.
 - Stop on mismatched digests or missing original artifacts after a partial upload. Never replace published files. If the package needs a correction, prepare a new version.
 
 ## Qualification

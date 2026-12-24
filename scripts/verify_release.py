@@ -44,6 +44,14 @@ def release_head(event, repo, sha):
     return merged[0]["head"]
 
 
+def check_lock(base, version):
+    expected = tomllib.loads(subprocess.check_output(["git", "show", f"{base}:uv.lock"], text=True))
+    project, = [pkg for pkg in expected["package"] if pkg["name"] == PACKAGE]
+    project["version"] = version
+    if tomllib.loads(Path("uv.lock").read_text()) != expected:
+        raise SystemExit("Release PR must not change locked dependencies")
+
+
 def check():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     repo, sha = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
@@ -58,6 +66,7 @@ def check():
     tag = candidate(before, after, changed, head, repo)
     if not tag:
         return
+    check_lock(base, version)
     if "pull_request" in event and published(version):
         raise SystemExit(f"{tag} already exists on PyPI")
     print(f"tag={tag}")

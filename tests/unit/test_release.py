@@ -178,33 +178,41 @@ esac
     monkeypatch.setattr(release, "published", lambda version: {"wheel": "exists"})
     with pytest.raises(SystemExit, match="already exists"):
         release.check()
+    lock = Path("uv.lock")
+    original = lock.read_text()
+    lock.write_text(original + '\n[[package]]\nname = "other"\nversion = "1.0"\n')
+    with pytest.raises(SystemExit, match="locked dependencies"):
+        release.check()
+    lock.write_text(original)
     event.write_text(json.dumps({"before": base}))
     monkeypatch.setattr(release, "release_head", lambda *args: HEAD)
     release.check()
     assert capsys.readouterr().out == "tag=v2.1.0\nprevious=v2.0.0\n"
 
 
-@pytest.mark.parametrize("mode", ["new", "annotated", "wrong", "missing"])
+@pytest.mark.parametrize("mode", ["new", "local", "annotated", "both", "wrong", "wrong_local", "missing"])
 def test_tag_exact_commit_after_main_advances(repository, mode):
     git = repository
     sha = git("rev-parse", "main")
     git("commit", "--allow-empty", "-m", "later")
     git("push", "origin", "main")
-    if mode in {"annotated", "wrong"}:
+    if mode in {"annotated", "both", "wrong"}:
         git("tag", "-m", "existing", "v2.1.0", "HEAD" if mode == "wrong" else sha)
         git("push", "origin", "refs/tags/v2.1.0")
         git("tag", "-d", "v2.1.0")
+    if mode in {"both", "local", "wrong_local"}:
+        git("tag", "v2.1.0", "HEAD" if mode == "wrong_local" else sha)
     ref = "refs/tags/v2.1.0"
     remote = git("ls-remote", "origin", ref)
     cmd = ["bash", str(SCRIPTS / "release_tag.sh"), "v2.1.0", sha]
     if mode == "missing":
         cmd.append("verify")
     result = subprocess.run(cmd)
-    if mode in {"wrong", "missing"}:
+    if mode in {"wrong", "wrong_local", "missing"}:
         assert result.returncode != 0
     else:
         assert result.returncode == 0
         subprocess.run(cmd + ["verify"], check=True)
         assert git("rev-parse", "FETCH_HEAD^{commit}") == sha
-    if mode != "new":
+    if mode not in {"new", "local"}:
         assert git("ls-remote", "origin", ref) == remote
