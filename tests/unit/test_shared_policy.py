@@ -85,6 +85,15 @@ def test_policy_and_operator_explain_agree(settings, monkeypatch, capsys):
     assert not Path(policy.index_root).exists()
 
 
+@pytest.mark.parametrize("key", ["allow", "deny"])
+@pytest.mark.parametrize("name", ["delete", "permanent_delete"])
+def test_obsolete_delete_actions_fail_validation(settings, key, name):
+    data, _ = settings
+    data["profiles"]["researcher"]["work"].append({"folder": "/", key: [name]})
+    with pytest.raises(ValueError, match="Unknown or invalid access action"):
+        configured(settings)
+
+
 def test_tool_scope_requires_matching_actions_on_the_same_file(settings):
     data, _ = settings
     data["identities"]["bot"]["access"] = {"personal": [
@@ -300,8 +309,8 @@ def test_split_scope_checks_generated_sibling_permissions_and_undo(settings):
     assert policy.permits_tool("researcher", "work", "apply_note_split")
     assert not policy.permits_tool("researcher", "work", "undo_note_split")
 
-    source["allow"].append("delete")
-    child["allow"].append("delete")
+    source["allow"].append("delete_soft")
+    child["allow"].append("delete_soft")
     data["vaults"]["work"]["features"]["splitting"] = False
     policy = configured(settings)
     assert not policy.permits_tool("researcher", "work", "plan_note_split")

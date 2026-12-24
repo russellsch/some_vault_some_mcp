@@ -37,7 +37,7 @@ def setup(tmp_path, monkeypatch):
         vaults={"work": {"path": str(work)}, "other": {"path": str(other), "features": {"canvas": False}}},
         identities={
             "user": dict(token_env="USER_TOKEN", access={
-                "work": [{"folder": "/", "allow": ["read", "edit", "create", "append", "delete"]},
+                "work": [{"folder": "/", "allow": ["read", "edit", "create", "append", "delete_soft"]},
                          {"note": "Name.md", "deny": ["read"], "allow": ["discover"]},
                          {"note": "Hidden.md", "deny": ["*"]}],
                 "other": [{"folder": "/", "allow": ["read"]}],
@@ -68,10 +68,10 @@ async def test_shared_delete_requires_path_scoped_permanent_permission(setup):
     work, _, data, start = setup
     rules = data["identities"]["user"]["access"]["work"]
     rules.extend([
-        {"folder": "Folder/", "allow": ["permanent_delete"]},
-        {"note": "Folder/Soft.md", "deny": ["permanent_delete"]},
-        {"note": "Folder/Keep.md", "deny": ["delete"]},
-        {"note": "Name.md", "allow": ["permanent_delete"]},
+        {"folder": "Folder/", "allow": ["delete_hard"]},
+        {"note": "Folder/Soft.md", "deny": ["delete_hard"]},
+        {"note": "Folder/Keep.md", "deny": ["delete_soft"]},
+        {"note": "Name.md", "allow": ["delete_hard"]},
     ])
     for note in ("Hard", "Soft", "Keep"):
         (work / "Folder" / f"{note}.md").write_text(note)
@@ -80,7 +80,8 @@ async def test_shared_delete_requires_path_scoped_permanent_permission(setup):
         async with (Client(build_shared_server(service, "user")) as user,
                     Client(build_shared_server(service, "viewer")) as viewer):
             tools = {tool.name: tool for tool in await user.list_tools()}
-            assert "permanent_delete" in tools["delete_note"].description
+            assert "delete_soft" in tools["delete_note"].description
+            assert "delete_hard" in tools["delete_note"].description
             assert "delete_note" not in {tool.name for tool in await viewer.list_tools()}
             for path in ("Inbox", "Folder/Soft", "Folder/Keep", "Name", "Hidden"):
                 note = work / f"{path}.md"
@@ -105,7 +106,7 @@ async def test_shared_delete_requires_path_scoped_permanent_permission(setup):
 async def test_shared_delete_with_trash_disabled(setup, grant):
     work, _, data, start = setup
     if grant:
-        data["identities"]["user"]["access"]["work"].append({"note": "Inbox.md", "allow": ["permanent_delete"]})
+        data["identities"]["user"]["access"]["work"].append({"note": "Inbox.md", "allow": ["delete_hard"]})
     note = work / "Inbox.md"
     with start(soft_delete_is_permanent=True) as service:
         async with Client(build_shared_server(service, "user")) as user:

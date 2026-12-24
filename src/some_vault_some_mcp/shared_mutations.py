@@ -130,7 +130,7 @@ async def _split(ctx, name, args):
                 lambda: build_plan(ctx.config, source, target, shared=not legacy, excluded=excluded))
             _split_children(ctx, plan)
             undo = ("undo_note_split" in ctx.names and
-                    all("delete" in ctx.actions(child) for child in plan.children))
+                    all("delete_soft" in ctx.actions(child) for child in plan.children))
             public, _ = _review(ctx, plan)
             return plan_page(public, args.get("cursor"), ctx.budget, handle=_plan_handle(ctx, public),
                              undo_available=undo, shared=not legacy)
@@ -172,7 +172,7 @@ async def _split(ctx, name, args):
             ctx.path(path, prospective=True, managed=True)
         ctx.require(paths[0], "read", "edit")
         for child in paths[1:]:
-            ctx.require(child, "read", "delete" if action == "undo" else "edit")
+            ctx.require(child, "read", "delete_soft" if action == "undo" else "edit")
         _split_boundary(ctx, paths)
         receipt = {"kind": "note_split_receipt", "split_id": split_id,
                    "state": "UNDONE" if action == "undo" else "FINALIZED"}

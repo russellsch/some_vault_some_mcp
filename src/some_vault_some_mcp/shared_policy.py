@@ -19,7 +19,7 @@ from .core.privacy import normalize_tag
 
 ADMIN_ACTIONS = frozenset({"operator", "diagnostics", "reindex"})
 ACTIONS = ADMIN_ACTIONS | {
-    "discover", "read", "create", "edit", "append", "move", "delete", "permanent_delete", "share",
+    "discover", "read", "create", "edit", "append", "move", "delete_soft", "delete_hard", "share",
 }
 FEATURES = frozenset({"canvas", "daily_notes", "graph", "editing", "splitting", "semantic_search"})
 _ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\Z")
@@ -34,7 +34,7 @@ _TOOL_GROUPS = (
     ("", ".md", "append", "append_to_note"),
     ("", ".md", "read edit", "prepend_to_note update_frontmatter"),
     ("", ".md", "read move", "move_note"),
-    ("", ".md", "read delete", "delete_note"),
+    ("", ".md", "read delete_soft", "delete_note"),
     ("editing", ".md", "read edit", "edit_note patch_note"),
     ("splitting", ".md", "read edit", "plan_note_split apply_note_split"),
     ("", ".md", "read", "get_note_split_status"),
@@ -312,7 +312,7 @@ class Policy:
             return False
         feature, extension, required = requirement
         if canonical_name == "delete_note" and trash_disabled:
-            required |= {"permanent_delete"}
+            required |= {"delete_hard"}
         if feature and not self.vaults[vault_id].features[feature]:
             return False
         if canonical_name == "apply_note_split" and "get_note_split_status" in self.disabled_tools:
@@ -323,7 +323,7 @@ class Policy:
             return self._permits_mutation(identity_id, vault_id, required, move=True)
         if feature == "splitting" or canonical_name in {"undo_note_split", "finalize_note_split"}:
             if canonical_name == "undo_note_split":
-                required |= {"delete"}
+                required |= {"delete_soft"}
             if feature == "splitting":
                 required |= {"create"}
             return self._permits_mutation(identity_id, vault_id, required, move=False)

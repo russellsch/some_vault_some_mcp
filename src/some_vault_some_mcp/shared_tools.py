@@ -243,9 +243,9 @@ async def write_file(ctx, name, args):
     deleting = name == "delete_note"
     permanent = deleting and args.get("permanent", False)
     required = (("create",) if creating else ("append",) if name == "append_to_note"
-                else ("read", "delete") if deleting else ("read", "edit"))
+                else ("read", "delete_soft") if deleting else ("read", "edit"))
     if permanent:
-        required += ("permanent_delete",)
+        required += ("delete_hard",)
     ctx.require(rel, *required)
     managed = not creating and not deleting
     target = ctx.path(rel, prospective=creating, managed=managed)

@@ -103,7 +103,7 @@ async def test_shared_privacy_overrides_path_permissions_and_blind_append(setup)
     work, _, data, start = setup
     for name in ("user", "bot"):
         data["identities"][name]["privacy"] = {"excluded_tags": ["private"]}
-    data["identities"]["user"]["access"]["work"].append({"note": "Inbox.md", "allow": ["permanent_delete"]})
+    data["identities"]["user"]["access"]["work"].append({"note": "Inbox.md", "allow": ["delete_hard"]})
     data["identities"]["local"] = {"token_env": "LOCAL", "access": {
         "work": [{"folder": "/", "allow": ["read", "edit", "create", "append"]}]}}
     private = work / "Inbox.md"
