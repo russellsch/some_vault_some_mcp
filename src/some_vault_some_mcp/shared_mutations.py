@@ -5,18 +5,18 @@ import json
 import os
 import posixpath
 import secrets
-import stat
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 
 from anyio import to_thread
 
-from .core.atomic_write import ensure_parents
+from .core.atomic_write import ensure_parents, write_root
 from .core.exclusive_move import _has_exact_leaf
 from .core.note_source import EditError, fits, json_text, revision
 from .core.note_split import build_plan, check_split_path, plan_page
 from .core.paths import EXCLUDED_DIRS, check_blocked_suffixes, ensure_md_extension
+from .core.privacy import classify, hidden, require_unchanged
 from .core.split_references import _walk
 from .core.split_storage import ROOT, Storage, confined, identity, require
 from .core.storage_identity import root_witness
@@ -33,10 +33,14 @@ _MOVE_DONE = f"{ROOT}/.done-move"
 
 
 def _handle(ctx, value):
-    return hmac.digest(_HANDLE_KEY, json_text([ctx.vault, ctx.identity, getattr(ctx, "activation", None), value]).encode(), "sha256").hex()[:40]
+    scope = [ctx.config.vault_path, ctx.vault, ctx.identity, getattr(ctx, "activation", None),
+             sorted(ctx.config.protected_tags), sorted(getattr(ctx, "excluded_tags", ())), value]
+    return hmac.digest(_HANDLE_KEY, json_text(scope).encode(), "sha256").hex()[:40]
 
 
 def _split_boundary(ctx, paths):
+    if ctx.config.shared_vault is None:
+        return
     for identity_id in ctx.policy.identities:
         source = ctx.policy.actions(identity_id, ctx.vault, paths[0])
         if any(ctx.policy.action_bounds(identity_id, ctx.vault, path) != (source, source) for path in paths):
@@ -53,14 +57,23 @@ def _split_children(ctx, plan):
 def _review(ctx, plan):
     findings = []
     private_blocker = "SCAN_INCOMPLETE" in plan.blockers
+
+    def visible(path):
+        return (path and path not in plan.hidden_paths
+                and not any(part.lower() in EXCLUDED_DIRS for part in path.split("/")) and ctx.visible(path))
+
     for finding in plan.findings:
-        path = finding.get("path")
-        if path and not any(part.lower() in EXCLUDED_DIRS for part in path.split("/")) and ctx.visible(path):
-            findings.append(finding)
+        if visible(finding.get("path")) and all(visible(path) for path in finding.get("_candidates", ())):
+            findings.append({key: value for key, value in finding.items() if key != "_candidates"})
         elif finding["code"]:
             private_blocker = True
     blockers = ["SPLIT_REFUSED"] if private_blocker else plan.blockers
-    return replace(plan, findings=findings, blockers=blockers)
+    return replace(plan, findings=findings, blockers=blockers), private_blocker
+
+
+def _plan_handle(ctx, plan):
+    manifest = {key: value for key, value in plan.manifest.items() if key not in {"scan_digest", "blockers"}}
+    return _handle(ctx, ["plan", manifest, plan.blockers, plan.findings])
 
 
 def _source(ctx, path):
@@ -71,53 +84,84 @@ def _source(ctx, path):
     return resolved
 
 
-def _owned_journals(ctx):
-    owner = [ctx.vault, ctx.identity]
-    journals, _ = inspect_journals(
-        ctx.config, visible=lambda data: data.get("owner") == owner and
-        all("read" in ctx.actions(path) for path in data["paths"]),
-    )
-    return journals
+def _journal_visible(ctx, owner, data, tx):
+    if data.get("owner") != owner or any("read" not in ctx.actions(path) for path in data["paths"]):
+        return False
+    excluded = getattr(ctx, "excluded_tags", frozenset())
+    if not excluded:
+        return True
+    if tx is None:
+        return False
+    protected = ctx.config.protected_tags
+    with suppress(EditError, OSError, ValueError):
+        for index, path in enumerate(data["paths"]):
+            if tx.s.stat(path) is None and data["state"] == "UNDONE" and index:
+                raw = tx.read(f"q{index}")
+            else:
+                ctx.path(path, managed=True)
+                _, raw = tx.s.read(path, ctx.config.max_source_bytes)
+            if hidden(classify(raw, protected), excluded):
+                return False
+        for key in ("backup", "original"):
+            if key in tx.files and hidden(classify(tx.read(key), protected), excluded):
+                return False
+        return True
+    return False
+
+
+def _owned_journals(ctx, owner):
+    return inspect_journals(ctx.config, visible=lambda data, tx: _journal_visible(ctx, owner, data, tx))[0]
 
 
 async def _split(ctx, name, args):
-    owner = [ctx.vault, ctx.identity]
+    legacy = ctx.config.shared_vault is None
+    owner = None if legacy else [ctx.vault, ctx.identity]
+    excluded = getattr(ctx, "excluded_tags", frozenset())
     scope = _handle(ctx, "status")
     if name in {"plan_note_split", "apply_note_split"}:
         source = _source(ctx, args["path"])
         target = args.get("max_bytes")
         if name == "plan_note_split":
-            plan = await to_thread.run_sync(lambda: build_plan(ctx.config, source, target, shared=True))
+            plan = await to_thread.run_sync(
+                lambda: build_plan(ctx.config, source, target, shared=not legacy, excluded=excluded))
             _split_children(ctx, plan)
             undo = ("undo_note_split" in ctx.names and
                     all("delete" in ctx.actions(child) for child in plan.children))
-            return plan_page(_review(ctx, plan), args.get("cursor"), ctx.budget,
-                             handle=_handle(ctx, plan.plan_id), undo_available=undo)
+            public, _ = _review(ctx, plan)
+            return plan_page(public, args.get("cursor"), ctx.budget, handle=_plan_handle(ctx, public),
+                             undo_available=undo, shared=not legacy)
+        if legacy and (not ctx.config.enable_note_split_apply or ctx.config.note_split_grammar != "basic-v1"):
+            raise EditError("DISABLED", "Split apply is disabled.")
         if "get_note_split_status" not in ctx.names:
             raise EditError("DISABLED", "Split status must be enabled before applying a split.")
 
         def authorize(plan, split_id):
             _split_children(ctx, plan)
-            handle = _handle(ctx, plan.plan_id)
+            public, private_blocker = _review(ctx, plan)
+            if excluded and private_blocker:
+                public.require_safe()
+            handle = _plan_handle(ctx, public)
             if handle == args["plan_id"] and plan.revision == args["expected_revision"]:
-                _review(ctx, plan).require_safe()
+                public.require_safe()
                 preflight_receipt(plan, split_id, ctx.budget, scope=scope)
             return handle
 
         return await _run(ctx.config, [source], apply, source, args["plan_id"],
-                          args["expected_revision"], target, owner, authorize)
+                          args["expected_revision"], target, owner, authorize, excluded)
 
     split_id = args.get("split_id")
     if split_id is not None and not ID.fullmatch(split_id):
         raise EditError("NOT_FOUND", "Split journal not found.")
-    journals = await to_thread.run_sync(_owned_journals, ctx)
+    journals = await to_thread.run_sync(_owned_journals, ctx, owner)
     if name == "get_note_split_status":
         return status_page(journals, split_id, args.get("cursor"), ctx.budget, scope=scope)
     if split_id not in journals:
         raise EditError("NOT_FOUND", "Split journal not found.")
     action = "undo" if name == "undo_note_split" else "finalize"
 
-    def authorize(data):
+    def authorize(data, tx):
+        if not _journal_visible(ctx, owner, data, tx):
+            raise EditError("NOT_FOUND", "Split journal not found.")
         paths = data["paths"]
         for path in paths:
             ctx.path(path, prospective=True, managed=True)
@@ -273,24 +317,29 @@ class _MoveJournal:
             self.s.create(f"{_MOVE}/next", raw)
             self.s.move(f"{_MOVE}/next", f"{_MOVE}/journal", replace_journal=True)
 
-    def _matches_at(self, parent, leaf, record):
+    def _matched_at(self, parent, leaf, record):
         if record is None:
-            return False
+            return None
         info = self.s.stat_at(parent, leaf)
         if not info or info.st_nlink != 1 or identity(info) != record["inode"]:
-            return False
+            return None
         info, raw = self.s.read_at(parent, leaf, record["size"], allow_resize=True)
-        return raw is not None and info.st_nlink == 1 and {
+        if raw is not None and info.st_nlink == 1 and {
             **_image(info, raw), "metadata": self.s.metadata_at(parent, leaf)
-        } == record
+        } == record:
+            return raw
+        return None
+
+    def _matched_bytes(self, path, record):
+        with self.s.parent(path) as (parent, leaf):
+            return self._matched_at(parent, leaf, record)
 
     def _matches(self, path, record):
-        with self.s.parent(path) as (parent, leaf):
-            return self._matches_at(parent, leaf, record)
+        return self._matched_bytes(path, record) is not None
 
     def _verify(self, record):
         def verify(parent, leaf):
-            require(self._matches_at(parent, leaf, record))
+            require(self._matched_at(parent, leaf, record) is not None)
         return verify
 
     def _sync(self, *paths):
@@ -310,9 +359,12 @@ class _MoveJournal:
         if not witness:
             raise EditError("UNSUPPORTED_FILESYSTEM", "Safe move recovery is unavailable.")
         self.s.check_root()
-        info, raw = self.s.read(old, config.split_scan_max_file_bytes, sync=True)
+        protected = config.protected_tags
+        info, source_raw = self.s.read(old, config.split_scan_max_file_bytes, sync=True)
         require(info.st_nlink == 1 and bool(info.st_ino))
-        source_image = _image(info, raw)
+        if authorize:
+            authorize(source_raw)
+        source_image = _image(info, source_raw)
         original = {**source_image, "metadata": self.s.metadata(old)}
         rewrites, images = {}, {}
         root = Path(config.vault_path)
@@ -338,8 +390,12 @@ class _MoveJournal:
             rewrites = _plan_links(config.vault_path, scanned, old, new, failed, [])
             require(not failed)
 
+        if protected:
+            require_unchanged(source_raw, rewrites.get(old, source_raw), protected)
         repairs = []
-        for path in rewrites:
+        for path, rewritten in rewrites.items():
+            if protected and path != old:
+                require_unchanged(scanned[path].raw, rewritten, protected)
             repair_path = new if path == old else path
             _check_move_path(repair_path)
             image, links = images[path]
@@ -379,7 +435,7 @@ class _MoveJournal:
                 path = old if step["path"] == new else step["path"]
                 require(self._matches(path, step["before"]))
         if authorize:
-            authorize()
+            authorize(source_raw)
         require(self._exact(old) and not self._exact(new))
         verify = self._verify(original)
         if case_only:
@@ -398,6 +454,15 @@ class _MoveJournal:
         old, new, temporary = self._exact(source), self._exact(dest), self._exact(tmp)
         require(sum((old, new, temporary)) == 1 and (not temporary or self.data["case_only"]))
         stages = [(f"{_MOVE}/repair-{i}", step) for i, step in enumerate(repairs)]
+        protected = self.config.protected_tags
+
+        def verify_repair(parent, leaf, step):
+            require(self._matches(dest, original))
+            before = self._matched_bytes(step["path"], step["before"])
+            after = self._matched_at(parent, leaf, step["after"])
+            require(before is not None and after is not None)
+            require_unchanged(before, after, protected)
+
         if old or temporary:
             current_source = tmp if temporary else source
             require(self._matches(current_source, original))
@@ -412,8 +477,9 @@ class _MoveJournal:
             require(original_at_destination or last is not None and self._matches(dest, last["after"]))
             for stage, step in stages:
                 if self.s.stat(stage):
-                    require(original_at_destination and self._matches(stage, step["after"]) and
-                            self._matches(step["path"], step["before"]))
+                    require(original_at_destination)
+                    with self.s.parent(stage) as (parent, leaf):
+                        verify_repair(parent, leaf, step)
                 else:
                     require(self._matches(step["path"], step["after"]))
         expected_entries = {"journal", *(posixpath.basename(stage) for stage, _ in stages)}
@@ -430,11 +496,8 @@ class _MoveJournal:
                 if old:
                     self.s.remove(stage, verify_source=verify)
                 else:
-                    def verify_repair(parent, leaf):
-                        verify(parent, leaf)
-                        require(self._matches(dest, original) and self._matches(path, step["before"]))
-
-                    self.s.move(stage, path, replace_journal=True, verify_source=verify_repair)
+                    self.s.move(stage, path, replace_journal=True,
+                                verify_source=lambda parent, leaf: verify_repair(parent, leaf, step))
                     require(self._matches(path, step["after"]))
             elif not old:
                 require(self._matches(path, step["after"]))
@@ -501,6 +564,8 @@ def _recover_move(config, vault=None):
 
 async def _move(ctx, old_path, new_path, update_links=True):
     config = ctx.config
+    if ctx.config.shared_vault is None:
+        return await _legacy_move(ctx, old_path, new_path, update_links)
     check_blocked_suffixes(new_path, config.blocked_path_suffixes)
     requested_old, requested_new = ensure_md_extension(old_path), ensure_md_extension(new_path)
     _check_move_path(requested_old, config)
@@ -508,18 +573,28 @@ async def _move(ctx, old_path, new_path, update_links=True):
     ctx.require(requested_old, "read", "move")
     ctx.require(requested_new, "create")
     source = ctx.path(requested_old)
+    if getattr(ctx, "excluded_tags", ()):
+        # Check visibility before reporting prospective destination collisions.
+        ctx.read(requested_old)
     canonical = ctx.path(requested_new, prospective=True)
     dest = canonical.with_name(Path(requested_new).name)
     root = Path(config.vault_path)
     old, new = source.relative_to(root).as_posix(), dest.relative_to(root).as_posix()
 
-    def authorize():
+    protected = config.protected_tags
+
+    def authorize(raw):
         ctx.ensure_available()
+        tags = classify(raw, protected) if protected else frozenset()
+        if hidden(tags, getattr(ctx, "excluded_tags", frozenset())):
+            raise ValueError("NOT_FOUND")
         ctx.require(old, "read", "move")
         ctx.require(new, "create")
         if not update_links:
             ctx.require("/", "operator")
         for identity_id in ctx.policy.identities:
+            if protected and hidden(tags, ctx.policy.exclusions(identity_id, ctx.vault)):
+                continue
             before, _ = ctx.policy.action_bounds(identity_id, ctx.vault, old)
             _, after = ctx.policy.action_bounds(identity_id, ctx.vault, new)
             if ({"read", "discover"} & (after - before) or
@@ -530,7 +605,8 @@ async def _move(ctx, old_path, new_path, update_links=True):
         require(ctx.path(requested_new, prospective=True).relative_to(root).as_posix() ==
                 canonical.relative_to(root).as_posix())
 
-    authorize()
+    if not protected:
+        authorize(b"")
     if old == new:
         raise EditError("MOVE_REFUSED", "Choose a distinct destination.")
     case_only = False
@@ -548,10 +624,39 @@ async def _move(ctx, old_path, new_path, update_links=True):
     except (EditError, OSError, ValueError, KeyError, TypeError) as error:
         if _move_pending(config):
             _move_recovery_required()
-        if isinstance(error, EditError) and error.code in {"UNSUPPORTED_FILESYSTEM", "MOVE_RECOVERY_REQUIRED"}:
+        if isinstance(error, EditError) and error.code in {
+                "UNSUPPORTED_FILESYSTEM", "MOVE_RECOVERY_REQUIRED", "PRIVACY_REFUSED", "NOT_FOUND"}:
+            raise
+        if isinstance(error, ValueError) and str(error) == "NOT_FOUND":
             raise
         raise EditError("MOVE_REFUSED", "The move could not be completed safely.") from None
     return receipt
+
+
+async def _legacy_move(ctx, old_path, new_path, update_links):
+    from .tools.write import move_note
+
+    check_blocked_suffixes(new_path, ctx.config.blocked_path_suffixes, ctx.config.blocked_suffix_message)
+    receipt = {"moved": True, "maintenance_incomplete": True,
+               "warning": "Link maintenance is incomplete."}
+    if not fits(receipt, ctx.budget):
+        raise EditError("INVALID_PAGE_BUDGET", "Increase the response limit for move receipts.")
+    token = write_root.set(ctx.config)
+    try:
+        report = await move_note(ctx.config.vault_path, old_path, new_path, update_links, privacy=ctx)
+    except (EditError, OSError, ValueError) as error:
+        if isinstance(error, EditError) and error.code in {
+                "PRIVACY_REFUSED", "NOT_FOUND", "MOVE_RECOVERY_REQUIRED", "UNSUPPORTED_FILESYSTEM"}:
+            raise
+        if isinstance(error, FileNotFoundError) or isinstance(error, ValueError) and str(error) == "NOT_FOUND":
+            raise ValueError("NOT_FOUND") from None
+        raise EditError("MOVE_REFUSED", "The move could not be completed safely.") from None
+    finally:
+        write_root.reset(token)
+    if not report.pop("maintenance_incomplete"):
+        receipt = {"moved": True, "maintenance_incomplete": False}
+    detailed = {**receipt, **report}
+    return detailed if fits(detailed, ctx.budget) else receipt
 
 
 def _move_recovery_required():

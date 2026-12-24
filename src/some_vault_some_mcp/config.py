@@ -21,6 +21,7 @@ from pathlib import Path
 import yaml
 
 from .core.note_source import MAX_RESPONSE, MAX_SOURCE, NoteLimits
+from .core.privacy import normalize_tag
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,8 @@ class VaultMcpConfig:
     activation: str = field(default='', repr=False, compare=False)
     root_lock: object | None = field(default=None, repr=False, compare=False)
     root_identity: os.stat_result | None = field(default=None, repr=False, compare=False)
+    excluded_tags: frozenset[str] = frozenset()
+    protected_tags: frozenset[str] = frozenset()
 
     def __post_init__(self):
         for name, ceiling in (("split_scan_max_file_bytes", 64 * 1024**2),
@@ -172,6 +175,11 @@ def load_config() -> VaultMcpConfig:
     excluded_dirs = path_validation.get("excluded_dirs") or _normalize_dir_names(
         os.getenv("VAULT_EXCLUDED_DIRS", "")
     )
+    raw_tags = os.getenv("VAULT_EXCLUDED_TAGS", "").strip()
+    try:
+        excluded_tags = frozenset(normalize_tag(tag.strip()) for tag in raw_tags.split(",")) if raw_tags else frozenset()
+    except ValueError:
+        raise ValueError("VAULT_EXCLUDED_TAGS must contain comma-separated bare tag names.") from None
 
     limits = NoteLimits(
         _byte_setting("VAULT_MAX_READ_RESPONSE_BYTES", MAX_RESPONSE),
@@ -199,6 +207,8 @@ def load_config() -> VaultMcpConfig:
         blocked_path_suffixes=blocked,
         blocked_suffix_message=blocked_message,
         excluded_dirs=excluded_dirs,
+        excluded_tags=excluded_tags,
+        protected_tags=excluded_tags,
         enable_note_editing=os.getenv("VAULT_ENABLE_NOTE_EDITING", "").strip().lower() == "true",
     )
 

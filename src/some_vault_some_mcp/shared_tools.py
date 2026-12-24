@@ -13,7 +13,7 @@ from .core.canvas import find_edge, find_node, parse_canvas
 from .core.frontmatter import extract_all_tags, parse_frontmatter
 from .core.note_navigation import find_in_note
 from .core.note_pages import page, parse_cursor
-from .core.note_source import EditError, json_text, wire_size
+from .core.note_source import EditError, json_text, revision, wire_size
 from .core.paths import ensure_canvas_extension, ensure_md_extension
 from .core.text_pages import text_page
 from .tools import canvas, daily, edit, links, write
@@ -32,7 +32,8 @@ def daily_target(ctx, date=None, clock=None):
         daily.parse_date_str(date) if date else datetime.now())
     if clock and date and daily.parse_date_str(date).date() != captured.date():
         raise ValueError("INVALID_CURSOR")
-    config = daily._shared_daily_settings(ctx.root)
+    config = (daily._get_daily_note_config(ctx.root) if getattr(ctx, "legacy", False)
+              else daily._shared_daily_settings(ctx.root))
     path, formatted = daily._daily_path(config, captured)
     path_parts(path)
     return logical_path(path), formatted, f"{captured.year:04d}" + captured.strftime("%m%d%H%M%S")
@@ -53,10 +54,24 @@ def note_page(ctx, name, args, uri):
         fallback = not parsed and not args.get("expected_revision") and args.get("start_byte") is None
         rel = ctx.resolve(args.pop("path"), fallback=fallback and mode != "section")
     note = ctx.snapshot(rel)
+    if (ctx.legacy and mode in ("daily", "note") and not parsed
+            and not any(args.get(k) is not None for k in ("expected_revision", "start_byte", "max_bytes"))):
+        from .tools.read import _legacy_text
+        try:
+            text = _legacy_text(note, date, uri is not None)
+            if wire_size(text, uri=uri) <= ctx.budget:
+                return text
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            pass
+    if uri and mode == "daily" and "get_daily_note" not in ctx.names:
+        mode, date, clock = "note", None, None
     reader = "get_daily_note" if mode == "daily" else "get_note"
     hints = [ctx.names[k] for k in (reader, "find_in_note") if k in ctx.names]
-    return page(note, mode=mode, parsed=parsed, clock=clock, date=date, read_tools=hints, uri=uri,
-                descendants=args.pop("include_descendants", False), **args)
+    result = page(note, mode=mode, parsed=parsed, clock=clock, date=date, read_tools=hints, uri=uri,
+                  descendants=args.pop("include_descendants", False), **args)
+    if uri and reader not in ctx.names and result.get("next_cursor"):
+        raise EditError("NAVIGATION_DISABLED", "No enabled tool can continue this resource.")
+    return result
 
 
 def _folder(rel, folder):
@@ -239,10 +254,20 @@ async def write_file(ctx, name, args):
     token = write_guard.set(check)
     try:
         if name in ("edit_note", "patch_note"):
+            if ctx.excluded_tags:
+                # A preview must use the very revision that passed classification.
+                expected = revision(before)
+                if args.get("expected_revision") not in (None, expected):
+                    raise ValueError("STALE_REVISION")
+                args["expected_revision"] = expected
             return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits)
         if name == "delete_note":
-            from .shared_mutations import delete_shared
-            await delete_shared(ctx, rel, (original, before), args.get("permanent", False))
+            if ctx.legacy:
+                check(target, before)
+                await write.delete_note(ctx.root, **args)
+            else:
+                from .shared_mutations import delete_shared
+                await delete_shared(ctx, rel, (original, before), args.get("permanent", False))
         elif is_canvas:
             for field in ("nodes", "edges", "node_ids", "edge_ids"):
                 if args.get(field) is not None:
@@ -291,6 +316,8 @@ async def index_tool(ctx, name, args):
         return {"search": "exact_only"}
     if not ctx.gate.is_ready:
         return {"search": "unavailable" if ctx.gate.error else "indexing"}
+    if ctx.excluded_tags:
+        return {"search": "ready"}
     from .core.indexer import get_shared_index_status
     return await to_thread.run_sync(get_shared_index_status, ctx.config, ctx.provider)
 
@@ -299,15 +326,18 @@ async def execute(ctx, name, args, uri=None):
     runtime = ctx.runtime
     if name in READERS or name in GRAPH or name in {"get_tags", "list_notes", "read_canvas", "list_canvases"}:
         def read():
-            ctx.ensure_available()
-            result = (note_page if name in READERS else browse)(ctx, name, args, uri)
-            ctx.ensure_available()
-            return result
+            with ctx.guard():
+                ctx.ensure_available()
+                result = (note_page if name in READERS else browse)(ctx, name, args, uri)
+                ctx.ensure_available()
+                return result
         return await runtime.io(read)
     # The existing write adapters also do synchronous I/O between awaits.
     def run():
         ctx.ensure_available()
-        result = asyncio.run(_change(ctx, name, args))
+        write = name not in {"plan_note_split", "get_note_split_status", "vault_index_status", "vault_reindex"}
+        with ctx.guard(write=write, transaction=write and (name in SPLITS or name == "move_note")):
+            result = asyncio.run(_change(ctx, name, args))
         if name in {"plan_note_split", "get_note_split_status", "vault_index_status"} or args.get("dry_run"):
             ctx.ensure_available()
         return result
@@ -320,7 +350,7 @@ async def _change(ctx, name, args):
         return await index_tool(ctx, name, args)
     if name in SPLITS or name == "move_note":
         from .shared_mutations import mutate, outstanding, needs_recovery
-        writes = name not in {"plan_note_split", "get_note_split_status"}
+        writes = not ctx.legacy and name not in {"plan_note_split", "get_note_split_status"}
         if writes:
             try:
                 runtime.lock.mark(True)

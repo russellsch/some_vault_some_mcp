@@ -15,6 +15,7 @@ import yaml
 from . import shared_storage
 from .config import ToolOverride
 from .core.paths import EXCLUDED_DIRS, valid_component
+from .core.privacy import normalize_tag
 
 ADMIN_ACTIONS = frozenset({"operator", "diagnostics", "reindex"})
 ACTIONS = ADMIN_ACTIONS | {"discover", "read", "create", "edit", "append", "move", "delete", "share"}
@@ -59,6 +60,7 @@ TOOLS = frozenset(_REQUIREMENTS) | {"list_vaults"}
 class Vault:
     path: str
     features: dict[str, bool]
+    excluded_tags: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,7 @@ class Identity:
     token_env: str
     default_vault: str | None
     rules: dict[str, tuple[Rule, ...]]
+    excluded_tags: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -171,6 +174,20 @@ class Policy:
     discovery_exclusions: list[str]
     private_files: tuple[str, ...]
     lock_path: str
+    excluded_tags: frozenset[str] = frozenset()
+
+    def exclusions(self, identity_id: str, vault_id: str) -> frozenset[str]:
+        identity = self.identities.get(identity_id)
+        vault = self.vaults.get(vault_id)
+        return self.excluded_tags | vault.excluded_tags | identity.excluded_tags if vault and identity else frozenset()
+
+    def protected(self, vault_id: str) -> frozenset[str]:
+        vault = self.vaults.get(vault_id)
+        if vault is None:
+            return frozenset()
+        return (self.excluded_tags | vault.excluded_tags).union(
+            *(identity.excluded_tags for identity in self.identities.values())
+        )
 
     def _rules(self, identity_id: str, vault_id: str) -> tuple[Rule, ...]:
         identity = self.identities.get(identity_id)
@@ -476,6 +493,15 @@ def _strings(data, label: str) -> list[str]:
     return data
 
 
+def _excluded_tags(settings: dict) -> frozenset[str]:
+    names = _strings(settings.get("excluded_tags", []), "excluded_tags")
+    return frozenset(map(normalize_tag, names))
+
+
+def _privacy(settings: dict) -> frozenset[str]:
+    return _excluded_tags(_mapping(settings.get("privacy", {}), "privacy", {"excluded_tags"}))
+
+
 def _absolute(value, label: str) -> str:
     if not isinstance(value, str) or not value or "\0" in value or not Path(value).is_absolute():
         raise ValueError(f"{label} must be an absolute path")
@@ -603,14 +629,15 @@ def token_values(policy: Policy) -> dict[str, str]:
 def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
     if not path:
         raise ValueError("Set VAULT_CONFIG to the shared policy file")
-    conflicting = {"VAULT_PATH", "LANCE_DB_PATH", "VAULT_API_KEY", "VAULT_ALLOW_UNAUTH_SSE",
+    conflicting = {"VAULT_PATH", "LANCE_DB_PATH", "VAULT_API_KEY", "VAULT_ALLOW_UNAUTH_SSE", "VAULT_EXCLUDED_TAGS",
                    "VAULT_ENABLE_NOTE_EDITING", "VAULT_ENABLE_NOTE_SPLIT_APPLY", "VAULT_NOTE_SPLIT_GRAMMAR"}
     conflicts = conflicting & os.environ.keys()
     if conflicts:
         raise ValueError(f"Unset legacy settings in shared mode: {', '.join(sorted(conflicts))}. "
                          "Use index_root and shared editing and splitting features in VAULT_CONFIG.")
     settings = _read_yaml(path, "VAULT_CONFIG")
-    _mapping(settings, "VAULT_CONFIG", {"index_root", "default_vault", "features", "vaults", "profiles", "identities"})
+    _mapping(settings, "VAULT_CONFIG", {"index_root", "default_vault", "features", "vaults", "profiles", "identities",
+                                       "privacy"})
     index_root = _absolute(settings.get("index_root"), "index_root")
     feature_defaults = dict.fromkeys(FEATURES, True) | _features(settings.get("features", {}))
     vaults: dict[str, Vault] = {}
@@ -618,9 +645,9 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
         _id(vault_id, "Vault ID")
         if not valid_component(vault_id) or vault_id.lower() in {key.lower() for key in vaults}:
             raise ValueError("Vault IDs must have distinct storage names")
-        raw = _mapping(spec, "Vault", {"path", "features"})
+        raw = _mapping(spec, "Vault", {"path", "features", "privacy"})
         vaults[vault_id] = Vault(_absolute(raw.get("path"), "Vault path"),
-                                 feature_defaults | _features(raw.get("features", {})))
+                                 feature_defaults | _features(raw.get("features", {})), _privacy(raw))
     if not vaults:
         raise ValueError("Configure at least one vault")
 
@@ -634,11 +661,19 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
 
     profiles = {_id(profile, "Profile ID"): _rules(raw, vaults, f"profile:{profile}")
                 for profile, raw in _mapping(settings.get("profiles", {}), "profiles").items()}
+    privacy = _mapping(settings.get("privacy", {}), "privacy", {"excluded_tags", "profiles"})
+    excluded_tags = _excluded_tags(privacy)
+    profile_privacy = {}
+    for name, raw in _mapping(privacy.get("profiles", {}), "privacy.profiles").items():
+        if name not in profiles:
+            raise ValueError("Privacy references an unknown profile")
+        profile_privacy[name] = _excluded_tags(_mapping(raw, "Profile privacy", {"excluded_tags"}))
+
     identities: dict[str, Identity] = {}
     credential_names: set[str] = set()
     for identity_id, raw in _mapping(settings.get("identities"), "identities").items():
         _id(identity_id, "Identity ID")
-        spec = _mapping(raw, "Identity", {"token_env", "default_vault", "profiles", "access"})
+        spec = _mapping(raw, "Identity", {"token_env", "default_vault", "profiles", "access", "privacy"})
         token_env = spec.get("token_env")
         if not isinstance(token_env, str) or not _ENV.fullmatch(token_env) or token_env in credential_names:
             raise ValueError("Each identity needs a distinct token_env name")
@@ -651,7 +686,8 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
             key: direct.get(key, ()) + tuple(rule for profile in memberships for rule in profiles[profile].get(key, ()))
             for key in vaults
         }
-        identities[identity_id] = Identity(token_env, default_for(spec), rules)
+        exclusions = _privacy(spec).union(*(profile_privacy.get(profile, ()) for profile in memberships))
+        identities[identity_id] = Identity(token_env, default_for(spec), rules, exclusions)
     if not identities:
         raise ValueError("Configure at least one identity")
 
@@ -679,7 +715,7 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
         suffix.strip() for suffix in os.getenv("VAULT_BLOCKED_PATH_SUFFIXES", "").split(",") if suffix.strip()
     ]
     policy = Policy(vaults, identities, default_for(settings), index_root, overrides, disabled, validation,
-                    blocked_suffixes, exclusions, tuple(private_files), lock_path)
+                    blocked_suffixes, exclusions, tuple(private_files), lock_path, excluded_tags)
     if require_tokens:
         token_values(policy)
     return policy

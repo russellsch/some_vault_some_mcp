@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from pathlib import Path
 
-from .core.note_source import NoteLimits, json_text, wire_size
+from .core.note_source import EditError, NoteLimits, json_text, wire_size
 from .core.paths import ensure_md_extension, is_index_excluded, resolve_note_path
 from .shared_runtime import checked_path, logical_path, read_bytes
 
@@ -17,17 +18,20 @@ class View:
         self.config, self.features = runtime.config, runtime.features
         self.root = self.config.vault_path
         self.state_dir, self.provider = runtime.state_dir, runtime.provider
+        self.legacy = self.policy is None
+        self.excluded_tags = (self.config.excluded_tags if self.legacy else
+                              self.policy.exclusions(self.identity, self.vault))
         self.names = {k: v for k, v in names.items() if self.permits(k)}
         self.budget = self.config.max_read_response_bytes
         self.limits = NoteLimits(self.budget, self.config.max_source_bytes)
-        self.overhead = wire_size(json_text({"vault": self.vault})) - wire_size("{}") + 1
+        self.overhead = 0 if self.legacy else wire_size(json_text({"vault": self.vault})) - wire_size("{}") + 1
 
     @property
     def gate(self):
         return self.runtime.gate
 
     def permits(self, name):
-        if name == "list_vaults":
+        if self.legacy or name == "list_vaults":
             return True
         if name in {"get_daily_note", "create_daily_note"} and not self.runtime.ready:
             return False
@@ -41,11 +45,35 @@ class View:
         if not self.available:
             raise ValueError("VAULT_NOT_AVAILABLE")
 
+    def guard(self, *, write=False, transaction=False):
+        if self.legacy and self.config.root_lock:
+            return self.config.root_lock.legacy(self.config, write=write, transaction=transaction)
+        return nullcontext()
+
     def path(self, rel, *, prospective=False, managed=False):
         return checked_path(self.config, rel, prospective=prospective, managed=managed)
 
     def actions(self, rel):
-        return self.policy.actions(self.identity, self.vault, rel if rel == "/" else logical_path(rel))
+        from .shared_policy import ACTIONS
+        if rel != "/":
+            logical_path(rel)
+        grants = ACTIONS if self.legacy else self.policy.actions(self.identity, self.vault, rel)
+        if grants and self.excluded_tags and rel.lower().endswith(".md"):
+            try:
+                self.path(rel, prospective=True, managed=True).lstat()
+                raw = read_bytes(self.config, rel)
+                self.check_visible(rel, raw)
+            except FileNotFoundError:
+                pass  # A prospective leaf is governed by create and the proposed bytes.
+            except (OSError, ValueError, EditError):
+                return frozenset()
+        return grants
+
+    def check_visible(self, rel, raw):
+        if self.excluded_tags and rel.lower().endswith(".md"):
+            from .core.privacy import classify, hidden
+            if hidden(classify(raw, self.config.protected_tags), self.excluded_tags):
+                raise ValueError("NOT_FOUND")
 
     def require(self, rel, *actions):
         if not self.actions(rel).issuperset(actions):
@@ -55,11 +83,18 @@ class View:
         return "read" in self.actions(rel)
 
     def may_read_prefix(self, rel):
-        return self.policy.may_read_prefix(self.identity, self.vault, rel)
+        return self.legacy or self.policy.may_read_prefix(self.identity, self.vault, rel)
 
     def read(self, rel):
         self.require(rel, "read")
-        return read_bytes(self.config, rel)
+        try:
+            raw = read_bytes(self.config, rel)
+        except OSError:
+            if self.excluded_tags and rel.lower().endswith(".md"):
+                raise ValueError("NOT_FOUND") from None
+            raise
+        self.check_visible(rel, raw)
+        return raw
 
     def listed(self, rel):
         return not is_index_excluded(rel, self.config.excluded_dirs)
@@ -119,12 +154,23 @@ class View:
         from .core.note_source import read_snapshot
         self.require(rel, "read")
         self.path(rel, managed=True)
-        return read_snapshot(self.root, rel, limits=self.limits)
+        try:
+            note = read_snapshot(self.root, rel, limits=self.limits)
+        except EditError:
+            if self.excluded_tags:
+                raise ValueError("NOT_FOUND") from None
+            raise
+        self.check_visible(rel, note.raw)
+        return note
 
     def read_for_write(self, rel):
         raw = read_bytes(self.config, rel)
+        self.check_visible(rel, raw)
         raw.decode()
         return raw
 
     def check_change(self, rel, before, after):
         self.ensure_available()
+        if self.config.protected_tags and rel.lower().endswith(".md"):
+            from .core.privacy import require_unchanged
+            require_unchanged(before, after, self.config.protected_tags)

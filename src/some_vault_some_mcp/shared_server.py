@@ -29,7 +29,8 @@ log = logging.getLogger(__name__)
 class Gateway:
     def __init__(self, service, identity, names):
         self.service, self.policy, self.identity = service, service.policy, identity
-        if identity not in self.policy.identities:
+        self.legacy = self.policy is None
+        if not self.legacy and identity not in self.policy.identities:
             raise ValueError("Unknown shared identity")
         self.budget = service.config.max_read_response_bytes
         self.names = names
@@ -47,13 +48,15 @@ class Gateway:
         if self._snapshot == snapshot:
             return
         self.views = {v: View(r, self.identity, self.names) for v, r in runtimes.items()
-                      if self.policy.accessible(self.identity, v)}
-        self.partial = any(self.policy.eligibility(self.identity, v) is None for v in runtimes)
+                      if self.legacy or self.policy.accessible(self.identity, v)}
+        self.partial = not self.legacy and any(self.policy.eligibility(self.identity, v) is None for v in runtimes)
         self._snapshot = snapshot
         if self.on_activation:
             self.on_activation()
 
     async def refresh(self, *, discovery=False, vault=None):
+        if self.legacy:
+            return
         async def check(runtime):
             if not runtime.ready and vault in (None, "*", runtime.vault):
                 await runtime.reconnect()
@@ -133,7 +136,7 @@ class Gateway:
             uncertain = any(self.policy.read_eligibility(self.identity, v, folder) is None
                             for v in self.policy.vaults)
             return await search(contexts, args, wildcard=True, partial=uncertain)
-        resolved = self.policy.resolve(self.identity, vault)
+        resolved = "local" if self.legacy else self.policy.resolve(self.identity, vault)
         ctx = self.views.get(resolved)
         if ctx is None:
             raise ValueError("NOT_FOUND")
@@ -141,11 +144,18 @@ class Gateway:
             bound = self.session_roots.get()
             if started[resolved] != ctx.activation or bound.get(resolved) != ctx.activation:
                 raise ValueError("VAULT_NOT_AVAILABLE")
-        if name not in ctx.names or not await ctx.runtime.io(ctx.permits, name):
+        legacy_resource = self.legacy and uri and name in {"get_note", "get_daily_note", "get_tags"}
+        if (name not in ctx.names and not legacy_resource) or not await ctx.runtime.io(ctx.permits, name):
             raise ValueError("NOT_FOUND")
         if name == "search":
             from .shared_search import search
-            return await search([ctx], args, wildcard=False)
+            with ctx.guard():
+                result = await search([ctx], args, wildcard=False)
+            if self.legacy:
+                result.pop("vault", None)
+                for hit in result.get("hits", []):
+                    hit.pop("vault", None)
+            return result
         scope = (name, resolved, ctx.activation)
         if args.get("cursor") is not None:
             args["cursor"] = self.restore(scope, args["cursor"])
@@ -164,14 +174,16 @@ class Gateway:
             finally:
                 response_overhead.reset(token)
         await ctx.runtime.io(ctx.ensure_available)
+        if isinstance(data, str):
+            return data
         if data.get("next_cursor"):
             data["next_cursor"] = self.save(scope, data["next_cursor"])
-        return dict(data, vault=resolved)
+        return data if self.legacy else dict(data, vault=resolved)
 
     async def result(self, name, args, uri=None):
         try:
             data = await self.run(name, args, uri)
-            if wire_size(json_text(data), uri=uri) > self.budget:
+            if wire_size(data if isinstance(data, str) else json_text(data), uri=uri) > self.budget:
                 raise ValueError("LIMIT_EXCEEDED")
             return data
         except EditError as exc:
@@ -197,9 +209,36 @@ class Gateway:
         }.get(code, "Request could not be completed.")}
 
 
+def build_filtered_legacy(config, provider, gate, navigation_only):
+    """Route an opted-in single vault through the same live access checks."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    from .server import IndexGate
+    from .shared_runtime import Runtime
+    from .tools.split import recover_note_splits
+
+    config = replace(config, vault_path=str(Path(config.vault_path).resolve()),
+                     protected_tags=config.excluded_tags)
+    if not navigation_only:
+        if config.db_path and Path(config.db_path).expanduser().resolve().is_relative_to(Path(config.vault_path)):
+            raise ValueError("Private indexes must be outside the vault")
+        if config.root_lock is None:
+            recover_note_splits(config)
+    runtime = Runtime(None, "local", config, provider, navigation_only)
+    runtime.ready = True
+    runtime.gate = gate or IndexGate()
+    if gate is None and provider is not None:
+        runtime.gate.set_ready()
+    service = SimpleNamespace(policy=None, config=config, navigation_only=navigation_only, runtimes={"local": runtime})
+    server = build_shared_server(service, "local")
+    server._filtered_runtime = runtime
+    return server
+
+
 def build_shared_server(service, identity):
     # Reuse signatures and annotations without ever mounting the unfiltered handlers.
-    config = replace(service.config, tool_overrides=service.policy.tool_overrides,
+    legacy = service.policy is None
+    config = service.config if legacy else replace(service.config, tool_overrides=service.policy.tool_overrides,
                      disabled_tools=service.policy.disabled_tools, enable_note_editing=True,
                      enable_note_split_apply=True, note_split_grammar="basic-v1")
     catalog = {}
@@ -208,7 +247,7 @@ def build_shared_server(service, identity):
     def list_vaults(cursor: _OptionalText = None):
         pass
 
-    if "list_vaults" not in config.disabled_tools:
+    if not legacy and "list_vaults" not in config.disabled_tools:
         alias, desc = apply_override("list_vaults", "List accessible vaults, availability and defaults.",
                                      config.tool_overrides)
         catalog["list_vaults"] = (alias, desc, {"readOnlyHint": True}, list_vaults)
@@ -223,11 +262,13 @@ def build_shared_server(service, identity):
     def register(key, alias, description, annotations, original):
         async def call(**params):
             data = await gateway.result(key, params)
+            if isinstance(data, str):
+                return ToolResult(content=data)
             return ToolResult(content=json_text(data), is_error=data.get("kind") == "error")
 
         signature = inspect.signature(original, eval_str=True)
         fields = list(signature.parameters.values())
-        if key != "list_vaults":
+        if not legacy and key != "list_vaults":
             fields.append(inspect.Parameter("vault", inspect.Parameter.KEYWORD_ONLY,
                                             default=None, annotation=_OptionalText))
             description += " Omit vault for the default."
@@ -247,6 +288,8 @@ def build_shared_server(service, identity):
         async def read(**params):
             uri = current_uri.get() or template.format(**{k: quote(v, safe="") for k, v in params.items()})
             data = await gateway.result(key, params, uri)
+            if isinstance(data, str):
+                return ResourceResult(data)
             if data.get("kind") == "error":
                 raise ValueError("Resource unavailable")
             return ResourceResult(json_text(data))
@@ -295,6 +338,12 @@ def build_shared_server(service, identity):
             if key in visible:
                 register(key, *row)
                 installed.add(key)
+        if legacy:
+            resource("note", "get_note", False)
+            resource("daily", "get_daily_note", False)
+            if not service.navigation_only:
+                resource("tags", "get_tags", False)
+            return
         try:
             default = gateway.views[service.policy.resolve(identity, None)]
         except (KeyError, ValueError):

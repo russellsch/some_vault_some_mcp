@@ -78,6 +78,9 @@ def _check_index_gate(gate: "IndexGate | None", tool_name: str) -> str | None:
 def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gate: IndexGate | None = None,
                  *, navigation_only: bool = False, catalog=None) -> FastMCP:
     """Create and configure the FastMCP server with all tools registered."""
+    if config.excluded_tags and catalog is None:
+        from .shared_server import build_filtered_legacy
+        return build_filtered_legacy(config, provider, gate, navigation_only)
     mcp = FastMCP("some-vault-some-mcp")
 
     if catalog is None and config.vault_path:
