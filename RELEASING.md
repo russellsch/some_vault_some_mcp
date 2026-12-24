@@ -1,29 +1,41 @@
 # Releasing
 
-## Release a new version
+**Merging a release PR into `main` approves publication.** Keep feature PRs unbumped. Finish one release before preparing the next.
 
-Keep feature branches unbumped. On a clean, up-to-date main, prepare the first multi-vault release with `./scripts/release.sh major` (2.0.0 removes the split destination argument). Later releases can use `minor` or `patch`. Preparation bumps the version, refreshes the lockfile, commits and pushes main, then prints the commit SHA.
+## Routine release
 
-Wait for the push CI on that exact SHA. Review installed-package results on Linux, Windows x64 NTFS and Apple Silicon with both APFS modes. Record the runner, filesystem, revision, skips, crash recovery and restore checks. Qualify each sync provider separately with a local disposable tree, paused sync, interrupted writes, retained evidence and a clean second peer. Keep unverified providers outside the support claim. Verify index and wildcard-search latency and memory on the target laptop.
+1. Start on a clean `main` with Git, Bash, a recent `uv` and an authenticated GitHub CLI (`gh auth login`). Run **one** command.
 
-After approval, run `./scripts/release.sh publish REVIEWED_SHA` using the complete printed SHA. This checks that main is unchanged and the required CI job passed, tags the reviewed commit and creates the release. The publish workflow repeats the check before uploading via PyPI Trusted Publishing. A changed main requires fresh review.
+   | Change | Command | Example from 2.1.0 |
+   | --- | --- | --- |
+   | Bug fix | `./scripts/release.sh patch` | 2.1.1 |
+   | Compatible feature | `./scripts/release.sh minor` | 2.2.0 |
+   | Breaking change | `./scripts/release.sh major` | 3.0.0 |
 
-If publication stops after tagging, repeat the publish command with the same SHA. The script reuses a local or remote tag only when it points to the reviewed commit. It stops on a conflicting tag. Never move an existing tag. If the GitHub release already exists, check its publish run before retrying an upload.
+2. Review the generated `release/vX.Y.Z` PR. Check the version, `uv.lock`, release notes preview and [qualification evidence](#qualification). The script returns to `main`. It leaves tagging and publication to GitHub Actions.
+3. Wait for the PR checks. Merge the release PR when ready to publish. Keep the branch name and limit the diff to `pyproject.toml` and `uv.lock`.
+4. Follow [Main CI and release](https://github.com/russellsch/some_vault_some_mcp/actions/workflows/publish.yml) for that merge. Verify the [PyPI files](https://pypi.org/project/some-vault-some-mcp/#files) and [GitHub release](https://github.com/russellsch/some_vault_some_mcp/releases).
 
-## Prerequisites
+The release workflow runs CI on every push to `main`. Publication requires a version increase from a matching merged PR in this repository. Direct version edits fail the check. A later merge can advance `main` while the tested release commit stays fixed.
 
-- `gh` CLI installed and authenticated (`gh auth login`)
-- On `main` branch with a clean working tree
-- PyPI Trusted Publisher configured (one-time setup below)
+CI builds a source archive and wheel once per run and tests the installed wheel across platforms. After all required checks pass, the workflow tags that exact commit. A separate job publishes the tested files via PyPI Trusted Publishing. The last job verifies both PyPI hashes and publishes the GitHub release. GitHub generates final notes from merged PRs since the previous tag, so the preview can change.
+
+## Recovery
+
+- If PR creation fails after pushing the branch, open the PR from that branch. Do not bump again.
+- If the merged run fails, inspect the failed step and use **Re-run failed jobs** on the original run. This preserves the commit and reuses existing build artifacts when available.
+- The workflow accepts an existing tag only at the same commit. Never move a conflicting tag. Investigate it before proceeding.
+- If PyPI has only one file, retry the original publish job. Existing files must match the tested hashes. If both files are present and only the GitHub release failed, retry the failed release job.
+- Stop on mismatched digests or missing original artifacts after a partial upload. Never replace published files. If the package needs a correction, prepare a new version.
+
+## Qualification
+
+Review installed-package results on Linux, Windows x64 NTFS and Apple Silicon with both APFS modes. Record the runner, filesystem, revision, skips, crash recovery and restore checks. Verify index and wildcard-search latency and memory on the target laptop.
+
+Qualify each sync provider separately with a disposable local tree, paused sync, interrupted writes, retained evidence and a clean second peer. Keep unverified providers outside the support claim.
 
 ## One-time setup
 
-### PyPI Trusted Publisher
+Create the [GitHub environment](https://github.com/russellsch/some_vault_some_mcp/settings/environments) named `pypi`. Allow deployments from `main`. Configure the [PyPI Trusted Publisher](https://pypi.org/manage/project/some-vault-some-mcp/settings/publishing/) for owner `russellsch`, repository `some_vault_some_mcp`, workflow `publish.yml` and environment `pypi`.
 
-1. Go to https://pypi.org/manage/project/some-vault-some-mcp/settings/publishing/
-2. Configure owner `russellsch`, repo `some_vault_some_mcp`, workflow `publish.yml`, environment `pypi`.
-
-### GitHub environment
-
-1. Go to https://github.com/russellsch/some_vault_some_mcp/settings/environments
-2. Create an environment named `pypi`
+The tag and GitHub release jobs need permission to write repository contents. Only the PyPI upload job receives `id-token: write`.

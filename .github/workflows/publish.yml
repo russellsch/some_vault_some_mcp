@@ -1,31 +1,76 @@
-name: Publish to PyPI
+name: Main CI and release
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  tag:
+    needs: ci
+    if: needs.ci.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.ci.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify distributions and tag the tested merge
+        env:
+          TAG: ${{ needs.ci.outputs.tag }}
+        run: |
+          python3 scripts/verify_release.py "$TAG" partial
+          bash scripts/release_tag.sh "$TAG" "$GITHUB_SHA"
+
   publish:
+    needs: [ci, tag]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
-      contents: read
-      actions: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: astral-sh/setup-uv@v4
+      - uses: actions/download-artifact@v4
         with:
-          version: "latest"
+          artifact-ids: ${{ needs.ci.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # Retries may find one file already uploaded. Check digests before and after.
+          skip-existing: true
 
-      - name: Verify reviewed release and native checks
+  release:
+    needs: [ci, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.ci.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify PyPI files and publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/verify_release.py
-
-      - name: Build package
-        run: uv build
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+          TAG: ${{ needs.ci.outputs.tag }}
+          PREVIOUS: ${{ needs.ci.outputs.previous }}
+        run: |
+          python3 scripts/verify_release.py "$TAG" complete
+          bash scripts/release_tag.sh "$TAG" "$GITHUB_SHA" verify
+          if status=$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease'); then
+            [[ "$status" == false ]] || { echo "Existing release is a draft or prerelease"; exit 1; }
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --notes-start-tag "$PREVIOUS"
+          fi
