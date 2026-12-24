@@ -147,10 +147,11 @@ def repository(tmp_path, monkeypatch):
     return git
 
 
-def test_release_pr_and_merge_gate(repository, tmp_path, monkeypatch, capsys):
-    git = repository
+@pytest.fixture
+def release_cli(repository, tmp_path, monkeypatch):
     gh = tmp_path / "gh"
     gh.write_text("""#!/bin/sh
+echo "$1" >> ../gh-calls
 case "$1" in
   auth) exit 0 ;;
   repo) echo example/vault ;;
@@ -161,8 +162,45 @@ esac
 """)
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    return repository
+
+
+@pytest.mark.parametrize("answer", ["n\n", "\n", "maybe\n", ""])
+def test_cancel_major_bump_before_any_changes(release_cli, tmp_path, answer):
+    git = release_cli
+    refs = git("show-ref")
+    result = subprocess.run(["bash", "scripts/release.sh", "major"], input=answer,
+                            text=True, capture_output=True)
+    assert result.returncode != 0
+    assert "major" in result.stderr and "v2.0.0 -> v3.0.0" in result.stderr
+    assert "release/v3.0.0" in result.stderr and "[y/N]" in result.stderr
+    assert "Cancelled" in result.stderr
+    assert git("show-ref") == refs and git("status", "--porcelain") == ""
+    assert not git("ls-remote", "origin", "refs/heads/release/*")
+    assert not (tmp_path / "gh-calls").exists()
+
+
+def test_version_changed_on_pull_requires_new_confirmation(release_cli, tmp_path):
+    git = release_cli
+    git("switch", "-c", "upstream")
+    subprocess.run(["uv", "version", "2.1.0", "--no-sync"], check=True)
+    git("commit", "-am", "another release")
+    git("push", "origin", "HEAD:main")
+    git("switch", "main")
+
+    result = subprocess.run(["bash", "scripts/release.sh", "patch"], input="y\n",
+                            text=True, capture_output=True)
+    assert result.returncode != 0
+    assert "v2.0.0 -> v2.0.1" in result.stderr and "version on main changed" in result.stderr
+    assert git("rev-parse", "main") == git("rev-parse", "upstream")
+    assert not git("branch", "--list", "release/*")
+    assert (tmp_path / "gh-calls").read_text() == "auth\n"
+
+
+def test_release_pr_and_merge_gate(release_cli, tmp_path, monkeypatch, capsys):
+    git = release_cli
     base = git("rev-parse", "main")
-    subprocess.run(["bash", "scripts/release.sh", "minor"], check=True)
+    subprocess.run(["bash", "scripts/release.sh", "minor"], input="yes\n", text=True, check=True)
     assert git("branch", "--show-current") == "main"
     assert git("rev-parse", "origin/main") == base
     assert git("tag") == ""
