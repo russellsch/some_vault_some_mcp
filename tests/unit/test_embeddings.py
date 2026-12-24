@@ -186,3 +186,64 @@ def test_fastembed_dimensions_via_registry_no_download(monkeypatch):
     p = FastEmbedProvider()
     assert p.dimensions == 768
     assert p._embedding is None  # lazy — registry lookup did not build the model
+
+
+def test_systemd_arctic_instructs_only_queries(monkeypatch):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    import fastembed
+    import numpy as np
+    from fastembed.common.model_description import PoolingType
+    from some_vault_some_mcp.core import embeddings
+
+    unit = Path(embeddings.__file__).parents[1] / "systemd" / "some-vault-mcp.service"
+    setting, = [s for s in unit.read_text().splitlines() if s.startswith("Environment=FASTEMBED_MODEL=")]
+    model = setting.split("=", 2)[2]
+    assert model == "Snowflake/snowflake-arctic-embed-m-v1.5"
+    monkeypatch.setenv("FASTEMBED_MODEL", model)
+    monkeypatch.delenv("FASTEMBED_DIMENSIONS", raising=False)
+    factory = Mock()
+    factory.list_supported_models.side_effect = [[], [{"model": model}]]
+    client = factory.return_value
+    client.embed.return_value = client.query_embed.return_value = [np.ones(768)]
+    monkeypatch.setattr(fastembed, "TextEmbedding", factory)
+
+    provider = FastEmbedProvider()
+    assert provider.dimensions == 768
+    factory.assert_not_called()
+    provider.embed_texts(["Keep this passage unchanged."])
+    client.embed.assert_called_once_with(["Keep this passage unchanged."])
+    provider.embed_query("why?")
+    prefix = "Represent this sentence for searching relevant passages: "
+    client.query_embed.assert_called_once_with(prefix + "why?")
+    assert embeddings.embedding_identity(provider)["prefixes"] == ["", prefix]
+    factory.assert_called_once_with(model_name=model)
+
+    # Another provider in the process should reuse the registered model.
+    monkeypatch.setenv("FASTEMBED_MODEL", model.lower())
+    other = FastEmbedProvider()
+    other.embed_query("when?")
+    assert embeddings.embedding_identity(other) == embeddings.embedding_identity(provider)
+    client.query_embed.assert_called_with(prefix + "when?")
+    factory.add_custom_model.assert_called_once()
+    args, options = factory.add_custom_model.call_args
+    assert args == (model,) and options["sources"].hf == model
+    assert options["dim"] == 768 and options["normalization"]
+    assert options["pooling"] == PoolingType.CLS and options["output_name"] == "token_embeddings"
+
+
+def test_cli_keeps_nomic_and_existing_index_identity(monkeypatch):
+    from unittest.mock import Mock
+
+    from some_vault_some_mcp.core.embeddings import embedding_identity
+
+    monkeypatch.delenv("FASTEMBED_MODEL", raising=False)
+    monkeypatch.delenv("FASTEMBED_DIMENSIONS", raising=False)
+    provider = FastEmbedProvider()
+    assert provider.model in {"nomic-ai/nomic-embed-text-v1.5", "nomic-ai/nomic-embed-text-v1.5-Q"}
+    assert "prefixes" not in embedding_identity(provider)
+    provider._embedding = Mock()
+    provider._embedding.query_embed.return_value = [Mock()]
+    provider.embed_query("ordinary question")
+    provider._embedding.query_embed.assert_called_once_with("ordinary question")

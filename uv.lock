@@ -2549,8 +2549,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fastembed", specifier = ">=0.5.0" },
-    { name = "fastembed-gpu", marker = "extra == 'gpu'", specifier = ">=0.5.0" },
+    { name = "fastembed", specifier = ">=0.10.0" },
+    { name = "fastembed-gpu", marker = "extra == 'gpu'", specifier = ">=0.10.0" },
     { name = "fastmcp", specifier = ">=4.2.10,<5" },
     { name = "lancedb", specifier = ">=0.30.2,<0.43" },
     { name = "markdown-it-py", specifier = "==4.4.0" },

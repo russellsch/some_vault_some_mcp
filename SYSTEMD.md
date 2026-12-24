@@ -39,7 +39,9 @@ Edit `~/.config/some-vault-mcp/vaults.yaml`. Replace all three example paths wit
 | `codex` | Read except `Private/`. Also create and edit under `Projects/`. | No access |
 | `claude` | Read except `Private/`. | Blind append to the existing `Inbox.md` only |
 
-Review the [permission rules and tag privacy settings](README.md#shared-vaults) before using real notes. The service can index private content. FastEmbed runs locally and downloads the model on first use into `~/.cache/some-vault-mcp/fastembed`.
+Review the [permission rules and tag privacy settings](README.md#shared-vaults) before using real notes. The service can index private content. The unit selects [Snowflake Arctic Embed M v1.5](README.md#shared-vaults) for local English search. FastEmbed downloads about 436 MB of weights on first use into `~/.cache/some-vault-mcp/fastembed`. Leave queries in plain language. The server supplies the search instruction.
+
+Existing units keep their model until you update them. To switch, add `Environment=FASTEMBED_MODEL=Snowflake/snowflake-arctic-embed-m-v1.5` under `[Service]`, reload the user manager and restart the service. Allow time for the indexes to rebuild. To retain the CLI's Nomic default, omit that line.
 
 Generate credentials once. This creates a private file and refuses to overwrite existing tokens. Match each `token_env` in the YAML to one unique token. Keep the file out of source control.
 
