@@ -197,6 +197,24 @@ def test_version_changed_on_pull_requires_new_confirmation(release_cli, tmp_path
     assert (tmp_path / "gh-calls").read_text() == "auth\n"
 
 
+def test_feature_pr_and_merge_schedule(repository, tmp_path, monkeypatch, capsys):
+    git = repository
+    base = git("rev-parse", "main")
+    with Path("pyproject.toml").open("a") as project_file:
+        project_file.write('description = "Updated description"\n')
+    git("commit", "-am", "Update project metadata")
+    event = tmp_path / "event"
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("GITHUB_SHA", git("rev-parse", "HEAD"))
+    event.write_text(json.dumps({"pull_request": {"base": {"sha": base}, "head": {"ref": "feature"}}}))
+    release.check()
+    assert capsys.readouterr().out == "suite=full\n"
+    event.write_text(json.dumps({"before": base}))
+    release.check()
+    assert capsys.readouterr().out == "suite=skip\n"
+
+
 def test_release_pr_and_merge_gate(release_cli, tmp_path, monkeypatch, capsys):
     git = release_cli
     base = git("rev-parse", "main")
@@ -222,10 +240,13 @@ def test_release_pr_and_merge_gate(release_cli, tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit, match="locked dependencies"):
         release.check()
     lock.write_text(original)
+    monkeypatch.setattr(release, "published", lambda version: {})
+    release.check()
+    assert capsys.readouterr().out == "suite=build\n"
     event.write_text(json.dumps({"before": base}))
     monkeypatch.setattr(release, "release_head", lambda *args: HEAD)
     release.check()
-    assert capsys.readouterr().out == "tag=v2.1.0\nprevious=v2.0.0\n"
+    assert capsys.readouterr().out == "suite=full\ntag=v2.1.0\nprevious=v2.0.0\n"
 
 
 @pytest.mark.parametrize("mode", ["new", "local", "annotated", "both", "wrong", "wrong_local", "missing"])

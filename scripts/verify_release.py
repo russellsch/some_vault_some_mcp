@@ -60,15 +60,21 @@ def check():
     after = tomllib.loads(Path("pyproject.toml").read_text())
     version = after["project"]["version"]
     if before["project"]["version"] == version and "pull_request" not in event:
+        print("suite=skip")
         return
     head = release_head(event, repo, sha)
     changed = set(subprocess.check_output(["git", "diff", "--name-only", base, sha], text=True).splitlines())
     tag = candidate(before, after, changed, head, repo)
     if not tag:
+        print("suite=full")
         return
     check_lock(base, version)
-    if "pull_request" in event and published(version):
-        raise SystemExit(f"{tag} already exists on PyPI")
+    if "pull_request" in event:
+        if published(version):
+            raise SystemExit(f"{tag} already exists on PyPI")
+        print("suite=build")
+        return
+    print("suite=full")
     print(f"tag={tag}")
     print("previous=v" + before["project"]["version"])
 

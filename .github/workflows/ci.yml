@@ -19,6 +19,7 @@ permissions:
 jobs:
   test:
     needs: check
+    if: needs.check.outputs.suite == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -59,6 +60,7 @@ jobs:
 
   test-lancedb-latest:
     needs: check
+    if: needs.check.outputs.suite == 'full'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,6 +99,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     outputs:
+      suite: ${{ steps.release.outputs.suite }}
       tag: ${{ steps.release.outputs.tag }}
       previous: ${{ steps.release.outputs.previous }}
       artifact: ${{ steps.dist.outputs.artifact-id }}
@@ -104,15 +107,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v4
       - name: Check version and release PR
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/verify_release.py >> "$GITHUB_OUTPUT"
-      - run: uv lock --check
-      - run: uv build
+      - uses: astral-sh/setup-uv@v4
+        if: steps.release.outputs.suite != 'skip'
+      - name: Check lockfile and build distributions
+        if: steps.release.outputs.suite != 'skip'
+        run: |
+          uv lock --check
+          uv build
       - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.suite == 'full'
         id: dist
         with:
           name: dist-${{ github.run_attempt }}
@@ -126,7 +134,17 @@ jobs:
     needs: [test, test-lancedb-latest, check]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every job to succeed
+      - name: Require all scheduled checks to pass
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
-        run: python3 -c 'import json, os; assert json.loads(os.environ["RESULTS"]) == ["success"] * 3'
+          CHECK: ${{ needs.check.result }}
+          SUITE: ${{ needs.check.outputs.suite }}
+          TAG: ${{ needs.check.outputs.tag }}
+          TEST: ${{ needs.test.result }}
+          LANCEDB: ${{ needs.test-lancedb-latest.result }}
+        run: |
+          case "$GITHUB_EVENT_NAME:$SUITE:$TAG" in
+            pull_request:full:|push:full:v*) expected=success ;;
+            pull_request:build:|push:skip:) expected=skipped ;;
+            *) exit 1 ;;
+          esac
+          [[ "$CHECK" == success && "$TEST" == "$expected" && "$LANCEDB" == "$expected" ]]

@@ -3,6 +3,7 @@ name: Main CI and release
 on:
   push:
     branches: [main]
+    paths: [pyproject.toml]
 
 permissions:
   contents: read
