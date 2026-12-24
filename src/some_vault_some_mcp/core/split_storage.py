@@ -6,6 +6,7 @@ import platform
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 
 from .atomic_write import mark_mutation
 from .note_source import EditError
@@ -65,7 +66,7 @@ def confined(config, action, *args):
 
     with ThreadPoolExecutor(max_workers=1) as worker:
         try:
-            return worker.submit(run).result()
+            return worker.submit(copy_context().run, run).result()
         except OSError:
             unsupported()
 
@@ -174,7 +175,7 @@ class Storage:
                     os.fsync(stream.fileno())
                 return info, raw
 
-    def create(self, path, raw, before_link=None):
+    def create(self, path, raw, before_link=None, *, metadata=None):
         # A partial write never gets a name. Persist its identity before linking.
         with self.parent(path) as (fd, name):
             with os.fdopen(os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=fd), "wb") as stream:
@@ -185,6 +186,13 @@ class Storage:
                     unsupported()
                 stream.write(raw)
                 stream.flush()
+                if metadata is not None:
+                    uid, gid, mode = metadata
+                    if (uid, gid) != (info.st_uid, info.st_gid):
+                        os.fchown(file, uid, gid)
+                    os.fchmod(file, stat.S_IMODE(mode))
+                    current = os.fstat(file)
+                    require([current.st_uid, current.st_gid, current.st_mode] == metadata)
                 os.fsync(file)
                 if before_link:
                     before_link(identity(info))

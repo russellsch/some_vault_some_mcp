@@ -19,6 +19,7 @@ MAX_ARGUMENT_BYTES = 8 * 1024 * 1024
 MAX_RESPONSE = 12 * 1024
 MIN_RESPONSE = 512
 FORMAT = "some-vault-some-mcp/format"
+response_overhead = ContextVar("response_overhead", default=0)
 server_meta = ContextVar("server_meta", default=None)
 
 
@@ -66,7 +67,7 @@ def wire_result(text, kind=None, uri=None, *, is_error=False):
 
 
 def wire_size(text, kind=None, uri=None):
-    return len(json_text(wire_result(text, kind, uri)).encode())
+    return len(json_text(wire_result(text, kind, uri)).encode()) + response_overhead.get()
 
 
 def fits(payload: dict, budget: int = MAX_RESPONSE) -> bool:

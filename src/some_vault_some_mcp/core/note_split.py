@@ -12,11 +12,11 @@ from pathlib import Path
 import yaml
 
 from .note_source import EditError, NoteLimits, fits, read_snapshot, revision
-from .paths import check_blocked_suffixes, ensure_md_extension, is_index_excluded
+from .paths import EXCLUDED_DIRS, check_blocked_suffixes, ensure_md_extension, is_index_excluded
 from .split_references import TRANSACTIONS, hub_target, key, linked, metadata, parse_note, scan
 
 
-VERSION = 1
+VERSION = 2
 DEFAULT_TARGET = 32 * 1024
 _COPY = ("tags", "projects", "status", "area")
 
@@ -72,15 +72,16 @@ def _invalid_path():
     raise EditError("INVALID_PATH", "Use existing, unlinked vault directories and allowed note names.")
 
 
-def check_split_path(rel, config=None, *, replay=False):
+def check_split_path(rel, config=None, *, replay=False, shared=False):
     # Index exclusions govern new plans. A restart must still finish an existing handoff.
     if (not isinstance(rel, str) or not rel or len(rel) > 4096 or re.search(r"[\\:\x00-\x1f]", rel)
-            or any(part in ("", ".", "..") for part in rel.split("/"))
-            or any(part.startswith(".") for part in rel.split("/")[:-1])):
+            or any(part.lower() in {"", ".", "..", *EXCLUDED_DIRS} for part in rel.split("/"))
+            or not shared and any(part.startswith(".") for part in rel.split("/")[:-1])):
         _invalid_path()
     try:
         if config is not None:
-            if not replay and (is_index_excluded(rel) or any(part.lower() in config.excluded_dirs for part in rel.split("/"))):
+            if not (replay or shared) and (is_index_excluded(rel) or
+                                          any(part.lower() in config.excluded_dirs for part in rel.split("/"))):
                 _invalid_path()
             check_blocked_suffixes(rel, config.blocked_path_suffixes)
         rel.encode()
@@ -100,16 +101,17 @@ def _directory(root, folder):
     return current
 
 
-def _inputs(config, path, destination_folder, original, published):
+def _inputs(config, path, destination_folder, original, published, shared):
     root = Path(config.vault_path)
-    check_split_path(path, config, replay=original is not None)
+    replay = original is not None
+    check_split_path(path, config, replay=replay, shared=shared)
     path = ensure_md_extension(path)
-    check_split_path(path, config, replay=original is not None)
+    check_split_path(path, config, replay=replay, shared=shared)
     folder = posixpath.dirname(path) if destination_folder is None else destination_folder
     if not isinstance(folder, str):
         _invalid_path()
     if folder:
-        check_split_path(folder + "/part.md", config, replay=original is not None)
+        check_split_path(folder + "/part.md", config, replay=replay, shared=shared)
     try:
         _directory(root, posixpath.dirname(path))
         destination = _directory(root, folder)
@@ -130,14 +132,19 @@ def _inputs(config, path, destination_folder, original, published):
     return path, folder, original, occupied
 
 
-def build_plan(config, path, destination_folder=None, max_bytes=None, *, original=None, published=None):
-    """Recompute using only independently verified transaction overrides, if any."""
+def build_plan(config, path, max_bytes=None, *, shared=False, original=None, published=None):
+    return _build_plan(config, path, max_bytes, shared=shared, original=original, published=published)
+
+
+def _build_plan(config, path, max_bytes=None, *, shared=False, original=None, published=None,
+                version=VERSION, destination_folder=None):
+    """Reconstruct older manifests only from independently verified private state."""
     target = DEFAULT_TARGET if max_bytes is None else max_bytes
     if type(target) is not int or target <= 0:
         raise EditError("INVALID_ARGUMENT", "Use a positive integer child target.")
     published = published or set()
     replay = original is not None
-    path, folder, original, occupied = _inputs(config, path, destination_folder, original, published)
+    path, folder, original, occupied = _inputs(config, path, destination_folder, original, published, shared)
     if len(original) > config.max_source_bytes:
         raise EditError("LIMIT_EXCEEDED", "The original exceeds the source limit.")
     if len(original) > config.split_scan_max_file_bytes:
@@ -170,9 +177,10 @@ def build_plan(config, path, destination_folder=None, max_bytes=None, *, origina
                 parents.append((level, heading))
             index += 1
         context = parents[:-1] if title else parents
-        name = f"{Path(path).stem}-{number:04d}-{_slug(title or (context[-1][1] if context else ''))}.md"
+        slug = "part" if shared else _slug(title or (context[-1][1] if context else ""))
+        name = f"{Path(path).stem}-{number:04d}-{slug}.md"
         child = posixpath.join(folder, name)
-        check_split_path(child, config, replay=replay)
+        check_split_path(child, config, replay=replay, shared=shared)
         if len(name.encode()) > 255:
             _invalid_path()
         if key(name) in occupied:
@@ -225,10 +233,14 @@ def build_plan(config, path, destination_folder=None, max_bytes=None, *, origina
             raise
         digest, findings = None, []
         block(error.code)
-    manifest = {"version": VERSION, "path": path, "revision": rev, "destination_folder": folder,
+    manifest = {"version": version, "path": path, "revision": rev,
                 "max_bytes": target, "grammar": "basic-v1", "children": entries,
                 "hub_revision": revision(hub), "hub_bytes": len(hub), "copied_fields": list(copied),
                 "scan_digest": digest, "blockers": blockers}
+    if version == 1:
+        manifest["destination_folder"] = folder
+    else:
+        manifest["shared"] = shared
     plan_id = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return SplitPlan(path, rev, original, hub, children, plan_id, manifest, blockers, findings)
 
@@ -241,47 +253,56 @@ def check_restore(config, path, original, children, *, hub=b"", ranges=()):
         raise EditError(blockers[0], "Cannot safely restore the original and remove split children.")
 
 
-def plan_note_split(config, path, destination_folder=None, max_bytes=None, cursor=None):
-    if cursor is not None:
-        match = isinstance(cursor, str) and re.fullmatch(r"split1-([0-9a-f]{64})-([1-9][0-9]{0,18})", cursor)
-        if not match:
-            raise EditError("INVALID_CURSOR", "Use a split plan cursor.")
+def plan_note_split(config, path, max_bytes=None, cursor=None):
     try:
-        plan = build_plan(config, path, destination_folder, max_bytes)
+        plan = build_plan(config, path, max_bytes)
     except EditError:
         if cursor is not None:
             raise EditError("STALE_PLAN", "Cannot reproduce this plan. Start a new plan.") from None
         raise
+    return plan_page(plan, cursor, config.max_read_response_bytes)
+
+
+def plan_page(plan, cursor, budget, *, handle=None, undo_available=None):
     manifest = plan.manifest
+    plan_id = handle or plan.plan_id
+    scope = plan_id[:24] if handle else plan_id
     index = 0
     if cursor is not None:
-        if match[1] != plan.plan_id:
+        match = isinstance(cursor, str) and re.fullmatch(r"split2-([0-9a-f]{24}|[0-9a-f]{64})-([1-9][0-9]{0,18})", cursor)
+        if not match:
+            raise EditError("INVALID_CURSOR", "Use a split plan cursor.")
+        if match[1] != scope:
             raise EditError("STALE_PLAN", "The split plan changed. Start a new plan.")
         index = int(match[2])
     entries = manifest["children"]
     total = len(entries) + len(plan.findings)
-    if index >= total:
+    if cursor is not None and index >= total:
         raise EditError("INVALID_CURSOR", "The split position is outside this plan.")
-    page = {"kind": "note_split_plan", "version": VERSION, "plan_id": plan.plan_id,
+    page = {"kind": "note_split_plan", "version": 1, "plan_id": plan_id,
             "resolved_path": plan.path, "revision": plan.revision, "max_bytes": manifest["max_bytes"],
             "applicable": not plan.blockers, "blockers": plan.blockers, "hub_bytes": len(plan.hub),
             "hub_revision": manifest["hub_revision"], "copied_fields": manifest["copied_fields"],
             "child_count": len(entries), "finding_count": len(plan.findings),
             "children": [], "findings": [], "next_cursor": None}
-    budget = config.max_read_response_bytes
+    if handle is not None:
+        entries = [{"filename": posixpath.basename(item["path"])} for item in entries]
+        page = {key: value for key, value in page.items()
+                if key not in {"version", "hub_bytes", "hub_revision", "copied_fields", "finding_count"}}
+        page["undo_available"] = undo_available
     if not index:
         # A later finding can be much larger than a child descriptor.
         for i in range(1, total):
             field = "children" if i < len(entries) else "findings"
             item = entries[i] if i < len(entries) else plan.findings[i - len(entries)]
-            following = f"split1-{plan.plan_id}-{i+1}" if i+1 < total else None
+            following = f"split2-{scope}-{i+1}" if i+1 < total else None
             if not fits({**page, field: [item], "next_cursor": following}, budget):
                 raise EditError("INVALID_PAGE_BUDGET", "Increase the server response limit to display this plan.")
     while index < total:
         bucket = page["children"] if index < len(entries) else page["findings"]
         bucket.append(entries[index] if index < len(entries) else plan.findings[index - len(entries)])
         previous = page["next_cursor"]
-        page["next_cursor"] = f"split1-{plan.plan_id}-{index + 1}" if index + 1 < total else None
+        page["next_cursor"] = f"split2-{scope}-{index + 1}" if index + 1 < total else None
         if not fits(page, budget):
             bucket.pop()
             if not previous:
@@ -289,6 +310,8 @@ def plan_note_split(config, path, destination_folder=None, max_bytes=None, curso
             page["next_cursor"] = previous
             break
         index += 1
+    if not fits(page, budget):
+        raise EditError("INVALID_PAGE_BUDGET", "Increase the server response limit to display this plan.")
     preview = plan.hub[metadata(plan.original)[0]:][:512].decode(errors="ignore")
     if fits({**page, "hub_preview": preview}, budget):
         page["hub_preview"] = preview

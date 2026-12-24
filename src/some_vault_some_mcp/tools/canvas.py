@@ -57,6 +57,7 @@ async def create_canvas(
     edges: list[dict] | None = None,
     blocked_suffixes: list[str] | None = None,
     blocked_message: str = "",
+    *, resolve_target=None,
 ) -> str:
     if blocked_suffixes:
         check_blocked_suffixes(path, blocked_suffixes, blocked_message)  # raises ValueError
@@ -78,7 +79,8 @@ async def create_canvas(
                 nd.setdefault("x", x)
                 nd.setdefault("y", y)
             if nd.get("type") == "file" and nd.get("file"):
-                nd["file"] = _resolve_file_node_target(vault_path, nd["file"])
+                nd["file"] = (resolve_target(nd["file"]) if resolve_target else
+                              _resolve_file_node_target(vault_path, nd["file"]))
             canvas.nodes.append(CanvasNode(**nd))
 
     if edges:
@@ -135,6 +137,7 @@ async def add_canvas_node(
     width: int = 250,
     height: int = 60,
     color: str | None = None,
+    *, resolve_target=None,
 ) -> dict:
     resolved_path = ensure_canvas_extension(canvas_path)
     try:
@@ -143,7 +146,7 @@ async def add_canvas_node(
         raise ValueError(str(e))
 
     if node_type == "file" and file:
-        file = _resolve_file_node_target(vault_path, file)
+        file = resolve_target(file) if resolve_target else _resolve_file_node_target(vault_path, file)
 
     node_id = generate_canvas_id()
     result = {}
@@ -189,6 +192,7 @@ async def update_canvas_node(
     file: str | None = None,
     url: str | None = None,
     label: str | None = None,
+    *, resolve_target=None,
 ) -> None:
     resolved_path = ensure_canvas_extension(canvas_path)
     try:
@@ -197,7 +201,7 @@ async def update_canvas_node(
         raise ValueError(str(e))
 
     if file is not None:
-        file = _resolve_file_node_target(vault_path, file)
+        file = resolve_target(file) if resolve_target else _resolve_file_node_target(vault_path, file)
 
     updates = {
         k: v for k, v in {

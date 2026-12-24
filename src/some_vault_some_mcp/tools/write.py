@@ -28,6 +28,7 @@ from some_vault_some_mcp.core.frontmatter import (
     update_frontmatter,
 )
 from some_vault_some_mcp.core.note_source import EditError, body_offset
+from some_vault_some_mcp.core.split_references import _Candidates, _PARSER, hub_target
 from some_vault_some_mcp.core.paths import (
     check_blocked_suffixes,
     discoverable_note_path,
@@ -314,6 +315,24 @@ def _check_yaml_links(view, rewritten, changes, target_name):
         raise ValueError("Cannot safely rewrite a frontmatter link. Update this referrer manually.")
 
 
+_HUB_LINK = re.compile(r"(?m)^- \[Part [1-9][0-9]*\]\((?P<target>[^\s()]+)\)\r?$")
+
+
+def _hub_links(text):
+    matches = list(_HUB_LINK.finditer(text))
+    if not matches:
+        return
+    raw = text.encode()
+    start = len(raw[:body_offset(raw)].decode())
+    body = text[start:]
+    lines = [0, *(item.end() for item in re.finditer(r"\r\n?|\n", body))]
+    live = {start + lines[token.map[0]] for token in _PARSER.parse(body)
+            if token.type == "inline" and any(item.type == "link_open" for item in token.children or ())}
+    for match in matches:
+        if match.start() in live:
+            yield match
+
+
 def _plan_links(vault_path, scanned, old, new, failed, skipped):
     """Check the projected graph before committing any rename or link changes."""
     paths = list(scanned)
@@ -327,6 +346,11 @@ def _plan_links(vault_path, scanned, old, new, failed, skipped):
     contents[new] = contents.pop(old)
     projected = sorted(contents)
     after_aliases = build_alias_map(projected, contents)
+    markdown_before, markdown_after = _Candidates(), _Candidates()
+    for rel in paths:
+        markdown_before.add(rel)
+    for rel in projected:
+        markdown_after.add(rel)
     # Like the resolver, strip .md before lowercasing (Greek final sigma).
     target_name = new[:-3]
     if any(rel != old and rel[:-3] == old[:-3] for rel in paths):
@@ -349,7 +373,7 @@ def _plan_links(vault_path, scanned, old, new, failed, skipped):
             text = None
         # Bare CR is a line break, but character offsets must still match the original.
         view = re.sub(r"\r(?!\n)", "\n", text) if text is not None else contents[dest]
-        changes = []
+        wiki_changes = []
         alias_only = False
         expected_links = []
         for start, link in iter_wikilinks(view):
@@ -360,7 +384,7 @@ def _plan_links(vault_path, scanned, old, new, failed, skipped):
                 continue
             if target == old and resolve_wikilink(base, rel, paths) == old:
                 if base != target_name:
-                    changes.append((start, start + len(base)))
+                    wiki_changes.append((start, start + len(base)))
                     link["target"] = target_name + link["target"][len(base):]
                 continue
             expected = new if target == old else target
@@ -370,6 +394,32 @@ def _plan_links(vault_path, scanned, old, new, failed, skipped):
 
         if text is None:
             continue
+        changes = [(start, stop, target_name) for start, stop in wiki_changes]
+        try:
+            for match in _hub_links(view):
+                target = match["target"]
+                base = re.split(r"[?#]", target, maxsplit=1)[0]
+                if not base or re.match(r"^(?:[\w+.-]+:|/)", base):
+                    continue
+                before, _ = markdown_before.resolve(rel, "link", target)
+                if not before:
+                    continue
+                expected = {new if path == old else path for path in before}
+                projected_target = markdown_after.resolve(dest, "link", target)[0]
+                if expected == projected_target and old not in before:
+                    continue
+                if len(expected) != 1 or len(before) != 1:
+                    raise ValueError(f"Move would redirect a split hub link in '{rel}'.")
+                target_path, = expected
+                replacement = hub_target(dest, target_path)
+                if markdown_after.resolve(dest, "link", replacement + target[len(base):])[0] != expected:
+                    raise ValueError(f"Cannot safely rewrite the split hub link in '{rel}'.")
+                if replacement != base:
+                    start = match.start("target")
+                    changes.append((start, start + len(base), replacement))
+        except EditError as exc:
+            failed.append({"path": dest, "error": str(exc)})
+            continue
         if not changes:
             if alias_only:
                 skipped.append(dest)
@@ -378,8 +428,8 @@ def _plan_links(vault_path, scanned, old, new, failed, skipped):
             raise ValueError(f"Cannot safely rewrite a shared note path: {rel}")
         pieces = []
         cursor = 0
-        for start, stop in changes:
-            pieces.extend((text[cursor:start], target_name))
+        for start, stop, replacement in sorted(changes):
+            pieces.extend((text[cursor:start], replacement))
             cursor = stop
         pieces.append(text[cursor:])
         rewritten = "".join(pieces)
@@ -387,7 +437,8 @@ def _plan_links(vault_path, scanned, old, new, failed, skipped):
         if [link for _, link in iter_wikilinks(after)] != expected_links:
             raise ValueError(f"Move would change wikilink syntax in '{rel}'. Choose another destination.")
         try:
-            _check_yaml_links(view, after, changes, target_name)
+            if wiki_changes:
+                _check_yaml_links(view, after, wiki_changes, target_name)
         except (ValueError, EditError, yaml.YAMLError) as exc:
             failed.append({"path": dest, "error": str(exc)})
             continue

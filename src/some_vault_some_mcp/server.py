@@ -76,7 +76,7 @@ def _check_index_gate(gate: "IndexGate | None", tool_name: str) -> str | None:
 
 
 def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gate: IndexGate | None = None,
-                 *, navigation_only: bool = False) -> FastMCP:
+                 *, navigation_only: bool = False, catalog=None) -> FastMCP:
     """Create and configure the FastMCP server with all tools registered."""
     mcp = FastMCP("some-vault-some-mcp")
 
@@ -129,7 +129,10 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
             "destructiveHint": default_name in _DESTRUCTIVE,
             "idempotentHint": default_name in _IDEMPOTENT,
         }
-        mcp.tool(name=name, description=desc, annotations=annotations, **kwargs)(fn)
+        if catalog is not None:
+            catalog[default_name] = (name, desc, annotations, fn)
+        else:
+            mcp.tool(name=name, description=desc, annotations=annotations, **kwargs)(fn)
         return name
 
     arguments = register_notes(mcp, _reg, config, limits, names, navigation_only)
@@ -138,7 +141,8 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
 
     # Startup is single-threaded. Recover before exposing any write operation.
     from .tools.split import recover_note_splits
-    recover_note_splits(config)
+    if catalog is None:
+        recover_note_splits(config)
 
     # ── search ──────────────────────────────────────────────────────────
     def search(

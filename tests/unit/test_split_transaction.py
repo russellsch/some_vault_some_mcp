@@ -2,6 +2,7 @@
 
 import os
 import platform
+import secrets
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -9,7 +10,8 @@ import pytest
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import split_storage as storage
 from some_vault_some_mcp.core.note_source import EditError, fits, read_snapshot
-from some_vault_some_mcp.core.note_split import build_plan
+from some_vault_some_mcp.core.note_split import _build_plan, build_plan
+from some_vault_some_mcp.core.split_transaction import Transaction
 from some_vault_some_mcp.tools.split import (
     apply_note_split, finalize_note_split, get_note_split_status,
     recover_note_splits, undo_note_split,
@@ -37,6 +39,15 @@ def vault(tmp_path):
 async def apply(vault):
     _, config, plan = vault
     return await apply_note_split(config, plan.path, plan.plan_id, plan.revision, max_bytes=22)
+
+
+
+def legacy_apply(config, plan):
+    def run(store, config):
+        tx = Transaction(store, config, secrets.token_hex(16))
+        return tx.apply(plan, plan.manifest["max_bytes"])
+
+    return storage.confined(config, run)
 
 
 async def test_transaction(vault):
@@ -170,7 +181,8 @@ async def test_swapped_destination_cannot_receive_link_outside_vault(vault, monk
     folder = root / "destination"
     folder.mkdir()
     outside = root.parent / "outside"
-    plan = build_plan(config, "Long.md", "destination", 22)
+    (root / "Long.md").rename(folder / "Long.md")
+    plan = build_plan(config, "destination/Long.md", 22)
     link = os.link
 
     def swap_folder():
@@ -187,10 +199,10 @@ async def test_swapped_destination_cannot_receive_link_outside_vault(vault, monk
     monkeypatch.setattr(os, "link", swap_after_open)
     with ThreadPoolExecutor(1) as external:
         external.submit(lambda: None).result()  # The external actor runs outside the confined thread.
-        result = await apply_note_split(config, plan.path, plan.plan_id, plan.revision, "destination", 22)
+        result = await apply_note_split(config, plan.path, plan.plan_id, plan.revision, 22)
     assert result["state"] == "NEEDS_ATTENTION"
-    assert not list(outside.iterdir())
-    assert (root / plan.path).read_bytes() == ORIGINAL
+    assert list(outside.iterdir()) == [outside / "Long.md"]
+    assert (outside / "Long.md").read_bytes() == ORIGINAL
 
 
 def test_discovery_paging_and_unknown_journal(vault):
@@ -212,8 +224,12 @@ def test_discovery_paging_and_unknown_journal(vault):
 
 
 @pytest.mark.parametrize("point", ["first_child", "handoff", "hub", "restored", "quarantined", "deleting"])
-async def test_resume_after_crash(vault, monkeypatch, point):
+@pytest.mark.parametrize("legacy_cross_folder", [False, True])
+async def test_resume_after_crash(vault, monkeypatch, point, legacy_cross_folder):
     root, config, plan = vault
+    if legacy_cross_folder:
+        (root / "children").mkdir()
+        plan = _build_plan(config, plan.path, 22, version=1, destination_folder="children")
     publish, move, remove = storage.Storage.publish, storage.Storage.move, storage.Storage.remove
 
     def interrupted_publish(store, src, dst):
@@ -237,12 +253,14 @@ async def test_resume_after_crash(vault, monkeypatch, point):
         patch.setattr(storage.Storage, "publish", interrupted_publish)
         patch.setattr(storage.Storage, "move", interrupted_move)
         patch.setattr(storage.Storage, "remove", interrupted_remove)
-        sid = (await apply(vault))["split_id"]
+        result = legacy_apply(config, plan) if legacy_cross_folder else await apply(vault)
+        sid = result["split_id"]
         if point == "deleting":
             await finalize_note_split(config, sid)
         else:
             await undo_note_split(config, sid)
     recover_note_splits(config)
+    config.enable_note_split_apply = False
     first = get_note_split_status(config)
     recover_note_splits(config)
     assert get_note_split_status(config) == first
@@ -280,7 +298,7 @@ def test_crash_at_every_sync(tmp_path, monkeypatch, phase):
                 raise Crash
 
         def run():
-            return storage.confined(config, tx.apply, plan.path, plan.plan_id, plan.revision, None, 22)
+            return storage.confined(config, tx.apply, plan.path, plan.plan_id, plan.revision, 22)
 
         validate = tx.Transaction.validate
 
@@ -694,8 +712,8 @@ async def test_status_cursors_for_long_child_paths(vault, length):
     root, config, _ = vault
     folder = "x" * length
     (root / folder).mkdir()
-    plan = build_plan(config, "Long", folder, 22)
-    sid = (await apply_note_split(config, plan.path, plan.plan_id, plan.revision, folder, 22))["split_id"]
+    plan = _build_plan(config, "Long", 22, version=1, destination_folder=folder)
+    sid = legacy_apply(config, plan)["split_id"]
     config.max_read_response_bytes = 512
     if length == 240:
         with pytest.raises(EditError) as exc:
@@ -720,12 +738,11 @@ async def test_recovery_syncs_visible_source_before_success(vault, monkeypatch, 
     import errno
 
     root, config, _ = vault
-    (root / "children").mkdir()
     source = root / "Long.md"
-    plan = build_plan(config, source.name, "children", 22)
+    plan = build_plan(config, source.name, 22)
 
     async def publish():
-        return await apply_note_split(config, source.name, plan.plan_id, plan.revision, "children", 22)
+        return await apply_note_split(config, source.name, plan.plan_id, plan.revision, 22)
 
     if undo:
         sid = (await publish())["split_id"]
@@ -756,8 +773,8 @@ async def test_read_only_child_folder_blocks_undo_recovery(vault):
     root, config, _ = vault
     children = root / "children"
     children.mkdir()
-    plan = build_plan(config, "Long.md", "children", 22)
-    sid = (await apply_note_split(config, plan.path, plan.plan_id, plan.revision, "children", 22))["split_id"]
+    plan = _build_plan(config, "Long.md", 22, version=1, destination_folder="children")
+    sid = legacy_apply(config, plan)["split_id"]
     children.chmod(0o500)
     try:
         if os.access(children, os.W_OK):
@@ -770,3 +787,13 @@ async def test_read_only_child_folder_blocks_undo_recovery(vault):
         children.chmod(0o700)
     recover_note_splits(config)
     assert get_note_split_status(config, sid)["state"] == "UNDONE"
+
+
+async def test_unapplied_v1_handle_requires_replanning(vault):
+    root, config, plan = vault
+    legacy = _build_plan(config, plan.path, 22, version=1)
+    with pytest.raises(EditError) as error:
+        await apply_note_split(config, legacy.path, legacy.plan_id, legacy.revision, 22)
+    assert error.value.code == "STALE_PLAN"
+    assert list(root.iterdir()) == [root / plan.path]
+    assert (root / plan.path).read_bytes() == ORIGINAL

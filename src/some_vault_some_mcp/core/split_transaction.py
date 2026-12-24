@@ -31,17 +31,27 @@ def _load(store, path, split_id):
     checksum, _, body = raw.partition(b"\n")
     require(info.st_nlink == 1 and revision(body).encode() == checksum)
     data = json.loads(body)
-    require(isinstance(data, dict) and data["id"] == split_id and data["version"] == 1)
+    require(isinstance(data, dict) and data["id"] == split_id and data["version"] in (1, 2))
     require(data["state"] in STABLE | {ATTENTION, "PREPARING", "CHILDREN_READY",
                                      "SOURCE_MOVED", "ROLLING_BACK", "UNDOING", "FINALIZING"})
     for path in data["paths"]:
-        note_split.check_split_path(path)
+        note_split.check_split_path(path, shared=bool(data.get("owner")))
         require(path.lower().endswith(".md"))
     require(data["paths"] and len(set(data["paths"])) == len(data["paths"]))
     manifest = data["manifest"]
     encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     require(hashlib.sha256(encoded).hexdigest() == data["plan"])
     require(data["paths"] == [manifest["path"], *(item["path"] for item in manifest["children"])])
+    require(manifest["version"] == data["version"])
+    if data["version"] == 2:
+        owner = data["owner"]
+        require(manifest["shared"] is bool(owner))
+        require(owner is None or isinstance(owner, list) and len(owner) == 2 and
+                all(isinstance(part, str) and part for part in owner))
+        require(len({os.path.dirname(path) for path in data["paths"]}) == 1)
+    else:
+        require("owner" not in data and manifest["destination_folder"] ==
+                (data["destination"] if data["destination"] is not None else os.path.dirname(data["paths"][0])))
     require(data["source"]["hash"] == manifest["revision"])
     require(isinstance(data["files"], dict) and 0 <= data["count"] < len(data["paths"]))
     if data["state"] in STABLE:
@@ -74,7 +84,8 @@ class Transaction:
         self.pending_update = self.s.stat(self.private("next")) is not None
         if self.pending_update:
             pending = _load(self.s, self.private("next"), self.id)
-            require(pending["seq"] == self.d["seq"] + 1 and pending["plan"] == self.d["plan"])
+            require(pending["seq"] == self.d["seq"] + 1 and pending["plan"] == self.d["plan"] and
+                    pending.get("owner") == self.d.get("owner"))
             if resume:
                 self.s.move(self.private("next"), self.private(JOURNAL), replace_journal=True)
                 self.pending_update = False
@@ -146,8 +157,10 @@ class Transaction:
         for i in range(1, self.d["count"] + 1):
             self.output(i, public=True)
             published.add(self.paths[i])
-        plan = note_split.build_plan(self.config, self.paths[0], self.d["destination"],
-                                     self.d["target"], original=original, published=published)
+        plan = note_split._build_plan(self.config, self.paths[0], self.d["target"],
+                                      version=self.d["version"], shared=bool(self.d.get("owner")),
+                                      destination_folder=self.d.get("destination"),
+                                      original=original, published=published)
         if plan.plan_id != self.d["plan"] or plan.hub != self.output(0):
             raise EditError("STALE_PLAN", "Plan changed during publication.")
         plan.require_safe()
@@ -163,7 +176,7 @@ class Transaction:
                 [info.st_uid, info.st_gid, info.st_mode] == self.d["metadata"])
         return raw
 
-    def apply(self, plan, destination, target):
+    def apply(self, plan, target, owner=None):
         self.paths = [plan.path, *plan.children]
         info, raw = self.s.read(plan.path, self.config.max_source_bytes, sync=True)
         if info.st_uid != os.geteuid() or not info.st_mode & 0o400 or info.st_nlink != 1:
@@ -175,14 +188,23 @@ class Transaction:
                 raise EditError("STALE_PLAN", "Destination already exists.")
         if not self.s.stat(ROOT):
             self.s.mkdir(ROOT)
+        folder = self.folder
+        if owner is not None:
+            self.folder = f"{ROOT}/.initial-{self.id}"
         self.s.mkdir(self.folder)
         self.files = {}
-        self.d = dict(version=1, id=self.id, state="PREPARING", seq=0,
+        self.d = dict(version=plan.manifest["version"], id=self.id, state="PREPARING", seq=0,
                       paths=self.paths, files=self.files, count=0, pending=None,
-                      plan=plan.plan_id, manifest=plan.manifest, destination=destination,
+                      plan=plan.plan_id, manifest=plan.manifest,
                       target=target, dirs=dict(self.s.directories),
                       source=dict(inode=identity(info), hash=plan.revision, size=len(raw)),
                       metadata=[info.st_uid, info.st_gid, info.st_mode], xattrs={})
+        if self.d["version"] == 1:
+            self.d["destination"] = plan.manifest["destination_folder"]
+        else:
+            self.d["owner"] = owner
+        if owner is not None:
+            self.d["dirs"][folder] = self.d["dirs"].pop(self.folder)
         try:
             self.save()
         except (OSError, EditError):
@@ -190,6 +212,10 @@ class Transaction:
             if not self.s.entries(self.folder):
                 self.s.remove(self.folder, directory=True)
             raise
+        if owner is not None:
+            self.s.move(self.folder, folder)
+            self.s.directories[folder] = self.s.directories.pop(self.folder)
+            self.folder = folder
         self.stage("backup", raw)
         hashes = [plan.manifest["hub_revision"], *(child["revision"] for child in plan.manifest["children"])]
         for i, output in enumerate([plan.hub, *plan.children.values()]):
@@ -428,14 +454,38 @@ def _recover(store, config, name, *, rollback=False):
         return {"split_id": name, "state": ATTENTION, "action": "Preserve files for manual inspection."}
 
 
-def recover_note_splits(config):
+def recover_note_splits(config, vault=None):
     def recover(store, config):
         for name in _entries(store):
             if ID.fullmatch(name):
-                _recover(store, config, name)
+                try:
+                    owner = Transaction(store, config, name).load().d.get("owner")
+                except _FAILURES:
+                    if vault is None:
+                        _recover(store, config, name)
+                    continue
+                if (owner[0] if owner else None) == vault:
+                    _recover(store, config, name)
             elif name.startswith(".done-") and ID.fullmatch(name[6:]):
                 with suppress(*_FAILURES):
-                    _finish(store, f"{ROOT}/{name}", name[6:])
+                    marker = f"{ROOT}/{name}"
+                    owner = _terminal(store, marker, name[6:]).get("owner")
+                    if (owner[0] if owner else None) == vault:
+                        _finish(store, marker, name[6:])
+            elif vault is not None and name.startswith(".initial-") and ID.fullmatch(name[9:]):
+                with suppress(*_FAILURES):
+                    split_id = name[9:]
+                    folder = f"{ROOT}/{name}"
+                    require(not store.stat(f"{ROOT}/{split_id}"))
+                    contents = store.entries(folder)
+                    if contents:
+                        require(contents == [JOURNAL])
+                        data = _load(store, f"{folder}/{JOURNAL}", split_id)
+                        require(data["state"] == "PREPARING" and data["seq"] == 1 and not data["files"] and
+                                data["owner"][0] == vault and data["dirs"][f"{ROOT}/{split_id}"] ==
+                                identity(store.stat(folder)))
+                        store.remove(f"{folder}/{JOURNAL}")
+                    store.remove(folder, directory=True)
 
     with suppress(*_FAILURES):
         with Storage(config.vault_path) as store:
@@ -444,7 +494,7 @@ def recover_note_splits(config):
         confined(config, recover)
 
 
-def inspect_journals(config):
+def inspect_journals(config, *, owners=None, visible=None):
     result = {}
     warning = False
     try:
@@ -467,6 +517,11 @@ def inspect_journals(config):
                     else:
                         tx = Transaction(store, config, name).load()
                         data = tx.d
+                    if visible is not None and not visible(data):
+                        continue
+                    if owners is not None:
+                        owners[name] = data.get("owner")
+                    if marker not in names:
                         writable = {tx.folder}
                         needs_write = tx.pending_update or data["state"] not in STABLE
                         if not needs_write:
@@ -488,26 +543,28 @@ def inspect_journals(config):
                             state = "RECOVERY_PENDING"
                     result[name] = (state, data["paths"], data["seq"], data["plan"], "backup" in data["files"])
                 except _FAILURES:
-                    result[name] = (ATTENTION, [], 0, None, False)
+                    if visible is None:
+                        result[name] = (ATTENTION, [], 0, None, False)
     except _FAILURES:
         warning = True
     return result, warning
 
 
-def apply(store, config, path, plan_id, expected_revision, destination, target):
+def apply(store, config, path, plan_id, expected_revision, target, owner=None, authorize=None):
     entries, warning = inspect_journals(config)
     if warning or any(entry[0] not in STABLE for entry in entries.values()):
-        raise EditError(ATTENTION, "Inspect outstanding split journals first.")
-    plan = note_split.build_plan(config, path, destination, target)
-    if plan.plan_id != plan_id or plan.revision != expected_revision:
+        raise EditError(ATTENTION, "The split could not start safely.")
+    plan = note_split.build_plan(config, path, target, shared=owner is not None)
+    tx = Transaction(store, config, secrets.token_hex(16))
+    reviewed_id = authorize(plan, tx.id) if authorize is not None else plan.plan_id
+    if reviewed_id != plan_id or plan.revision != expected_revision:
         raise EditError("STALE_PLAN", "Recompute the split plan before applying.")
     plan.require_safe()
-    tx = Transaction(store, config, secrets.token_hex(16))
     try:
-        return tx.apply(plan, destination, target)
+        return tx.apply(plan, target, owner)
     except _FAILURES as error:
         if tx.s.stat(ROOT) and tx.s.stat(tx.folder):
-            result = _recover(tx.s, config, tx.id, rollback=True)
+            result = _recover(tx.s, config, tx.id, rollback=owner is None)
             if result["state"] != "FINALIZED":
                 return result
         if isinstance(error, EditError):
@@ -517,9 +574,20 @@ def apply(store, config, path, plan_id, expected_revision, destination, target):
         unsupported()
 
 
-def change(store, config, split_id, action):
+def change(store, config, split_id, action, owner=None, authorize=None):
+    if owner is not None:
+        tx = Transaction(store, config, split_id).load()
+        if tx.d.get("owner") != owner:
+            raise EditError("NOT_FOUND", "Split journal not found.")
+        if tx.pending_update:
+            raise EditError(ATTENTION, "The split could not start safely.")
+        authorize(tx.d)
     try:
-        tx = Transaction(store, config, split_id).load(resume=True)
+        if owner is None:
+            tx = Transaction(store, config, split_id).load()
+            if tx.d.get("owner") is not None:
+                raise EditError("NOT_FOUND", "Split journal not found.")
+            tx.load(resume=True)
         if tx.d["state"] not in STABLE or action == "undo" and tx.d["state"] != "HUB_COMMITTED":
             raise EditError("INVALID_STATE", "This operation is unavailable in the current state.")
         return tx.undo() if action == "undo" else tx.finalize()

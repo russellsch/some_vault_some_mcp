@@ -12,6 +12,7 @@ import stat
 import tempfile
 import unicodedata
 from collections.abc import Callable
+from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -20,6 +21,10 @@ from weakref import WeakValueDictionary
 # caller, then also coalesce case and Unicode aliases on insensitive volumes.
 _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _generations: dict[str, int] = {}
+
+
+# Request-local validation at the last boundary before publication.
+write_guard = ContextVar("write_guard", default=None)
 
 
 def _key(path: str) -> str:
@@ -61,6 +66,8 @@ async def atomic_replace_bytes(full_path: str, content: bytes, verify: Callable[
             stream.write(content)
         os.chmod(staged, mode)
         verify()
+        if guard := write_guard.get():
+            guard(full_path, content)
         os.replace(staged, full_path)
         mark_mutation(full_path)
     except BaseException:
@@ -87,6 +94,8 @@ async def atomic_write(full_path: str, content: str) -> None:
             os.chmod(str(tmp), os.stat(full_path).st_mode)
         except FileNotFoundError:
             pass  # new file — keep default mode
+        if guard := write_guard.get():
+            guard(full_path, tmp.read_bytes())
         os.replace(str(tmp), full_path)
         mark_mutation(full_path)
     except Exception:
@@ -106,6 +115,21 @@ async def atomic_create(full_path: str, content: str) -> None:
     Caller must hold the per-path lock (use with_file_lock).
     """
     p = Path(full_path)
+    if guard := write_guard.get():
+        from .exclusive_move import exclusive_move
+        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".create-")
+        try:
+            raw = content.encode()
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            guard(full_path, raw)
+            exclusive_move(tmp, p, p.parent)
+            mark_mutation(full_path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        return
     tmp = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
     try:
         tmp.write_text(content, encoding="utf-8")

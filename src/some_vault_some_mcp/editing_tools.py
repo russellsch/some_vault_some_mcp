@@ -217,7 +217,7 @@ def register_notes(mcp, register, config, limits, names, navigation_only):
     return middleware
 
 
-def _bound_sdk(mcp, middleware, current_uri):
+def _bound_sdk(mcp, middleware, current_uri, *, shared=False):
     """Bound converted results and capture resource URIs before FastMCP canonicalizes them."""
     server = mcp._mcp_server
 
@@ -242,10 +242,14 @@ def _bound_sdk(mcp, middleware, current_uri):
             server_meta.reset(token)
 
     async def read(ctx, call_next, uri):
-        if not isinstance(uri, str) or not (uri.startswith("obsidian://note/") or uri == "obsidian://daily"):
+        if not isinstance(uri, str) or not (shared or uri.startswith("obsidian://note/") or uri == "obsidian://daily"):
             return await call_next(ctx)
         error = MCPError(code=-32602, message="Invalid or oversized note resource.")
         nested = uri.startswith("obsidian://note/") and "/" in uri.removeprefix("obsidian://note/")
+        if shared:
+            import re
+            if not re.fullmatch(r"obsidian://(?:vault/[A-Za-z0-9_.-]+/)?(?:note/[^/?#]+|daily|tags)", uri):
+                raise error
         if wire_size("", uri=uri) > middleware.budget or nested:
             raise error
         token = current_uri.set(uri)
@@ -263,19 +267,17 @@ def _bound_sdk(mcp, middleware, current_uri):
 
 
 def _register_splits(expose, config):
-    async def plan_note_split(path: str, destination_folder: _OptionalText = None,
-                              max_bytes: _OptionalInt = None, cursor: _OptionalText = None):
+    async def plan_note_split(path: str, max_bytes: _OptionalInt = None, cursor: _OptionalText = None):
         from .core.note_split import plan_note_split as plan
-        return await to_thread.run_sync(plan, config, path, destination_folder, max_bytes, cursor)
+        return await to_thread.run_sync(plan, config, path, max_bytes, cursor)
 
     async def get_note_split_status(split_id: _OptionalText = None, cursor: _OptionalText = None):
         from .tools.split import get_note_split_status as status
         return await to_thread.run_sync(status, config, split_id, cursor)
 
-    async def apply_note_split(path: str, plan_id: str, expected_revision: str,
-                               destination_folder: _OptionalText = None, max_bytes: _OptionalInt = None):
+    async def apply_note_split(path: str, plan_id: str, expected_revision: str, max_bytes: _OptionalInt = None):
         from .tools.split import apply_note_split as apply
-        return await apply(config, path, plan_id, expected_revision, destination_folder, max_bytes)
+        return await apply(config, path, plan_id, expected_revision, max_bytes)
 
     async def undo_note_split(split_id: str):
         from .tools.split import undo_note_split as undo
@@ -285,7 +287,7 @@ def _register_splits(expose, config):
         from .tools.split import finalize_note_split as finalize
         return await finalize(config, split_id)
 
-    expose(plan_note_split, "Preview a Markdown split without writing. max_bytes targets child size. "
+    expose(plan_note_split, "Preview a split into sibling Markdown files without writing. max_bytes targets child size. "
            "Inspect blockers, children and references. Repeat identical settings with cursor for more.")
     expose(get_note_split_status, "List pending splits, or inspect one split_id and recovery steps. Continue with cursor.")
     if config.enable_note_split_apply and config.note_split_grammar == "basic-v1":

@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+from array import array
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,7 +35,7 @@ BATCH_SIZE = 50
 SCHEMA_VERSION = 4  # v4 adds raw chunk anchors
 
 _GENERATION_RE = re.compile(r"^vault_chunks__gen_[0-9a-f]{32}$")
-_reindex_lock = threading.RLock()
+_reindex_locks: dict[str, threading.RLock] = {}
 _database_lock_state = threading.local()
 _state_lock = threading.Lock()
 _cutover_locks_guard = threading.Lock()
@@ -185,6 +186,7 @@ class VaultScan:
     skipped: set[str] = field(default_factory=set)
     errors: list[str] = field(default_factory=list)
     complete: bool = True
+    uncertain_prefixes: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -199,6 +201,11 @@ _runtime_states: dict[str, _IndexRuntimeState] = {}
 
 def _state_key(db_path: str) -> str:
     return str(Path(db_path).expanduser().resolve())
+
+
+def _reindex_lock(db_path: str):
+    with _state_lock:
+        return _reindex_locks.setdefault(_state_key(db_path), threading.RLock())
 
 
 def _get_runtime_state(db_path: str) -> _IndexRuntimeState:
@@ -350,6 +357,11 @@ def _generation_identity(db_path, name):
     return identities.get(name) if isinstance(identities, dict) else None
 
 
+def _generation_coverage(db_path, name):
+    coverage = (_read_manifest(db_path) or {}).get("coverage", {})
+    return coverage.get(name) if isinstance(coverage, dict) else None
+
+
 def _compatible(db_path, name, table, provider) -> bool:
     from .embeddings import embedding_identity
 
@@ -363,7 +375,20 @@ def ranked_table_reader(db_path, provider):
         yield table if _compatible(db_path, name, table, provider) else None
 
 
-def has_compatible_index(db_path, provider) -> bool:
+@contextmanager
+def shared_generation_reader(db_path, provider):
+    with active_table_reader(db_path, provider.dimensions) as (_, table, name, _):
+        coverage = _generation_coverage(db_path, name)
+        if coverage is None or not _compatible(db_path, name, table, provider):
+            yield None, None, None
+        else:
+            yield table, name, coverage
+
+
+def has_compatible_index(db_path, provider, *, shared=False) -> bool:
+    if shared:
+        with shared_generation_reader(db_path, provider) as (table, _, _):
+            return table is not None
     with ranked_table_reader(db_path, provider) as table:
         return table is not None
 
@@ -472,33 +497,57 @@ def _arrow_schema(dimensions: int):
     ])
 
 
-def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False) -> VaultScan:
+def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
+                         excluded_dirs=None, may_visit=None, may_read=None,
+                         check_cancelled=None) -> VaultScan:
     from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded
 
     vault = Path(vault_path)
     vault_root = vault.resolve()
     result = VaultScan()
+    shared = excluded_dirs is not None
+
+    def excluded(rel):
+        return is_index_excluded(rel, excluded_dirs)
 
     def visit(directory: Path, rel_dir: str = "") -> None:
+        if check_cancelled:
+            check_cancelled()
         try:
-            entries = list(os.scandir(directory))
+            with os.scandir(directory) as iterator:
+                entries = list(iterator)
         except OSError as exc:
             result.complete = False
             result.errors.append(f"{rel_dir or '.'}: {exc}")
+            result.uncertain_prefixes.add(rel_dir)
             return
         for entry in entries:
-            rel = (f"{rel_dir}/{entry.name}" if rel_dir else entry.name).replace("\\", "/")
+            if check_cancelled:
+                check_cancelled()
+            if shared and "\\" in entry.name:
+                continue
+            rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+            rel = rel if shared else rel.replace("\\", "/")
             path = Path(entry.path)
+            directory_probe = True
             try:
+                if shared and (entry.is_symlink() or (os.name == "nt" and getattr(
+                        entry.stat(follow_symlinks=False), "st_file_attributes", 0
+                ) & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+                    continue
                 if entry.is_dir(follow_symlinks=False):
-                    if not is_index_excluded(f"{rel}/_"):
+                    if (not excluded(f"{rel}/_") and (may_visit is None or may_visit(rel))
+                            and (not shared or not os.path.ismount(path))):
                         visit(path, rel)
                     continue
+                directory_probe = False
                 if not entry.name.lower().endswith(".md"):
                     continue
                 if discoverable_only and not discoverable_note_path(rel):
                     continue
-                if is_index_excluded(rel) or not path.resolve().is_relative_to(vault_root):
+                if excluded(rel) or (may_read is not None and not may_read(rel)):
+                    continue
+                if not path.resolve().is_relative_to(vault_root):
                     continue
                 info = entry.stat(follow_symlinks=True)
                 if stat.S_ISREG(info.st_mode):
@@ -506,6 +555,9 @@ def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False) ->
             except (OSError, RuntimeError) as exc:
                 result.skipped.add(rel)
                 result.errors.append(f"{rel}: {exc}")
+                if shared and directory_probe and not excluded(f"{rel}/_"):
+                    result.complete = False
+                    result.uncertain_prefixes.add(rel)
 
     visit(vault)
     return result
@@ -542,7 +594,18 @@ def _make_record(chunk: dict, vector: list[float]) -> dict:
     }
 
 
-def _embed_chunks(chunks: list[dict], provider, batch_size: int) -> list[dict]:
+def scoring_vector(vector, dimensions: int) -> array:
+    """Check the values actually representable by the stored float32 vectors."""
+    try:
+        values = array("f", vector)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid embedding vector") from exc
+    if len(values) != dimensions or not any(values) or not all(map(math.isfinite, values)):
+        raise ValueError("Invalid embedding vector")
+    return values
+
+
+def _embed_chunks(chunks: list[dict], provider, batch_size: int, *, invalid_files=None) -> list[dict]:
     if not chunks:
         return []
     vectors: list[list[float] | None] = []
@@ -558,12 +621,19 @@ def _embed_chunks(chunks: list[dict], provider, batch_size: int) -> list[dict]:
     records: list[dict] = []
     expected = int(provider.dimensions)
     for chunk, vector in zip(chunks, vectors):
+        if invalid_files is not None:
+            try:
+                records.append(_make_record(chunk, list(scoring_vector(vector, expected))))
+            except ValueError:
+                invalid_files.add(chunk["file_path"])
+            continue
         if vector is None or len(vector) != expected:
             raise RuntimeError("embedding provider returned a missing or wrong-dimension vector")
         if any(not math.isfinite(float(value)) for value in vector):
             raise RuntimeError("embedding provider returned a non-finite vector")
         records.append(_make_record(chunk, [float(value) for value in vector]))
-    return records
+    return (records if invalid_files is None else
+            [record for record in records if record["file_path"] not in invalid_files])
 
 
 def _records_from_table(table, paths: set[str] | None = None) -> list[dict]:
@@ -582,7 +652,7 @@ def _indexed_hashes(table) -> dict[str, str]:
             for _, row in frame.drop_duplicates("file_path").iterrows()}
 
 
-def _validate_candidate(table, provider_dims: int) -> None:
+def _validate_candidate(table, provider_dims: int, *, shared=False) -> None:
     if not _table_has_current_schema(table, provider_dims):
         raise RuntimeError("candidate index schema or vector dimensions are invalid")
     if table.count_rows() > 0:
@@ -593,6 +663,10 @@ def _validate_candidate(table, provider_dims: int) -> None:
                 raise RuntimeError("candidate contains an invalid path or content hash")
             if len(vector) != provider_dims or any(not math.isfinite(float(v)) for v in vector):
                 raise RuntimeError("candidate contains an invalid vector")
+            if shared and not any(vector):
+                raise RuntimeError("candidate contains a zero vector")
+        if shared:
+            return
         try:
             table.create_fts_index("content", replace=True)
             table.search("index-validation", query_type="fts").limit(1).to_pandas()
@@ -637,19 +711,42 @@ def _process_files(vault_path: str, scan: VaultScan, provider, batch_size: int, 
     return records, processed, skipped
 
 
-def _manifest_for(db_path, active, previous, provider) -> dict[str, Any]:
+def _manifest_for(db_path, active, previous, provider, coverage=None) -> dict[str, Any]:
     from .embeddings import embedding_identity
 
     identities = {active: embedding_identity(provider)}
     if previous and (identity := _generation_identity(db_path, previous)):
         identities[previous] = identity
-    return {"format_version": MANIFEST_FORMAT_VERSION, "active": active, "previous": previous,
-            "schema_version": SCHEMA_VERSION, "vector_dimensions": int(provider.dimensions),
-            "embeddings": identities,
-            "completion": "complete"}
+    manifest = {"format_version": MANIFEST_FORMAT_VERSION, "active": active, "previous": previous,
+                "schema_version": SCHEMA_VERSION, "vector_dimensions": int(provider.dimensions),
+                "embeddings": identities, "completion": "complete"}
+    if coverage is not None:
+        manifest["coverage"] = {active: coverage}
+        if previous and (old_coverage := _generation_coverage(db_path, previous)) is not None:
+            manifest["coverage"][previous] = old_coverage
+    return manifest
 
 
-def full_index(vault_path: str, db_path: str, provider=None, batch_size: int = BATCH_SIZE, *, watcher=None) -> dict:
+def _verify_index_root(verify_root):
+    if verify_root is not None and not verify_root():
+        raise RuntimeError("Vault storage could not be verified")
+
+
+def _scan_for_index(vault_path, shared_config, verify_root):
+    _verify_index_root(verify_root)
+    scan = (_scan_vault_complete(vault_path, excluded_dirs=shared_config.excluded_dirs)
+            if shared_config is not None else _scan_vault_complete(vault_path))
+    if not scan.complete and (shared_config is None or "" in scan.uncertain_prefixes):
+        raise RuntimeError("Vault scan incomplete: " + "; ".join(scan.errors))
+    return scan
+
+
+def under_uncertain(path: str, prefixes: set[str]) -> bool:
+    return any(not prefix or path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
+
+
+def full_index(vault_path: str, db_path: str, provider=None, batch_size: int = BATCH_SIZE, *,
+               watcher=None, shared_config=None, verify_root=None) -> dict:
     if provider is None:
         from some_vault_some_mcp.core.embeddings import get_provider
         provider = get_provider()
@@ -663,7 +760,7 @@ def full_index(vault_path: str, db_path: str, provider=None, batch_size: int = B
     _update_runtime_state(db_path, rebuild_in_progress=True, last_rebuild_error=None)
     if watcher is not None:
         watcher.begin_buffering()
-    with _reindex_lock, _database_lock(db_path):
+    with _reindex_lock(db_path), _database_lock(db_path):
         db = _get_db(db_path)
         old_name, _ = _resolve_table_name(db, db_path, provider.dimensions)
         old_table = db.open_table(old_name) if old_name is not None else None
@@ -671,32 +768,46 @@ def full_index(vault_path: str, db_path: str, provider=None, batch_size: int = B
         candidate_name = f"{GENERATION_PREFIX}{uuid.uuid4().hex}"
         publication_attempted = False
         try:
-            scan = _scan_vault_complete(vault_path)
-            if not scan.complete:
-                raise RuntimeError("Vault scan incomplete: " + "; ".join(scan.errors))
-            records, processed, skipped = _process_files(
-                vault_path, scan, provider, batch_size, old_table=old_table,
-                allow_carry_forward=compatible_old and _table_has_current_schema(old_table),
-            )
-            if scan.files and not processed:
-                raise RuntimeError("Every scanned note failed during full indexing")
+            scan = _scan_for_index(vault_path, shared_config, verify_root)
+            coverage = None
+            if shared_config is None:
+                records, processed, skipped = _process_files(
+                    vault_path, scan, provider, batch_size, old_table=old_table,
+                    allow_carry_forward=compatible_old and _table_has_current_schema(old_table),
+                )
+                if scan.files and not processed:
+                    raise RuntimeError("Every scanned note failed during full indexing")
+            else:
+                coverage = (_generation_coverage(db_path, old_name) if compatible_old else None)
+                records = _records_from_table(old_table) if coverage else []
             table = db.create_table(candidate_name, data=records if records else None,
                                     schema=_arrow_schema(provider.dimensions))
+            if shared_config is not None:
+                coverage, _ = _sync_shared_table_to_scan(
+                    table, shared_config, scan, provider, batch_size, coverage or {}, force=True,
+                )
             if watcher is not None:
                 watcher.acquire_cutover()
             try:
-                final_scan = _scan_vault_complete(vault_path)
-                if not final_scan.complete:
-                    raise RuntimeError("Final vault scan incomplete: " + "; ".join(final_scan.errors))
-                _sync_table_to_scan(table, vault_path, final_scan, provider, batch_size)
-                _validate_candidate(table, provider.dimensions)
+                final_scan = _scan_for_index(vault_path, shared_config, verify_root)
+                if shared_config is None:
+                    _sync_table_to_scan(table, vault_path, final_scan, provider, batch_size)
+                    _validate_candidate(table, provider.dimensions)
+                    indexed_count, skipped_count = len(processed), len(skipped | final_scan.skipped)
+                else:
+                    coverage, _ = _sync_shared_table_to_scan(
+                        table, shared_config, final_scan, provider, batch_size, coverage,
+                    )
+                    _validate_candidate(table, provider.dimensions, shared=True)
+                    indexed_count, skipped_count = len(coverage["files"]), len(coverage["pending"])
                 old_paths = set(_indexed_hashes(old_table)) if old_table is not None else set()
                 chunk_count = table.count_rows()
-                publication_attempted = True
                 with _generation_cutover_lock(db_path, exclusive=True):
+                    _verify_index_root(verify_root)
+                    publication_attempted = True
                     _publish_manifest(
                         db_path,
-                        _manifest_for(db_path, candidate_name, old_name, provider),
+                        _manifest_for(db_path, candidate_name, old_name, provider, coverage),
                     )
                     _cleanup_inactive_generations_best_effort(db_path, db)
                 _write_schema_version(db_path)
@@ -707,9 +818,12 @@ def full_index(vault_path: str, db_path: str, provider=None, batch_size: int = B
                     watcher.release_cutover()
             _update_runtime_state(db_path, rebuild_in_progress=False, last_rebuild_error=None,
                                   serving_degraded=False)
-            return {"files_indexed": len(processed), "chunks_created": chunk_count,
-                    "files_removed": len(old_paths - set(final_scan.files)),
-                    "files_skipped": len(skipped | final_scan.skipped),
+            removed = old_paths - set(final_scan.files)
+            if coverage is not None:
+                removed = {path for path in removed - set(coverage["pending"])
+                           if not under_uncertain(path, final_scan.uncertain_prefixes)}
+            return {"files_indexed": indexed_count, "chunks_created": chunk_count,
+                    "files_removed": len(removed), "files_skipped": skipped_count,
                     "duration_seconds": round(time.time() - start, 2)}
         except Exception as exc:
             if not publication_attempted:
@@ -785,14 +899,66 @@ def _sync_table_to_scan(table, vault_path: str, scan: VaultScan, provider, batch
             "files_skipped": len(skipped) + len(failed_delete)}
 
 
+def _sync_shared_table_to_scan(table, config, scan, provider, batch_size, previous, *,
+                               only_files=None, force=False):
+    from ..shared_runtime import read_bytes
+    from .chunker import chunk_markdown
+
+    files = dict(previous.get("files", {}))
+    pending = set(previous.get("pending", ()))
+    current = set(scan.files)
+    known = set(files) | pending
+    if only_files is not None:
+        current &= only_files
+        known &= only_files
+    deleted = {path for path in known - current - scan.skipped
+               if not under_uncertain(path, scan.uncertain_prefixes)}
+    failed = {path for path in scan.skipped if path.lower().endswith(".md")}
+    updated = {}
+    chunks = []
+    for path in sorted(current):
+        try:
+            raw = read_bytes(config, path)
+            digest = hashlib.sha256(raw).hexdigest()
+            if not force and path in files and files[path][0] == digest:
+                continue
+            file_chunks = chunk_markdown(path, raw.decode(), file_mtime=scan.files[path].mtime)
+        except (OSError, ValueError):
+            failed.add(path)
+            continue
+        for chunk in file_chunks:
+            chunk["content_hash"] = digest
+            chunk["file_mtime"] = scan.files[path].mtime
+        chunks.extend(file_chunks)
+        updated[path] = (digest, len(file_chunks))
+    invalid = set()
+    records = _embed_chunks(chunks, provider, batch_size, invalid_files=invalid)
+    if _delete_paths(table, set(updated) | deleted):
+        raise RuntimeError("Could not remove superseded shared index rows")
+    if records:
+        table.add(records)
+    failed |= invalid
+    for path in deleted | failed:
+        files.pop(path, None)
+    verified = {path: entry for path, entry in updated.items() if path not in failed}
+    files.update(verified)
+    pending = (pending - deleted - set(verified)) | failed
+    coverage = {"files": files, "pending": sorted(pending),
+                "uncertain_prefixes": sorted(scan.uncertain_prefixes)}
+    return coverage, {"files_indexed": len(verified), "chunks_created": len(records),
+                      "files_removed": len(deleted), "files_skipped": len(failed)}
+
+
 def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: int = BATCH_SIZE,
                       single_file: str | None = None, only_files: set[str] | None = None, *,
-                      startup: bool = False) -> dict:
+                      startup: bool = False, shared_config=None, verify_root=None) -> dict:
     if provider is None:
         from some_vault_some_mcp.core.embeddings import get_provider
         provider = get_provider()
     if single_file is not None and only_files is None:
         only_files = {single_file}
+    elif only_files is not None:
+        only_files = set(only_files)
     watcher = None
     if startup or only_files is not None:
         try:
@@ -802,28 +968,24 @@ def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: 
         except Exception:
             watcher = None
         if not startup and watcher is not None and watcher.is_buffering:
-            return full_index(
-                vault_path,
-                db_path,
-                provider,
-                batch_size,
-                watcher=watcher,
-            )
+            options = {} if shared_config is None else dict(shared_config=shared_config, verify_root=verify_root)
+            return full_index(vault_path, db_path, provider, batch_size, watcher=watcher, **options)
     start = time.time()
-    with _reindex_lock, _database_lock(db_path), ExitStack() as cutover:
+    with _reindex_lock(db_path), _database_lock(db_path), ExitStack() as cutover:
         db, old_table, old_name, _ = resolve_active_table(db_path, provider.dimensions)
-        if not _compatible(db_path, old_name, old_table, provider) or not _table_has_current_schema(old_table):
+        coverage = None if shared_config is None else _generation_coverage(db_path, old_name)
+        if (not _compatible(db_path, old_name, old_table, provider) or not _table_has_current_schema(old_table)
+                or (shared_config is not None and coverage is None)):
             _check_dimension_mismatch(db, provider.dimensions)
             if startup and watcher is None:
                 raise RuntimeError("filesystem watcher capture is unavailable; refusing full index publication")
-            return full_index(vault_path, db_path, provider, batch_size, watcher=watcher)
+            return full_index(vault_path, db_path, provider, batch_size, watcher=watcher,
+                              shared_config=shared_config, verify_root=verify_root)
         # A generation may have changed since startup. Full rebuilds take their own watcher lock.
         if startup and watcher is not None:
             watcher.acquire_cutover()
             cutover.callback(watcher.release_cutover)
-        scan = _scan_vault_complete(vault_path)
-        if not scan.complete:
-            raise RuntimeError("Vault scan incomplete: " + "; ".join(scan.errors))
+        scan = _scan_for_index(vault_path, shared_config, verify_root)
         candidate_name = f"{GENERATION_PREFIX}{uuid.uuid4().hex}"
         publication_attempted = False
         try:
@@ -833,20 +995,20 @@ def incremental_index(vault_path: str, db_path: str, provider=None, batch_size: 
                 data=old_records if old_records else None,
                 schema=_arrow_schema(provider.dimensions),
             )
-            result = _sync_table_to_scan(
-                table,
-                vault_path,
-                scan,
-                provider,
-                batch_size,
-                only_files=only_files,
-            )
-            _validate_candidate(table, provider.dimensions)
-            publication_attempted = True
+            if shared_config is None:
+                result = _sync_table_to_scan(table, vault_path, scan, provider, batch_size, only_files=only_files)
+                _validate_candidate(table, provider.dimensions)
+            else:
+                coverage, result = _sync_shared_table_to_scan(
+                    table, shared_config, scan, provider, batch_size, coverage, only_files=only_files,
+                )
+                _validate_candidate(table, provider.dimensions, shared=True)
             with _generation_cutover_lock(db_path, exclusive=True):
+                _verify_index_root(verify_root)
+                publication_attempted = True
                 _publish_manifest(
                     db_path,
-                    _manifest_for(db_path, candidate_name, old_name, provider),
+                    _manifest_for(db_path, candidate_name, old_name, provider, coverage),
                 )
                 _cleanup_inactive_generations_best_effort(db_path, db)
             _write_schema_version(db_path)
@@ -908,7 +1070,7 @@ def _cleanup_inactive_generations_best_effort(db_path: str, db) -> None:
 
 
 def cleanup_inactive_generations(db_path: str) -> None:
-    with _reindex_lock, _database_lock(db_path):
+    with _reindex_lock(db_path), _database_lock(db_path):
         db = _get_db(db_path)
         with _generation_cutover_lock(db_path, exclusive=True):
             _cleanup_inactive_generations_unlocked(db_path, db)

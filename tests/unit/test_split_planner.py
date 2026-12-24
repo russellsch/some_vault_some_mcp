@@ -118,7 +118,7 @@ def test_relative_attachments_and_local_links(vault, tmp_path):
     (tmp_path / "pic.png").write_bytes(b"")
     (tmp_path / "Long.md").write_text("# A\n\n![pic](pic.png)\n\n[[#B]]\n\n# B\n")
     assert not build_plan(vault, "Long").blockers
-    assert "UNSAFE_REFERENCE" in build_plan(vault, "Long", "out").blockers
+    assert "UNSAFE_REFERENCE" in note_split._build_plan(vault, "Long", version=1, destination_folder="out").blockers
     assert "UNSAFE_REFERENCE" in build_plan(vault, "Long", max_bytes=12).blockers
 
 
@@ -131,7 +131,7 @@ def test_aliases_and_excluded_folders(vault, tmp_path):
     (tmp_path / "Alias.md").write_text("---\naliases: [Long]\n---\n")
     assert "UNSAFE_REFERENCE" in build_plan(vault, "Long").blockers
     with pytest.raises(EditError):
-        build_plan(vault, "Long", "excluded")
+        note_split._build_plan(vault, "Long", version=1, destination_folder="excluded")
 
 
 def test_occupancy_and_publication(vault, tmp_path):
@@ -454,14 +454,14 @@ def test_unverifiable_canvas_path(vault, tmp_path, path):
 
 def test_hub_link_must_resolve_to_unique_destination(vault, tmp_path):
     (tmp_path / "out").mkdir()
-    plan = build_plan(vault, "Long", "out")
+    plan = note_split._build_plan(vault, "Long", version=1, destination_folder="out")
     assert not plan.blockers
     other = tmp_path / "OUT"
     if other.exists():
         pytest.skip("Case-insensitive filesystem")
     other.mkdir()
     (other / next(iter(plan.children)).split("/")[-1]).write_text("unrelated")
-    assert "DESTINATION_EXISTS" in build_plan(vault, "Long", "out").blockers
+    assert "DESTINATION_EXISTS" in note_split._build_plan(vault, "Long", version=1, destination_folder="out").blockers
 
 
 @pytest.mark.parametrize("prefix", ["first `a\nb`\n", '[ref](target.md\n "two\nlines") ', "![a\nb](target.md)\n"])
@@ -528,3 +528,17 @@ def test_split_checks_literal_backslash_alias(vault, tmp_path):
     (tmp_path / "Long.md").write_text("---\naliases: ['Team\\Alpha']\n---\n# Topic\n")
     (tmp_path / "Ref.md").write_text("![[Team\\Alpha#Topic]]")
     assert "UNSAFE_REFERENCE" in build_plan(vault, "Long").blockers
+
+
+def test_single_child_plan_fits_at_its_minimum_page_budget(vault):
+    from some_vault_some_mcp.core.note_source import json_text, wire_size
+
+    page = plan_note_split(vault, "Long")
+    page.pop("hub_preview", None)
+    assert len(page["children"]) == 1 and page["next_cursor"] is None
+    vault.max_read_response_bytes = wire_size(json_text(page))
+    assert plan_note_split(vault, "Long") == page
+    vault.max_read_response_bytes -= 1
+    with pytest.raises(EditError) as error:
+        plan_note_split(vault, "Long")
+    assert error.value.code == "INVALID_PAGE_BUDGET"

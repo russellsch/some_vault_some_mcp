@@ -1,0 +1,313 @@
+"""Shared transaction authorization and recovery on a disposable vault."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from some_vault_some_mcp.config import VaultMcpConfig
+from some_vault_some_mcp.core.note_source import EditError, fits
+from some_vault_some_mcp.core.split_storage import ROOT, Storage
+from some_vault_some_mcp.shared_mutations import managed_link, mutate, needs_recovery, outstanding, recover_shared
+from some_vault_some_mcp.shared_runtime import checked_path, logical_path
+
+
+ALL = frozenset(("read", "discover", "create", "edit", "delete", "move", "share", "operator"))
+
+
+class Crash(BaseException):
+    pass
+
+
+class View:
+    def __init__(self, root, state_dir):
+        self.root = root
+        self.state_dir = state_dir
+        self.vault = "work"
+        self.identity = "owner"
+        self.case_sensitive = True
+        self.config = VaultMcpConfig(vault_path=str(root), excluded_dirs=["unlisted"])
+        self.names = {"get_note_split_status": "split_report"}
+        self.budget = 490
+        self.grants = {("owner", "/"): ALL, ("guest", "/"): frozenset()}
+        self.policy = SimpleNamespace(identities=["owner", "guest"], actions=self.effective_actions)
+
+    def path(self, rel, **kwargs):
+        return checked_path(self.config, rel, **kwargs)
+
+    def effective_actions(self, identity, vault, rel):
+        assert vault == self.vault
+        return self.grants.get((identity, rel), self.grants[identity, "/"])
+
+    def actions(self, rel):
+        return self.effective_actions(self.identity, self.vault, rel if rel == "/" else logical_path(rel))
+
+    def visible(self, rel):
+        return "read" in self.actions(rel)
+
+    def require(self, rel, *actions):
+        if not self.actions(rel).issuperset(actions):
+            raise ValueError("NOT_FOUND")
+
+    def listed(self, rel):
+        return "unlisted" not in rel.split("/")
+
+
+@pytest.fixture
+def view(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    return View(root, tmp_path / "work" / "state")
+
+
+@pytest.mark.parametrize("before,after,needs_share", [
+    ({"discover"}, {"discover", "read"}, True),
+    (set(), {"discover"}, True),
+    ({"discover", "read"}, {"discover"}, False),
+    ({"discover", "read"}, {"discover", "read"}, False),
+])
+async def test_move_compares_each_read_and_discovery_audience(view, before, after, needs_share):
+    (view.root / "Source.md").write_text("source")
+    view.grants["owner", "/"] = ALL - {"share"}
+    view.grants["guest", "Source.md"] = before
+    view.grants["guest", "Dest.md"] = after
+    args = {"old_path": "Source", "new_path": "Dest"}
+    if needs_share:
+        with pytest.raises(ValueError, match="NOT_FOUND"):
+            await mutate(view, "move_note", args)
+        assert not (view.root / ROOT).exists()
+        view.grants["owner", "Source.md"] = ALL
+    assert await mutate(view, "move_note", args) == {"moved": True}
+
+
+async def test_move_listing_audience_opt_out_and_private_referrers(view):
+    root = view.root
+    for folder in ("unlisted", "Private"):
+        (root / folder).mkdir()
+    (root / "unlisted" / "Old.md").write_text("[[unlisted/Old|self]]")
+    (root / "Private" / "Ref.md").write_text("prefix ![[unlisted/Old#anchor|alias]] suffix")
+    view.grants["owner", "/"] = ALL - {"share", "operator"}
+    view.grants["owner", "Private/Ref.md"] = frozenset()
+    args = {"old_path": "unlisted/Old", "new_path": "New"}
+    with pytest.raises(ValueError, match="NOT_FOUND"):
+        await mutate(view, "move_note", args)
+    view.grants["owner", "unlisted/Old.md"] = ALL
+    with pytest.raises(ValueError, match="NOT_FOUND"):
+        await mutate(view, "move_note", {**args, "update_links": False})
+    assert await mutate(view, "move_note", args) == {"moved": True}
+    assert (root / "New.md").read_text() == "[[New|self]]"
+    assert (root / "Private" / "Ref.md").read_text() == "prefix ![[New#anchor|alias]] suffix"
+
+
+async def test_move_uses_full_vault_resolution(view):
+    root = view.root
+    for folder in ("inbox", "Public"):
+        (root / folder).mkdir()
+    (root / "Work.md").write_text("hidden")
+    (root / "Public" / "Work.md").write_text("public")
+    (root / "inbox" / "idea.md").write_text("idea")
+    ref = root / "inbox" / "ref.md"
+    ref.write_text("[[Work]]")
+    view.grants["owner", "Work.md"] = frozenset()
+    assert await mutate(view, "move_note", {"old_path": "inbox/idea", "new_path": "inbox/Work"}) == {"moved": True}
+    assert ref.read_text() == "[[Work]]"
+
+
+@pytest.mark.parametrize("interrupt", ["before-rename", "after-rename", "referrer", "self", "diverged"])
+async def test_move_restart_repairs_only_committed_changes(view, monkeypatch, interrupt):
+    root = view.root
+    (root / "A.md").write_text("[[A|self]]")
+    (root / "Ref.md").write_text("[[A#anchor]]")
+    original_move = Storage.move
+
+    def crash(store, source, target, **kw):
+        if interrupt == "before-rename" and (source, target) == ("A.md", "B.md"):
+            raise Crash
+        original_move(store, source, target, **kw)
+        if ((source, target) == ("A.md", "B.md") and interrupt in {"after-rename", "diverged"} or
+                source.startswith(f"{ROOT}/.move/repair-") and
+                (interrupt, target) in {("referrer", "Ref.md"), ("self", "B.md")}):
+            raise Crash
+
+    with monkeypatch.context() as patch, pytest.raises(Crash):
+        patch.setattr(Storage, "move", crash)
+        await mutate(view, "move_note", {"old_path": "A", "new_path": "B"})
+    assert outstanding(view.config, view.state_dir)
+    view.grants["owner", "/"] = frozenset()
+    if interrupt == "diverged":
+        (root / "Ref.md").write_text("external change")
+        with pytest.raises(EditError):
+            recover_shared(view.config, view.state_dir)
+        assert (root / "Ref.md").read_text() == "external change"
+        assert outstanding(view.config, view.state_dir)
+        return
+    for _ in range(2):
+        recover_shared(view.config, view.state_dir)
+        assert not outstanding(view.config, view.state_dir)
+        if interrupt == "before-rename":
+            assert (root / "A.md").read_text() == "[[A|self]]"
+            assert (root / "Ref.md").read_text() == "[[A#anchor]]"
+            assert not (root / "B.md").exists()
+        else:
+            assert (root / "B.md").read_text() == "[[B|self]]"
+            assert (root / "Ref.md").read_text() == "[[B#anchor]]"
+            assert not (root / "A.md").exists()
+
+
+async def _plan(view, path="A", **kwargs):
+    args = {"path": path, "max_bytes": 14}
+    return args, await mutate(view, "plan_note_split", {**args, **kwargs})
+
+
+def _apply_args(args, plan):
+    return {**args, "plan_id": plan["plan_id"], "expected_revision": plan["revision"]}
+
+
+async def test_split_paging_ownership_renamed_status_and_hub_moves(view):
+    root = view.root
+    folder = root / "project"
+    folder.mkdir()
+    source = folder / "A.md"
+    source.write_text("".join(f"# Topic {i}\n\nBody.\n\n" for i in range(16)))
+    args, plan = await _plan(view, "project/A")
+    assert plan["applicable"] and plan["undo_available"] and plan["next_cursor"]
+    with pytest.raises((ValueError, EditError)):
+        await mutate(view, "apply_note_split", {**_apply_args(args, plan), "path": "../A"})
+    view.names.clear()
+    with pytest.raises(EditError) as error:
+        await mutate(view, "apply_note_split", _apply_args(args, plan))
+    assert error.value.code == "DISABLED" and not (root / ROOT).exists()
+    view.names["get_note_split_status"] = "split_report"
+    receipt = await mutate(view, "apply_note_split", _apply_args(args, plan))
+    assert receipt["state"] == "HUB_COMMITTED" and fits(receipt, 490)
+    detail_args = {"split_id": receipt["split_id"]}
+    paths = []
+    while True:
+        page = await mutate(view, "get_note_split_status", detail_args)
+        assert "backup" not in page and fits(page, 490)
+        paths.extend(page["paths"])
+        if not page["next_cursor"]:
+            break
+        detail_args["cursor"] = page["next_cursor"]
+    assert paths[0] == "project/A.md" and len(paths) == plan["child_count"] + 1
+    assert all(Path(path).name.endswith("-part.md") and managed_link(view.config, path) for path in paths[1:])
+    assert not needs_recovery(view.config, view.state_dir)
+    assert outstanding(view.config, view.state_dir)
+    view.grants["guest", "/"] = ALL
+    view.identity = "guest"
+    assert (await mutate(view, "get_note_split_status", {}))["splits"] == []
+    for operation in ("get_note_split_status", "undo_note_split", "finalize_note_split"):
+        with pytest.raises(EditError, match="not found"):
+            await mutate(view, operation, {"split_id": receipt["split_id"]})
+    view.identity = "owner"
+    assert (await mutate(view, "finalize_note_split", {"split_id": receipt["split_id"]}))["state"] == "FINALIZED"
+    assert not outstanding(view.config, view.state_dir)
+    child = paths[1]
+    assert await mutate(view, "move_note", {"old_path": child, "new_path": "parts/New child"}) == {"moved": True}
+    assert "../parts/New%20child.md" in source.read_text()
+    assert await mutate(view, "move_note", {"old_path": "project/A", "new_path": "moved/Hub"}) == {"moved": True}
+    hub = (root / "moved" / "Hub.md").read_text()
+    assert "../parts/New%20child.md" in hub
+    for remaining in paths[2:]:
+        assert f"../{remaining}" in hub
+
+
+@pytest.mark.parametrize("broader", [False, True])
+async def test_split_compares_full_actions_for_all_identities(view, broader):
+    (view.root / "A.md").write_text("temporary")
+    view.grants["guest", "A-0001-part.md" if broader else "A.md"] = frozenset({"append"})
+    with pytest.raises(EditError, match="preserve path permissions"):
+        await _plan(view)
+
+
+async def test_hidden_blocker_and_policy_change_refuse_split(view):
+    source = view.root / "A.md"
+    source.write_text("# Topic\n\nBody.\n")
+    args, plan = await _plan(view)
+    hidden = view.root / ".obsidian"
+    hidden.mkdir()
+    (hidden / "marker.md").write_text("[[A#marker]]")
+    _, blocked = await _plan(view)
+    assert blocked["blockers"] == ["SPLIT_REFUSED"] and not blocked["findings"]
+    assert "marker" not in str(blocked)
+    with pytest.raises(EditError) as error:
+        await mutate(view, "apply_note_split", _apply_args(args, plan))
+    assert error.value.code == "STALE_PLAN" and not (view.root / ROOT).exists()
+    (hidden / "marker.md").unlink()
+    view.grants["guest", "A.md"] = frozenset({"append"})
+    with pytest.raises(EditError, match="preserve path permissions"):
+        await mutate(view, "apply_note_split", _apply_args(args, plan))
+
+
+@pytest.mark.parametrize("point", ["child", "handoff", "undo", "finalize"])
+async def test_split_recovers_recorded_action_after_revocation(view, monkeypatch, point):
+    raw = "# Topic\n\nBody.\n"
+    source = view.root / "A.md"
+    source.write_text(raw)
+    args, plan = await _plan(view)
+    apply_args = _apply_args(args, plan)
+    if point in {"undo", "finalize"}:
+        receipt = await mutate(view, "apply_note_split", apply_args)
+
+    publish, move, remove = Storage.publish, Storage.move, Storage.remove
+
+    def publish_and_crash(store, stage, path):
+        publish(store, stage, path)
+        if path != "A.md":
+            raise Crash
+
+    def move_and_crash(store, src, dst, **kwargs):
+        move(store, src, dst, **kwargs)
+        if point == "handoff" and dst.endswith("/original") or point == "undo" and dst.endswith("/q0"):
+            raise Crash
+
+    def remove_and_crash(store, path, **kwargs):
+        remove(store, path, **kwargs)
+        if path.endswith("/backup"):
+            raise Crash
+
+    with monkeypatch.context() as patch, pytest.raises(Crash):
+        if point == "child":
+            patch.setattr(Storage, "publish", publish_and_crash)
+        elif point in {"handoff", "undo"}:
+            patch.setattr(Storage, "move", move_and_crash)
+        else:
+            patch.setattr(Storage, "remove", remove_and_crash)
+        if point in {"undo", "finalize"}:
+            await mutate(view, f"{point}_note_split", {"split_id": receipt["split_id"]})
+        else:
+            await mutate(view, "apply_note_split", apply_args)
+
+    assert needs_recovery(view.config, view.state_dir)
+    view.grants["owner", "/"] = frozenset()
+    for _ in range(2):
+        recover_shared(view.config, view.state_dir)
+        assert not needs_recovery(view.config, view.state_dir)
+        assert (await mutate(view, "get_note_split_status", {}))["splits"] == []
+    assert (source.read_text() == raw) == (point in {"child", "undo"})
+    view.grants["owner", "/"] = ALL
+    statuses = (await mutate(view, "get_note_split_status", {}))["splits"]
+    assert [item["state"] for item in statuses] == {"child": [], "handoff": ["HUB_COMMITTED"],
+                                                  "undo": ["UNDONE"], "finalize": []}[point]
+
+
+async def test_shared_split_initial_intent_can_be_retired_before_publication(view, monkeypatch):
+    source = view.root / "A.md"
+    source.write_text("original")
+    args, plan = await _plan(view)
+    move = Storage.move
+
+    def crash_before_arming(store, src, dst, **kwargs):
+        if src.startswith(f"{ROOT}/.initial-"):
+            raise Crash
+        return move(store, src, dst, **kwargs)
+
+    with monkeypatch.context() as patch, pytest.raises(Crash):
+        patch.setattr(Storage, "move", crash_before_arming)
+        await mutate(view, "apply_note_split", _apply_args(args, plan))
+
+    assert needs_recovery(view.config, view.state_dir)
+    for _ in range(2):
+        recover_shared(view.config, view.state_dir)
+        assert not outstanding(view.config, view.state_dir)
+        assert source.read_text() == "original"

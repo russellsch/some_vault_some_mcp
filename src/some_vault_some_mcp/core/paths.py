@@ -46,7 +46,7 @@ def configure_excluded_dirs(names: Iterable[str]) -> None:
     )
 
 
-def is_index_excluded(rel: str) -> bool:
+def is_index_excluded(rel: str, excluded_dirs=None) -> bool:
     """True if a vault-relative path is hidden from the index and the walkers.
 
     A path is excluded when any directory segment (every segment except the
@@ -64,7 +64,7 @@ def is_index_excluded(rel: str) -> bool:
             return True
     for seg in parts:
         low = seg.lower()
-        if low in EXCLUDED_DIRS or low in _extra_excluded:
+        if low in EXCLUDED_DIRS or low in (_extra_excluded if excluded_dirs is None else excluded_dirs):
             return True
     return False
 

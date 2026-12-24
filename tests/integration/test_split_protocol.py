@@ -101,3 +101,41 @@ async def test_split_edit_detach_finalize(tmp_path):
         assert (await invoke("finalize_note_split", split_id=sid))["state"] == "FINALIZED"
         assert "Appended" in (tmp_path / child).read_text()
         assert (await invoke("get_note_split_status"))["splits"] == []
+
+
+@pytest.mark.parametrize("destination", [None, "", "folder", "elsewhere"])
+async def test_split_destination_is_rejected_before_writes(tmp_path, destination):
+    config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_split_apply=True, note_split_grammar="basic-v1")
+    (tmp_path / "folder").mkdir()
+    source = tmp_path / "folder" / "A.md"
+    source.write_text("# Title\n\nBody.\n")
+    args = {"path": "folder/A.md"}
+    async with Client(build_server(config, None)) as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
+        for tool in ("plan_note_split", "apply_note_split"):
+            assert "destination_folder" not in tools[tool].input_schema["properties"]
+        result = await client.call_tool_mcp("plan_note_split", args)
+        plan = json.loads(result.content[0].text)
+        assert plan["children"][0]["path"].startswith("folder/")
+        review = {"plan_id": plan["plan_id"], "expected_revision": plan["revision"]}
+        for tool, extra in (("plan_note_split", {}), ("apply_note_split", review)):
+            result = await client.call_tool_mcp(tool, {**args, **extra, "destination_folder": destination})
+            assert result.is_error and json.loads(result.content[0].text)["code"] == "INVALID_ARGUMENT"
+    assert list(source.parent.iterdir()) == [source]
+    assert not (tmp_path / ".vault-mcp-transactions").exists()
+
+
+async def test_legacy_split_requires_registered_status_before_publication(tmp_path):
+    config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_split_apply=True,
+                            note_split_grammar="basic-v1", disabled_tools={"get_note_split_status"})
+    source = tmp_path / "A.md"
+    source.write_text("original")
+    async with Client(build_server(config, None)) as client:
+        assert "apply_note_split" in {tool.name for tool in await client.list_tools()}
+        result = await client.call_tool_mcp("plan_note_split", {"path": "A"})
+        plan = json.loads(result.content[0].text)
+        result = await client.call_tool_mcp("apply_note_split", {
+            "path": "A", "plan_id": plan["plan_id"], "expected_revision": plan["revision"],
+        })
+        assert result.is_error and json.loads(result.content[0].text)["code"] == "DISABLED"
+    assert source.read_text() == "original" and list(tmp_path.iterdir()) == [source]

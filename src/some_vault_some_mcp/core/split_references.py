@@ -316,15 +316,18 @@ def _incomplete():
     raise EditError("SCAN_INCOMPLETE", "Cannot verify every required vault view.")
 
 
-def _walk(directory, *, root=True):
+def _walk(directory, *, root=True, move=False):
     for entry in sorted(os.scandir(directory), key=lambda e: e.name):
-        if entry.name.casefold() in {".git", ".trash"} or root and entry.name == TRANSACTIONS:
+        excluded = EXCLUDED_DIRS if move else {".git", ".trash"}
+        if entry.name.casefold() in excluded or root and entry.name == TRANSACTIONS:
             continue
         info = entry.stat(follow_symlinks=False)
         if linked(info):
+            if move:
+                continue
             _incomplete()
         if stat.S_ISDIR(info.st_mode):
-            yield from _walk(entry.path, root=False)
+            yield from _walk(entry.path, root=False, move=move)
         elif stat.S_ISREG(info.st_mode):
             yield Path(entry.path), info.st_size
         elif entry.name.lower().endswith((".md", ".canvas")):

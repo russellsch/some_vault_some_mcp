@@ -48,6 +48,22 @@ class _VaultEventHandler:
         self._journal: set[str] = set()
         self._cutover_locked = False
         self._observer = None
+        self.index_options = {}
+        self._stopped = False
+        self._flush_lock = threading.Lock()
+
+    def stop(self):
+        if self._observer:
+            self._observer.stop()
+            self._observer.join()
+        with self._lock:
+            self._stopped = True
+            if self._timer:
+                self._timer.cancel()
+        with self._flush_lock:
+            with _watchers_lock:
+                if _watchers.get(_watcher_key(self.db_path)) is self:
+                    _watchers.pop(_watcher_key(self.db_path))
 
     @property
     def is_buffering(self) -> bool:
@@ -103,7 +119,7 @@ class _VaultEventHandler:
             return
         # Drop excluded-dir events at the door (e.g. the .trash events every
         # soft-delete emits) so they don't trigger a scan + reindex to no-op.
-        if is_index_excluded(rel):
+        if is_index_excluded(rel, getattr(self.index_options.get("shared_config"), "excluded_dirs", None)):
             return
         with self._lock:
             if self._mode == "buffering":
@@ -124,6 +140,11 @@ class _VaultEventHandler:
             self._timer.start()
 
     def _flush(self) -> None:
+        with self._flush_lock:
+            if not self._stopped:
+                self._flush_pending()
+
+    def _flush_pending(self):
         with self._lock:
             paths = set(self._pending)
             self._pending.clear()
@@ -135,7 +156,7 @@ class _VaultEventHandler:
             # One batched call for the whole burst — one scan, one FTS rebuild.
             result = incremental_index(
                 self.vault_path, self.db_path, self.provider,
-                only_files=paths,
+                only_files=paths, **self.index_options,
             )
             logger.info(f"Reindexed {len(paths)} file(s): {result}")
         except Exception as e:
@@ -162,6 +183,7 @@ def start_watcher(
     provider,
     *,
     buffering: bool = False,
+    index_options=None,
 ) -> _VaultEventHandler | None:
     """Start the watchdog filesystem watcher in a daemon thread.
 
@@ -175,6 +197,8 @@ def start_watcher(
         return None
 
     handler_obj = _VaultEventHandler(vault_path, db_path, provider, buffering=buffering)
+
+    handler_obj.index_options = index_options or {}
 
     class _WDHandler(FileSystemEventHandler):
         def on_created(self, event):
