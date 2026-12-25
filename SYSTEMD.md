@@ -114,6 +114,8 @@ CLAUDE_VAULT_TOKEN="$(sed -n 's/^CLAUDE_VAULT_TOKEN=//p' ~/.config/some-vault-mc
 
 Call `list_vaults` in each client. Codex should see only `work`. Claude should see both vaults. Verify a permitted read and a denied read before enabling writes in your workflow. For remote clients, use the [TLS reverse proxy settings](README.md#connect-clients).
 
+For agents that share project memory, adapt the [suggested agent instructions](README.md#suggested-agent-instructions) to the vault each client can use. In this guide, use `work` for shared notes. Give read-only clients only the lookup instructions.
+
 ## Operations and upgrades
 
 - **Logs** — `journalctl --user -u some-vault-mcp.service -n 100 -f`. Check for missing tokens, offline roots or another server holding a lock.
