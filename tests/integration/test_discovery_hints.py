@@ -13,3 +13,15 @@ async def test_tool_discovery(tmp_path):
         assert tools[name].annotations.idempotent_hint
     help_text = tools["vault_reindex"].description
     assert "Omit path" in help_text and "full" in help_text and "upgrade" in help_text
+    for name, field, shape in (
+        ("create_note", "frontmatter", "object"),
+        ("update_frontmatter", "properties", "object"),
+        ("create_canvas", "nodes", "array"),
+        ("create_canvas", "edges", "array"),
+        ("remove_canvas_nodes", "node_ids", "array"),
+        ("remove_canvas_edges", "edge_ids", "array"),
+    ):
+        description = tools[name].description
+        assert field in description and f"JSON {shape}" in description and "string" in description
+    assert "YYYY-MM-DD" in tools["create_daily_note"].description
+    assert "cursor=next_cursor" in tools["get_note"].description
