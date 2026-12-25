@@ -24,7 +24,7 @@ from .core.split_transaction import (
     ID, MAX_JOURNAL, STABLE, Transaction, _create_journal_directory, _encode, apply, change,
     inspect_journals, recover_note_splits,
 )
-from .tools.split import _run, durable_call, preflight_receipt, status_page
+from .tools.split import _run, durable_call, preflight_status, split_status
 from .tools.write import _ScannedNote, _delete_entry, _identity, _plan_links
 
 _HANDLE_KEY = secrets.token_bytes(32)
@@ -85,43 +85,41 @@ def _source(ctx, path):
 
 
 def _journal_visible(ctx, owner, data, tx):
-    if data.get("owner") != owner or any("read" not in ctx.actions(path) for path in data["paths"]):
+    if data.get("owner") != owner:
         return False
     excluded = getattr(ctx, "excluded_tags", frozenset())
+    if excluded and (tx is None or any(
+            record["size"] > ctx.config.max_source_bytes for record in tx.files.values())):
+        return False
+    if any("read" not in ctx.actions(path, strict_read=True) for path in data["paths"]):
+        return False
     if not excluded:
         return True
-    if tx is None:
-        return False
-    if any(record["size"] > ctx.config.max_source_bytes for record in tx.files.values()):
-        return False
     protected = ctx.config.protected_tags
-    with suppress(EditError, OSError, ValueError):
-        for index, path in enumerate(data["paths"]):
-            if tx.s.stat(path) is None and data["state"] == "UNDONE" and index:
-                continue
-            ctx.path(path, managed=True)
-            _, raw = tx.s.read(path, ctx.config.max_source_bytes)
-            if hidden(classify(raw, protected), excluded):
-                return False
-        for key in tx.files:
-            # A resized output returns None only when it is still the live
-            # file checked above. Detached and quarantined copies stand alone.
-            raw = tx.read(key, allow_live_edit=True)
-            if raw is not None and hidden(classify(raw, protected), excluded):
-                return False
-        return True
-    return False
+    for index, path in enumerate(data["paths"]):
+        if tx.s.stat(path) is None and data["state"] == "UNDONE" and index:
+            continue
+        ctx.path(path, managed=True)
+        _, raw = tx.s.read(path, ctx.config.max_source_bytes)
+        if hidden(classify(raw, protected), excluded):
+            return False
+    for key in tx.files:
+        # A resized output returns None only when it is still the live
+        # file checked above. Detached and quarantined copies stand alone.
+        raw = tx.read(key, allow_live_edit=True)
+        if raw is not None and hidden(classify(raw, protected), excluded):
+            return False
+    return True
 
 
 def _owned_journals(ctx, owner):
-    return inspect_journals(ctx.config, visible=lambda data, tx: _journal_visible(ctx, owner, data, tx))[0]
+    return inspect_journals(ctx.config, visible=lambda data, tx: _journal_visible(ctx, owner, data, tx))
 
 
 async def _split(ctx, name, args):
     legacy = ctx.config.shared_vault is None
     owner = None if legacy else [ctx.vault, ctx.identity]
     excluded = getattr(ctx, "excluded_tags", frozenset())
-    scope = None if legacy else _handle(ctx, "status")
     if name in {"plan_note_split", "apply_note_split"}:
         source = _source(ctx, args["path"])
         target = args.get("max_bytes")
@@ -147,7 +145,8 @@ async def _split(ctx, name, args):
             handle = _plan_handle(ctx, public)
             if handle == args["plan_id"] and plan.revision == args["expected_revision"]:
                 public.require_safe()
-                preflight_receipt(plan, split_id, ctx.budget, scope=scope)
+                inspection = _owned_journals(ctx, owner)
+                preflight_status(plan, split_id, ctx.budget, inspection, shared=not legacy)
             return handle
 
         return await _run(ctx.config, [source], apply, source, args["plan_id"],
@@ -156,16 +155,19 @@ async def _split(ctx, name, args):
     split_id = args.get("split_id")
     if split_id is not None and not ID.fullmatch(split_id):
         raise EditError("NOT_FOUND", "Split journal not found.")
-    journals = await to_thread.run_sync(_owned_journals, ctx, owner)
+    journals, warning = await to_thread.run_sync(_owned_journals, ctx, owner)
     if name == "get_note_split_status":
-        return status_page(journals, split_id, args.get("cursor"), ctx.budget, scope=scope,
-                           activation=ctx.activation if legacy else "")
+        return split_status(journals, split_id, ctx.budget, shared=not legacy, warning=warning)
     if split_id not in journals:
         raise EditError("NOT_FOUND", "Split journal not found.")
     action = "undo" if name == "undo_note_split" else "finalize"
 
     def authorize(data, tx):
-        if not _journal_visible(ctx, owner, data, tx):
+        try:
+            visible = _journal_visible(ctx, owner, data, tx)
+        except (EditError, OSError, ValueError):
+            visible = False
+        if not visible:
             raise EditError("NOT_FOUND", "Split journal not found.")
         paths = data["paths"]
         for path in paths:

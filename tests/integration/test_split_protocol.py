@@ -88,6 +88,13 @@ async def test_split_edit_detach_finalize(tmp_path):
         sid = receipt["split_id"]
         status = await invoke("get_note_split_status", split_id=sid)
         assert status["state"] == "HUB_COMMITTED"
+        assert status["source_path"] == "A.md" and status["child_count"] == 2
+        assert status["advice"] and "paths" not in status and "next_cursor" not in status
+        tools = {tool.name: tool for tool in await client.list_tools()}
+        assert set(tools["get_note_split_status"].input_schema["properties"]) == {"split_id"}
+        assert "cursor" in tools["plan_note_split"].input_schema["properties"]
+        assert (await invoke("get_note_split_status", cursor="*"))["code"] == "INVALID_ARGUMENT"
+        assert "next_cursor" not in await invoke("get_note_split_status")
         child = plan["children"][0]["path"]
         edit = dict(path=child, old_string="Body.", new_string="Edited.", dry_run=True)
         assert (await invoke("edit_note", **edit))["code"] == "INVALID_PATH"
