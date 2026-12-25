@@ -195,7 +195,9 @@ For remote clients, put a TLS reverse proxy in front of the loopback listener an
 
 ### Routing and features
 
-Call `list_vaults()` for the vaults your identity can use. Supply `vault` on a tool call to select one explicitly. Omission resolves the identity default, then the server default, then a sole accessible vault when no default is set. An inaccessible or offline default does not redirect a call. Only `search` accepts `vault: "*"`, which searches vaults with readable Markdown. Carry the returned vault ID into follow-up calls. Each identity sees tools it can use in at least one enabled vault.
+Call `list_vaults()` without arguments to get the vaults your identity can use in one response. If the list exceeds `VAULT_MAX_READ_RESPONSE_BYTES`, the server returns `LIMIT_EXCEEDED`.
+
+Supply `vault` on a tool call to select one explicitly. Omission resolves the identity default, then the server default, then a sole accessible vault when no default is set. An inaccessible or offline default does not redirect a call. Only `search` accepts `vault: "*"`, which searches vaults with readable Markdown. Carry the returned vault ID into follow-up calls. Each identity sees tools it can use in at least one enabled vault.
 
 All six features default to enabled in shared mode. A vault's `features` value takes precedence over the server's `features` value. Features still require permission.
 
@@ -254,7 +256,7 @@ Single-vault clients keep their tool arguments and note and search formats. Enab
 | `VAULT_API_KEY` | | Enables legacy Bearer token auth on SSE transport (constant-time compare; covers `/sse` and websocket connections) |
 | `VAULT_ALLOW_UNAUTH_SSE` | `false` | In legacy mode, `true` exempts the `/sse` GET from auth — only for clients that cannot send an `Authorization` header on the SSE stream (Cursor/Claude Code/Claude Desktop all can, so leave `false`) |
 | `VAULT_ENABLE_NOTE_EDITING` | `false` | In legacy mode, enable `edit_note` and `patch_note`. Lookup is enabled independently. |
-| `VAULT_MAX_READ_RESPONSE_BYTES` | `12288` | UTF-8 byte limit for note pages and resources, lookup, search, targeted edits and split replies. Minimum 512. |
+| `VAULT_MAX_READ_RESPONSE_BYTES` | `12288` | UTF-8 byte limit for vault lists, note pages and resources, lookup, search, targeted edits and split replies. Minimum 512. |
 | `VAULT_MAX_SOURCE_BYTES` | `8388608` | Maximum raw input and output note size. Minimum 1 byte. |
 | `VAULT_ENABLE_NOTE_SPLIT_APPLY` | `false` | In legacy mode, enable split publication only with the grammar setting below. |
 | `VAULT_NOTE_SPLIT_GRAMMAR` | unset | In legacy mode, set `basic-v1` only for a vault that uses the supported syntax. |

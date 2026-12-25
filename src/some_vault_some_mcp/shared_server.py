@@ -83,20 +83,16 @@ class Gateway:
             raise ValueError("INVALID_CURSOR")
         return self.cursors[token][1]
 
-    async def inventory(self, cursor):
+    async def inventory(self):
         await self.refresh()
         try:
             default = self.policy.resolve(self.identity, None)
         except ValueError:
             default = None
-        result = {"vaults": [], "partial": self.partial, "next_cursor": None}
+        result = {"vaults": [], "partial": self.partial}
         if default is None and (self.policy.identities[self.identity].default_vault or self.policy.default_vault):
             result["default_unavailable"] = True
-        ids = sorted(self.views)
-        first = self.restore(("inventory", self._snapshot), cursor) if cursor is not None else 0
-        for i in range(first, len(ids)):
-            v = ids[i]
-            view = self.views[v]
+        for v, view in sorted(self.views.items()):
             enabled = {feature for key in view.names if key in _REQUIREMENTS
                        if (feature := _REQUIREMENTS[key][0])}
             available = await view.runtime.io(view.runtime.valid)
@@ -112,19 +108,12 @@ class Gateway:
                 enabled.discard("semantic_search")
             entry["features"] = sorted(enabled)
             result["vaults"].append(entry)
-            result["next_cursor"] = "x" * 22 if i + 1 < len(ids) else None
-            if wire_size(json_text(result)) > self.budget:
-                result["vaults"].pop()
-                if not result["vaults"]:
-                    raise ValueError("LIMIT_EXCEEDED")
-                result["next_cursor"] = self.save(("inventory", self._snapshot), i)
-                break
         return result
 
     async def run(self, name, params, uri=None):
-        args = params.copy()
         if name == "list_vaults":
-            return await self.inventory(args.get("cursor"))
+            return await self.inventory()
+        args = params.copy()
         vault = args.pop("vault", None)
         started = {v: r.activation for v, r in self.service.runtimes.items()}
         await self.refresh(vault=vault)
@@ -244,7 +233,7 @@ def build_shared_server(service, identity):
     catalog = {}
     build_server(config, None, navigation_only=service.navigation_only, catalog=catalog)
 
-    def list_vaults(cursor: _OptionalText = None):
+    def list_vaults():
         pass
 
     if not legacy and "list_vaults" not in config.disabled_tools:

@@ -177,25 +177,39 @@ async def test_discover_and_resources(setup):
 
 
 @pytest.mark.asyncio
-async def test_paging_and_vault_identity(setup):
-    work, other, data, start = setup
-    (work / "Folder" / "A.md").write_text("contents " * 1000)
-    for i in range(6):
-        path = work.parent / f"tmp{i}"
-        path.mkdir()
-        data["vaults"][path.name] = {"path": str(path)}
-        data["identities"]["user"]["access"][path.name] = [{"folder": "/", "allow": ["read"]}]
+async def test_list_vaults_takes_no_arguments_and_returns_all_visible_vaults(setup):
+    _, _, data, start = setup
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            tool = next(t for t in await user.list_tools() if t.name == "list_vaults")
+            assert tool.input_schema["properties"] == {}
+            assert (await user.call_tool_mcp("list_vaults", {"cursor": "*"})).is_error
+            result = await call(user, "list_vaults")
+            assert "next_cursor" not in result
+            assert [v["vault"] for v in result["vaults"]] == sorted(data["vaults"])
+        async with Client(build_shared_server(service, "viewer")) as viewer:
+            result = await call(viewer, "list_vaults")
+            assert [v["vault"] for v in result["vaults"]] == ["other"]
+
+
+@pytest.mark.asyncio
+async def test_list_vaults_rejects_oversized_inventory(setup):
+    work, _, data, start = setup
+    path = work.parent / "third"
+    path.mkdir()
+    data["vaults"]["third"] = {"path": str(path)}
+    data["identities"]["user"]["access"]["third"] = [{"folder": "/", "allow": ["read"]}]
     with start(512) as service:
         async with Client(build_shared_server(service, "user")) as user:
-            result = await call(user, "list_vaults")
-            ids = []
-            while True:
-                ids.extend(v["vault"] for v in result["vaults"])
-                cursor = result["next_cursor"]
-                if not cursor:
-                    break
-                result = await call(user, "list_vaults", cursor=cursor)
-            assert ids == sorted(data["vaults"])
+            result = await user.call_tool_mcp("list_vaults", {})
+            assert result.is_error
+            assert json.loads(result.content[0].text)["code"] == "LIMIT_EXCEEDED"
+
+
+@pytest.mark.asyncio
+async def test_paging_and_vault_identity(setup):
+    work, other, _, start = setup
+    (work / "Folder" / "A.md").write_text("contents " * 1000)
     with start(1024) as service:
         async with Client(build_shared_server(service, "user")) as user:
             page = await call(user, "get_note", path="Folder/A.md")
