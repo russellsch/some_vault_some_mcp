@@ -50,7 +50,7 @@ def setup(tmp_path, monkeypatch):
     config = tmp_path / "config.yml"
 
     def start(budget=12000, provider=None, **options):
-        config.write_text(yaml.safe_dump(data))
+        config.write_text(yaml.safe_dump(data, sort_keys=False))
         policy = load_shared(str(config))
         return Service(policy, VaultMcpConfig(max_read_response_bytes=budget, **options), provider)
 
