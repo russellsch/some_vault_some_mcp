@@ -438,7 +438,7 @@ def _error(code, message):
 
 
 def _compact(hit, *, locators):
-    compact = {key: hit[key] for key in ("vault", "path")}
+    compact = {key: hit[key] for key in ("vault", "path") if key in hit}
     if "score" in hit:
         compact.update(score=hit["score"], snippet=hit["snippet"][:32], clipped=True)
         if locators:
@@ -542,9 +542,9 @@ async def _single_index(ctx, cancelled, args):
         return _error("EMBEDDING_ERROR", "Invalid or unavailable query embedding. Use mode='exact' or retry.")
     if results is None:
         return _error("SEARCH_UNAVAILABLE", "Ranked search is unavailable. Use mode='exact' or retry.")
-    hits = [{"vault": ctx.vault, "path": row.file_path, **row.model_dump(exclude={"file_path"}, exclude_unset=True)}
+    hits = [{"path": row.file_path, **row.model_dump(exclude={"file_path"}, exclude_unset=True)}
             for row in results[:limit]]
-    coverage = {"vault": ctx.vault, "partial": skipped, "unavailable": []}
+    coverage = {"partial": skipped, "unavailable": []}
     return _bounded(hits, coverage, ctx.budget, len(results) > limit or any(hit["clipped"] for hit in hits))
 
 
@@ -607,7 +607,10 @@ async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = 
             raise _Changed
         coverage = {"partial": bool(partial or unavailable),
                     "unavailable": sorted(unavailable, key=lambda entry: entry["vault"])}
-        if not wildcard:
+        if getattr(contexts[0], "single_vault", False):
+            for hit in hits:
+                del hit["vault"]
+        elif not wildcard:
             coverage["vault"] = contexts[0].vault
         truncated = best.count > args["top_k"] or any(hit.get("truncated", hit.get("clipped")) for hit in hits)
         return _bounded(hits, coverage, budget, truncated)

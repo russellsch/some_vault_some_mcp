@@ -8,7 +8,7 @@ from some_vault_some_mcp.server import build_server
 async def test_complete_canvas_details(tmp_path):
     node = dict(id="n", type="text", x=1, y=2, width=3, height=4,
                 text='中"\n' * 200, color="3", style={"border": True})
-    edge = dict(id="e", fromNode="n", toNode="n", fromSide="left", toEnd="arrow", label="hi", custom=None)
+    edge = dict(id="e", fromNode="n", toNode="n", fromSide="left", toEnd="arrow", label="hi", custom=None, vault="custom data")
     path = tmp_path / "a.canvas"
     path.write_text(json.dumps(dict(nodes=[node], edges=[edge])))
     server = build_server(VaultMcpConfig(vault_path=str(tmp_path), max_read_response_bytes=512), None)
@@ -21,7 +21,7 @@ async def test_complete_canvas_details(tmp_path):
         return text
 
     assert json.loads(await read())["next_cursor"]
-    assert json.loads(await read(edge_id="e")) == {"edge": edge, "vault": "local"}
+    assert json.loads(await read(edge_id="e")) == {"edge": edge}
     assert json.loads(await read(error=True, node_id="n", edge_id="e"))["code"] == "INVALID_ARGUMENT"
     assert json.loads(await read(error=True, node_id="missing"))["code"] == "NOT_FOUND"
     page = json.loads(await read(node_id="n"))

@@ -135,7 +135,7 @@ async def test_split_destination_is_rejected_before_writes(tmp_path, destination
     assert not (tmp_path / ".vault-mcp-transactions").exists()
 
 
-async def test_legacy_split_requires_registered_status_before_publication(tmp_path):
+async def test_single_vault_split_requires_registered_status_before_publication(tmp_path):
     config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_split_apply=True,
                             note_split_grammar="basic-v1", disabled_tools={"get_note_split_status"})
     source = tmp_path / "A.md"

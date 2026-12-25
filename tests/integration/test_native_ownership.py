@@ -66,8 +66,8 @@ def _run(root, mode, action="probe", *, expect=0):
 
 def test_native_process_ownership(vault):
     for holder, admitted, denied in (
-        ("legacy", ("legacy",), ("shared",)),
-        ("shared", (), ("legacy", "shared")),
+        ("single_vault", ("single_vault",), ("shared",)),
+        ("shared", (), ("single_vault", "shared")),
     ):
         command, env = _child(vault, holder, "hold")
         ready = vault.parent / "ready"
@@ -88,7 +88,7 @@ def test_native_process_ownership(vault):
                     process.kill()
                 process.wait(timeout=10)
                 ready.unlink(missing_ok=True)
-        _run(vault, "shared" if holder == "legacy" else "legacy")
+        _run(vault, "shared" if holder == "single_vault" else "single_vault")
 
 
 def _snapshot(root):
@@ -101,7 +101,7 @@ def test_native_split_crash_transitions(vault, point):
     source = vault / "Crash.md"
     original_inode = source.stat().st_ino
     plan = build_plan(VaultMcpConfig(vault_path=str(vault)), source.name, 19)
-    _run(vault, "legacy", point, expect=INTERRUPTED)
+    _run(vault, "single_vault", point, expect=INTERRUPTED)
 
     journals = vault / ROOT
     entry, = journals.iterdir() if point == "child-published" else journals.glob(".done-*")
@@ -117,10 +117,10 @@ def test_native_split_crash_transitions(vault, point):
         assert not list((journals / entry.name[6:]).iterdir())
 
     before = _snapshot(vault)
-    _run(vault, "legacy", expect=BLOCKED)  # Navigation cannot adopt pending work.
+    _run(vault, "single_vault", expect=BLOCKED)  # Navigation cannot adopt pending work.
     assert _snapshot(vault) == before
     for _ in range(2):
-        _run(vault, "legacy", "recover")
+        _run(vault, "single_vault", "recover")
         assert not list(journals.iterdir()) and record.read_bytes() == b""
         expected = {"Probe.md": b"probe", source.name: ORIGINAL}
         if point == "owner-cleared":
@@ -164,7 +164,7 @@ def test_native_unbound_journal_preserved(vault, monkeypatch):
     assert plan.path not in before
     for _ in range(2):
         recover_note_splits(config)
-        _run(vault, "legacy", "recover", expect=BLOCKED)
+        _run(vault, "single_vault", "recover", expect=BLOCKED)
         _run(vault, "shared", expect=BLOCKED)
         assert _snapshot(vault) == before
 
@@ -217,7 +217,7 @@ def _worker(mode, action):
         asyncio.run(_exercise(app, action))
 
     cli._run_transport = transport
-    cli._serve_legacy = lambda args, config: transport(config, build_server(
+    cli._serve_single_vault = lambda args, config: transport(config, build_server(
         config, None, navigation_only=args.navigation_only))
     sys.argv = [sys.argv[0], "serve", "--transport", "stdio"]
     if action in ("probe", "hold"):
@@ -229,7 +229,7 @@ def _worker(mode, action):
             raise
         raise SystemExit(BLOCKED) from None
     except SystemExit as error:
-        if mode == "legacy" and str(error.code).startswith("Vault unavailable:"):
+        if mode == "single_vault" and str(error.code).startswith("Vault unavailable:"):
             raise SystemExit(BLOCKED) from None
         raise
 

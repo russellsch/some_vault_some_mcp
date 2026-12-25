@@ -32,7 +32,7 @@ def daily_target(ctx, date=None, clock=None):
         daily.parse_date_str(date) if date else daily.datetime.now())
     if clock and date and daily.parse_date_str(date).date() != captured.date():
         raise ValueError("INVALID_CURSOR")
-    config = (daily._get_daily_note_config(ctx.root) if getattr(ctx, "legacy", False)
+    config = (daily._get_daily_note_config(ctx.root) if getattr(ctx, "single_vault", False)
               else daily._shared_daily_settings(ctx.root))
     path, formatted = daily._daily_path(config, captured)
     if getattr(ctx, "unfiltered_local", False):
@@ -61,7 +61,7 @@ def note_page(ctx, name, args, uri):
         rel = ctx.resolve(path, fallback=fallback and mode != "section")
         literal = rel == ensure_md_extension(path)
     note = ctx.snapshot(rel)
-    if uri and ctx.legacy and literal:
+    if uri and ctx.single_vault and literal:
         text = note.raw.decode().replace("\r\n", "\n").replace("\r", "\n")
         _, body = parse_frontmatter(text)
         if wire_size(body, uri=uri) <= ctx.budget:
@@ -398,7 +398,7 @@ async def index_tool(ctx, name, args):
     if name == "vault_reindex":
         ctx.require("/", "reindex")
         path = args.get("path")
-        if ctx.legacy and not ctx.gate.is_ready and not ctx.gate.error:
+        if ctx.single_vault and not ctx.gate.is_ready and not ctx.gate.error:
             raise ValueError("INDEX_BUSY")
         if ctx.unfiltered_local:
             await to_thread.run_sync(_reindex_local, ctx, path)
@@ -459,7 +459,7 @@ async def _change(ctx, name, args):
         return await index_tool(ctx, name, args)
     if name in SPLITS or name == "move_note":
         from .shared_mutations import mutate, outstanding, needs_recovery
-        writes = not ctx.legacy and name not in {"plan_note_split", "get_note_split_status"}
+        writes = not ctx.single_vault and name not in {"plan_note_split", "get_note_split_status"}
         if writes:
             try:
                 runtime.lock.mark(True)

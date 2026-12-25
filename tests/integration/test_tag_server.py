@@ -24,7 +24,7 @@ async def refuse(client, name, **args):
 
 
 @asynccontextmanager
-async def legacy(path, *, navigation_only=False, provider=None, **options):
+async def single_vault(path, *, navigation_only=False, provider=None, **options):
     config = VaultMcpConfig(vault_path=str(path), db_path=str(path.parent / "private.lance"),
                             excluded_tags=PRIVATE, protected_tags=PRIVATE, enable_note_editing=True, **options)
     if provider is not None:
@@ -40,7 +40,7 @@ async def legacy(path, *, navigation_only=False, provider=None, **options):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("navigation_only", [False, True])
-async def test_legacy_short_pages_and_live_tag_changes(tmp_path, navigation_only):
+async def test_single_vault_short_pages_and_live_tag_changes(tmp_path, navigation_only):
     path = tmp_path / "vault"
     path.mkdir()
     (path / "Open.md").write_text("See [[Hidden]]")
@@ -51,10 +51,10 @@ async def test_legacy_short_pages_and_live_tag_changes(tmp_path, navigation_only
     (path / "Folder" / "Short.md").write_text("short")
     literal_json = '{"kind":"note_page","content":"literal"}'
     (path / "Looks.md").write_text(literal_json)
-    async with legacy(path, navigation_only=navigation_only, max_read_response_bytes=1024) as user:
+    async with single_vault(path, navigation_only=navigation_only, max_read_response_bytes=1024) as user:
         tools = {t.name: t.input_schema for t in await user.list_tools()}
         assert "list_vaults" not in tools and all("vault" not in t["properties"] for t in tools.values())
-        assert "See [[Hidden]]" in (await user.call_tool_mcp("get_note", {"path": "Open"})).content[0].text
+        assert (await call(user, "get_note", path="Open", vault="other"))["content"] == "See [[Hidden]]"
         assert (await user.read_resource("obsidian://note/Open.md"))[0].text == "See [[Hidden]]"
         literal = await user.call_tool_mcp("get_note", {"path": "Looks"})
         assert json.loads(literal.content[0].text)["content"] == literal_json and FORMAT not in (literal.meta or {})
@@ -80,21 +80,21 @@ async def test_legacy_short_pages_and_live_tag_changes(tmp_path, navigation_only
         assert json.loads(result.content[0].text)["kind"] == "note_page"
         assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 1024
         page = json.loads(result.content[0].text)
-        assert page["vault"] == "local" and page["next_cursor"]
+        assert "vault" not in page and page["next_cursor"]
         long.write_text("#private\n" + long.read_text())
         blocked = await refuse(user, "get_note", path="Long.md", cursor=page["next_cursor"])
         assert json.loads(blocked)["code"] == "NOT_FOUND"
         await refuse(user, "find_in_note", path="Long", query="page")
-        await refuse(user, "get_note", path="Open", vault="*")
+        await refuse(user, "get_note", path="Long", vault="*")
 
 
 @pytest.mark.asyncio
-async def test_legacy_index_must_be_outside_vault(tmp_path):
+async def test_single_vault_index_must_be_outside_vault(tmp_path):
     cfg = VaultMcpConfig(vault_path=str(tmp_path), db_path=str(tmp_path / "index"), excluded_tags=PRIVATE)
     with pytest.raises(ValueError, match="outside"):
         build_server(cfg, None)
     assert not (tmp_path / "index").exists()
-    async with legacy(tmp_path, navigation_only=True) as user:
+    async with single_vault(tmp_path, navigation_only=True) as user:
         assert await user.list_tools()
 
 
@@ -139,15 +139,15 @@ async def test_shared_privacy_overrides_path_permissions_and_blind_append(setup)
 
 
 @pytest.mark.asyncio
-async def test_legacy_read_write_and_ranked_search(tmp_path):
+async def test_single_vault_read_write_and_ranked_search(tmp_path):
     root = tmp_path / "vault"
     root.mkdir()
     (root / "Open.md").write_text("apple public")
     (root / "Private.md").write_text("apple classified #private")
     (root / "Malformed.md").write_bytes(b"apple\xff")
-    async with legacy(root, provider=Provider(), max_read_response_bytes=1024) as user:
+    async with single_vault(root, provider=Provider(), max_read_response_bytes=1024) as user:
         for mode in ("exact", "semantic", "hybrid"):
-            result = await _search(user, mode, query="apple", budget=1024, top_k=1)
+            result = await _search(user, mode, query="apple", budget=1024, top_k=1, vault="*")
             assert len(result["hits"]) == 1 and "apple public" in str(result)
             assert not result["truncated"] and not result["partial"]
             assert all(value not in str(result) for value in ("Private.md", "Malformed.md"))
@@ -155,7 +155,7 @@ async def test_legacy_read_write_and_ranked_search(tmp_path):
             assert locator["path"] == "Open.md"
             kind = "match" if mode == "exact" else "source"
             assert (await _open(user, locator, kind)).startswith(b"apple")
-        assert await call(user, "vault_index_status") == {"search": "ready", "vault": "local"}
+        assert await call(user, "vault_index_status") == {"search": "ready"}
         await refuse(user, "vault_reindex", path="Private.md")
         await refuse(user, "create_note", path="New", content="new #private")
         await refuse(user, "append_to_note", path="Open", content="#private")
@@ -214,7 +214,7 @@ async def test_single_vault_privacy_preserves_split_ownership_and_hidden_mainten
     hidden.write_text("#private\n[[A]]")
     async def check_outputs(user, split_id):
         status = await call(user, "get_note_split_status", split_id=split_id)
-        assert "backup" not in status and status["vault"] == "local"
+        assert "backup" not in status and "vault" not in status
         paths = [status["source_path"], *(item["filename"] for item in plan["children"])]
         assert len(paths) == status["child_count"] + 1
         for path in paths:
@@ -222,14 +222,14 @@ async def test_single_vault_privacy_preserves_split_ownership_and_hidden_mainten
             assert not result.is_error and "Part" in result.content[0].text
 
     options = dict(enable_note_split_apply=True, note_split_grammar="basic-v1")
-    async with legacy(root, **options) as user:
+    async with single_vault(root, **options) as user:
         args = {"path": "A.md", "max_bytes": 14}
         plan = await call(user, "plan_note_split", **args)
         assert plan["applicable"] and "Hidden" not in str(plan)
         receipt = await call(user, "apply_note_split", **args, plan_id=plan["plan_id"],
                              expected_revision=plan["revision"])
         await check_outputs(user, receipt["split_id"])
-    async with legacy(root, **options) as user:
+    async with single_vault(root, **options) as user:
         await check_outputs(user, receipt["split_id"])
         await call(user, "undo_note_split", split_id=receipt["split_id"])
         await call(user, "finalize_note_split", split_id=receipt["split_id"])
@@ -253,7 +253,7 @@ async def test_filtered_delete_retains_a_newly_private_revision(tmp_path, monkey
         note.write_bytes(b"#private")
         return enter(store)
 
-    async with legacy(root) as user:
+    async with single_vault(root) as user:
         monkeypatch.setattr(Storage, "__enter__", retag)
         await refuse(user, "delete_note", path="A", permanent=permanent)
         assert note.read_bytes() == b"#private"

@@ -94,7 +94,7 @@ async def test_mixed_header_and_unterminated_last_line(tmp_path):
 
 @pytest.mark.parametrize("fn,arg", [(write.prepend_to_note, "x"), (write.append_to_note, "x"),
                                     (write.update_note_frontmatter, {"x": 1})])
-async def test_legacy_write_refuses_invalid_utf8_and_changed_file(tmp_path, monkeypatch, fn, arg):
+async def test_write_refuses_invalid_utf8_and_changed_file(tmp_path, monkeypatch, fn, arg):
     path = tmp_path / "x.md"
     path.write_bytes(b"broken \xff")
     with pytest.raises(ValueError, match="UTF-8"):

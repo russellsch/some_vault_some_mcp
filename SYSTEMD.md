@@ -58,7 +58,7 @@ with (Path.home() / ".config/some-vault-mcp/tokens.env").open("x") as output:
 PY
 ```
 
-If needed, add `VAULT_LOCK_DIR=/absolute/path/to/existing/locks` to that file. Leave legacy settings such as `VAULT_PATH` unset. Check both storage entries say `available` and the denied path has no actions. The network server checks token values at startup.
+If needed, add `VAULT_LOCK_DIR=/absolute/path/to/existing/locks` to that file. Leave single-vault settings such as `VAULT_PATH` unset. Check both storage entries say `available` and the denied path has no actions. The network server checks token values at startup.
 
 ```bash
 export VAULT_CONFIG="$config/vaults.yaml"

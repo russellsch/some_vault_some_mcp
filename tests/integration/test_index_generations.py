@@ -312,7 +312,7 @@ def test_non_finite_vector_never_publishes(tmp_path):
     assert not any(name.startswith(GENERATION_PREFIX) for name in _get_db(str(db_path)).list_tables().tables)
 
 
-def test_legacy_rebuild_refuses_substitution_before_publication(tmp_path, monkeypatch):
+def test_single_vault_rebuild_refuses_substitution_before_publication(tmp_path, monkeypatch):
     from some_vault_some_mcp.core.ownership import RootLock
     from some_vault_some_mcp.tools.index import vault_reindex
 

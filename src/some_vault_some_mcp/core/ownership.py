@@ -137,7 +137,7 @@ class RootLock:
             self.check()
 
     @contextmanager
-    def legacy(self, config, *, write=False, transaction=False, recover=False):
+    def single_vault(self, config, *, write=False, transaction=False, recover=False):
         from .split_transaction import STABLE, inspect_journals, recover_note_splits
         from ..shared_mutations import _move_pending, _recover_move
         # Ordinary atomic writes may run during a scan. A multi-file change

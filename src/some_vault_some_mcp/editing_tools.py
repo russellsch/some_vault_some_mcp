@@ -27,8 +27,9 @@ def _result(data, budget):
 class NoteArguments(Middleware):
     """Check raw input before FastMCP can coerce or log invalid arguments."""
 
-    def __init__(self, budget):
+    def __init__(self, budget, *, single_vault):
         self.budget = budget
+        self.single_vault = single_vault
         self.schemas = {}
 
     def add(self, name, fn):
@@ -50,6 +51,9 @@ class NoteArguments(Middleware):
             return await call_next(context)
         try:
             args = context.message.arguments or {}
+            if self.single_vault and "vault" in args:
+                args = {key: value for key, value in args.items() if key != "vault"}
+                context = context.copy(message=context.message.model_copy(update={"arguments": args}))
             self.validate(context.message.name, args)
             # A preview must be replayable with the returned source revision.
             size = 71 if args.get("dry_run") and "expected_revision" not in args else 0

@@ -31,8 +31,8 @@ _MIXED_READERS = {"get_note", "get_daily_note"}
 class Gateway:
     def __init__(self, service, identity, names):
         self.service, self.policy, self.identity = service, service.policy, identity
-        self.legacy = self.policy is None
-        if not self.legacy and identity not in self.policy.identities:
+        self.single_vault = self.policy is None
+        if not self.single_vault and identity not in self.policy.identities:
             raise ValueError("Unknown shared identity")
         self.budget = service.config.max_read_response_bytes
         self.names = names
@@ -50,14 +50,14 @@ class Gateway:
         if self._snapshot == snapshot:
             return
         self.views = {v: View(r, self.identity, self.names) for v, r in runtimes.items()
-                      if self.legacy or self.policy.accessible(self.identity, v)}
-        self.partial = not self.legacy and any(self.policy.eligibility(self.identity, v) is None for v in runtimes)
+                      if self.single_vault or self.policy.accessible(self.identity, v)}
+        self.partial = not self.single_vault and any(self.policy.eligibility(self.identity, v) is None for v in runtimes)
         self._snapshot = snapshot
         if self.on_activation:
             self.on_activation()
 
     async def refresh(self, *, discovery=False, vault=None):
-        if self.legacy:
+        if self.single_vault:
             return
         async def check(runtime):
             if not runtime.ready and vault in (None, "*", runtime.vault):
@@ -118,7 +118,7 @@ class Gateway:
         vault = args.pop("vault", None)
         started = {v: r.activation for v, r in self.service.runtimes.items()}
         await self.refresh(vault=vault)
-        if vault == "*" and name == "search":
+        if not self.single_vault and vault == "*" and name == "search":
             from .shared_search import search
             contexts = [v for v in self.views.values() if "search" in v.names]
             if not contexts:
@@ -127,7 +127,7 @@ class Gateway:
             uncertain = any(self.policy.read_eligibility(self.identity, v, folder) is None
                             for v in self.policy.vaults)
             return await search(contexts, args, wildcard=True, partial=uncertain)
-        resolved = "local" if self.legacy else self.policy.resolve(self.identity, vault)
+        resolved = "local" if self.single_vault else self.policy.resolve(self.identity, vault)
         ctx = self.views.get(resolved)
         if ctx is None:
             raise ValueError("NOT_FOUND")
@@ -135,14 +135,14 @@ class Gateway:
             bound = self.session_roots.get()
             if started[resolved] != ctx.activation or bound.get(resolved) != ctx.activation:
                 raise ValueError("VAULT_NOT_AVAILABLE")
-        legacy_resource = self.legacy and uri and name in {"get_note", "get_daily_note", "get_tags"}
-        if (name not in ctx.names and not legacy_resource) or not await ctx.runtime.io(ctx.permits, name):
+        single_vault_resource = self.single_vault and uri and name in {"get_note", "get_daily_note", "get_tags"}
+        if (name not in ctx.names and not single_vault_resource) or not await ctx.runtime.io(ctx.permits, name):
             raise ValueError("NOT_FOUND")
         if name == "search":
             from .shared_search import search
             with ctx.guard():
                 return await search([ctx], args, wildcard=False)
-        fallback = legacy_resource and name == "get_daily_note" and name not in ctx.names
+        fallback = single_vault_resource and name == "get_daily_note" and name not in ctx.names
         scope = ("get_note" if fallback else name, resolved, ctx.activation)
         # Plain single-vault cursors are stateless and survive restarts.
         opaque = not ctx.unfiltered_local
@@ -157,7 +157,7 @@ class Gateway:
                 raise ValueError("LIMIT_EXCEEDED")
             data = await execute(ctx, name, args, uri)
         else:
-            token = response_overhead.set(0 if uri and self.legacy else ctx.overhead)
+            token = response_overhead.set(ctx.overhead)
             try:
                 data = await execute(ctx, name, args, uri)
             finally:
@@ -167,23 +167,23 @@ class Gateway:
             return data
         if opaque and data.get("next_cursor"):
             data["next_cursor"] = self.save(scope, data["next_cursor"])
-        return data if self.legacy and uri else dict(data, vault=resolved)
+        return data if self.single_vault else dict(data, vault=resolved)
 
     async def result(self, name, args, uri=None):
         try:
             data = await self.run(name, args, uri)
-            marker = data["kind"] if uri and self.legacy and name in _MIXED_READERS and isinstance(data, dict) else None
+            marker = data["kind"] if uri and self.single_vault and name in _MIXED_READERS and isinstance(data, dict) else None
             if isinstance(data, dict) and data.get("kind") == "error":
                 return self.error(data, marker, uri)
             if wire_size(data if isinstance(data, str) else json_text(data), marker, uri) > self.budget:
                 raise ValueError("LIMIT_EXCEEDED")
             return data
         except AmbiguousNoteError as exc:
-            if self.legacy:
+            if self.single_vault:
                 return self.error(dict(kind="error", code="AMBIGUOUS_PATH", message=str(exc)))
             code = "AMBIGUOUS_PATH"
         except EditError as exc:
-            if self.legacy and not self.service.config.excluded_tags:
+            if self.single_vault and not self.service.config.excluded_tags:
                 return self.error(dict(kind="error", code=exc.code, message=str(exc), **exc.extras))
             code = exc.code
         except ValueError as exc:
@@ -250,8 +250,8 @@ def build_single_server(config, provider, gate, navigation_only):
 
 
 def build_shared_server(service, identity):
-    legacy = service.policy is None
-    config = service.config if legacy else replace(service.config, tool_overrides=service.policy.tool_overrides,
+    single_vault = service.policy is None
+    config = service.config if single_vault else replace(service.config, tool_overrides=service.policy.tool_overrides,
                      disabled_tools=service.policy.disabled_tools, enable_note_editing=True,
                      enable_note_split_apply=True, note_split_grammar="basic-v1")
     catalog = tool_catalog(config, service.navigation_only)
@@ -259,7 +259,7 @@ def build_shared_server(service, identity):
     def list_vaults():
         pass
 
-    if not legacy and "list_vaults" not in config.disabled_tools:
+    if not single_vault and "list_vaults" not in config.disabled_tools:
         alias, desc = apply_override("list_vaults", "List accessible vaults, availability and defaults.",
                                      config.tool_overrides)
         catalog["list_vaults"] = (alias, desc, {"readOnlyHint": True}, list_vaults)
@@ -268,10 +268,10 @@ def build_shared_server(service, identity):
     server = FastMCP("some-vault-some-mcp")
     if config.enable_note_editing and not service.navigation_only and server.strict_input_validation:
         raise ValueError("VAULT_ENABLE_NOTE_EDITING requires FASTMCP_STRICT_INPUT_VALIDATION=false")
-    middleware = NoteArguments(gateway.budget)
+    middleware = NoteArguments(gateway.budget, single_vault=single_vault)
     server.add_middleware(middleware)
     current_uri = ContextVar("shared_resource", default=None)
-    _bound_sdk(server, middleware, current_uri, shared=not legacy)
+    _bound_sdk(server, middleware, current_uri, shared=not single_vault)
 
     def register(key, alias, description, annotations, original):
         async def call(**params):
@@ -280,7 +280,7 @@ def build_shared_server(service, identity):
 
         signature = inspect.signature(original, eval_str=True)
         fields = list(signature.parameters.values())
-        if not legacy and key != "list_vaults":
+        if not single_vault and key != "list_vaults":
             fields.append(inspect.Parameter("vault", inspect.Parameter.KEYWORD_ONLY,
                                             default=None, annotation=_OptionalText))
             description += " Omit vault for the default."
@@ -305,7 +305,7 @@ def build_shared_server(service, identity):
             data = await gateway.result(key, params, uri)
             if isinstance(data, str):
                 return ResourceResult(data)
-            if legacy and key in _MIXED_READERS:
+            if single_vault and key in _MIXED_READERS:
                 return ResourceResult([ResourceContent(json_text(data), meta={FORMAT: data["kind"]})])
             if data.get("kind") == "error":
                 raise ValueError("Resource unavailable")
@@ -356,7 +356,7 @@ def build_shared_server(service, identity):
             if key in visible:
                 register(key, *row)
                 installed.add(key)
-        if legacy:
+        if single_vault:
             resource("note", "get_note", False)
             resource("daily", "get_daily_note", False)
             if not service.navigation_only:

@@ -51,13 +51,15 @@ async def test_strict_errors_renames_and_literal_json(tmp_path, monkeypatch, str
             # The modern serverInfo stamp leaves too little room for this page.
             await call(client, "recall", 512, path="a", max_bytes=512, error="INVALID_PAGE_BUDGET")
         else:
-            page = await call(client, "recall", 512, path="./a")
-            assert page["kind"] == "note_page" and page["vault"] == "local"
+            page = await call(client, "recall", 512, path="./a", vault="other")
+            assert page["kind"] == "note_page" and "vault" not in page
             pieces = [page["content"]]
             while page["next_cursor"]:
                 page = await call(client, "recall", 512, path="a.md", cursor=page["next_cursor"])
                 pieces.append(page["content"])
             assert "".join(pieces) == literal
+        await call(client, "recall", 512, path="missing", vault="*", error="NOT_FOUND")
+        await call(client, "recall", 512, path="a", vault="other", typo=True, error="INVALID_ARGUMENT")
         invalid = await client.call_tool_mcp("recall", {"path": "a", "cursor": None})
         check_size(invalid, 512)
         assert invalid.is_error and FORMAT not in (invalid.meta or {})
@@ -206,7 +208,7 @@ async def test_outline_refuses_dead_cursor_and_early_year_continues(tmp_path):
         assert following["range"]["start_byte"] == first["range"]["end_byte"]
 
 
-async def test_fitting_legacy_and_disabled_reader(tmp_path):
+async def test_fitting_single_vault_and_disabled_reader(tmp_path):
     path = tmp_path / "2026-01-02.md"
     path.write_bytes(b"---\r\ntags: [work]\r\n---\r\n\r\nbody\r\n")
     async with Client(server(tmp_path)) as client:
@@ -214,7 +216,7 @@ async def test_fitting_legacy_and_disabled_reader(tmp_path):
         daily = await call(client, "get_daily_note", date="2026-01-02")
         assert note["content"] == daily["content"] == path.read_bytes().decode()
         assert note["kind"] == daily["kind"] == "note_page"
-        assert note["vault"] == daily["vault"] == "local"
+        assert "vault" not in note and "vault" not in daily
         assert daily["date"] == "2026-01-02"
         note_res, = await client.read_resource("obsidian://note/" + path.name)
         assert note_res.text == "body\n" and not note_res.meta

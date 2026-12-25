@@ -117,22 +117,22 @@ def _owned_journals(ctx, owner):
 
 
 async def _split(ctx, name, args):
-    legacy = ctx.config.shared_vault is None
-    owner = None if legacy else [ctx.vault, ctx.identity]
+    single_vault = ctx.config.shared_vault is None
+    owner = None if single_vault else [ctx.vault, ctx.identity]
     excluded = getattr(ctx, "excluded_tags", frozenset())
     if name in {"plan_note_split", "apply_note_split"}:
         source = _source(ctx, args["path"])
         target = args.get("max_bytes")
         if name == "plan_note_split":
             plan = await to_thread.run_sync(
-                lambda: build_plan(ctx.config, source, target, shared=not legacy, excluded=excluded))
+                lambda: build_plan(ctx.config, source, target, shared=not single_vault, excluded=excluded))
             _split_children(ctx, plan)
             undo = ("undo_note_split" in ctx.names and
                     all("delete_soft" in ctx.actions(child) for child in plan.children))
             public, _ = _review(ctx, plan)
             return plan_page(public, args.get("cursor"), ctx.budget, handle=_plan_handle(ctx, public),
                              undo_available=undo, shared=True)
-        if legacy and (not ctx.config.enable_note_split_apply or ctx.config.note_split_grammar != "basic-v1"):
+        if single_vault and (not ctx.config.enable_note_split_apply or ctx.config.note_split_grammar != "basic-v1"):
             raise EditError("DISABLED", "Split apply is disabled.")
         if "get_note_split_status" not in ctx.names:
             raise EditError("DISABLED", "Split status must be enabled before applying a split.")
@@ -572,7 +572,7 @@ def _recover_move(config, vault=None):
 async def _move(ctx, old_path, new_path, update_links=True):
     config = ctx.config
     if ctx.config.shared_vault is None:
-        return await _legacy_move(ctx, old_path, new_path, update_links)
+        return await _single_vault_move(ctx, old_path, new_path, update_links)
     check_blocked_suffixes(new_path, config.blocked_path_suffixes)
     requested_old, requested_new = ensure_md_extension(old_path), ensure_md_extension(new_path)
     _check_move_path(requested_old, config)
@@ -640,7 +640,7 @@ async def _move(ctx, old_path, new_path, update_links=True):
     return receipt
 
 
-async def _legacy_move(ctx, old_path, new_path, update_links):
+async def _single_vault_move(ctx, old_path, new_path, update_links):
     from .tools.write import move_note
 
     check_blocked_suffixes(new_path, ctx.config.blocked_path_suffixes, ctx.config.blocked_suffix_message)

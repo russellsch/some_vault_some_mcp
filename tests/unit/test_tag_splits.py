@@ -26,17 +26,17 @@ class Crash(BaseException):
     pass
 
 
-def view(root, *, protected=frozenset({"private"}), excluded=frozenset(), legacy=False, budget=4096):
-    config = VaultMcpConfig(vault_path=str(root), protected_tags=protected, shared_vault=None if legacy else "work",
-                            excluded_tags=excluded if legacy else frozenset(),
+def view(root, *, protected=frozenset({"private"}), excluded=frozenset(), single_vault=False, budget=4096):
+    config = VaultMcpConfig(vault_path=str(root), protected_tags=protected, shared_vault=None if single_vault else "work",
+                            excluded_tags=excluded if single_vault else frozenset(),
                             enable_note_split_apply=True, note_split_grammar="basic-v1",
                             max_read_response_bytes=budget)
-    policy = None if legacy else SimpleNamespace(
+    policy = None if single_vault else SimpleNamespace(
         identities=["owner", "guest"], actions=lambda *_: ACTIONS, permits_tool=lambda *_, trash_disabled=False: True,
         action_bounds=lambda *_: (ACTIONS, ACTIONS),
         exclusions=lambda user, _: excluded if user == "owner" else protected,
     )
-    runtime = SimpleNamespace(policy=policy, vault="local" if legacy else "work", config=config,
+    runtime = SimpleNamespace(policy=policy, vault="local" if single_vault else "work", config=config,
                               state_dir=None, features={}, provider=None, ready=True,
                               activation="test", valid=root.is_dir)
     return View(runtime, "owner", NAMES)
@@ -156,11 +156,11 @@ async def test_incomplete_tag_inspection_warns_and_blocks_apply(tmp_path, monkey
     assert (await mutate(owner, "apply_note_split", apply_args(args, plan)))["state"] == "HUB_COMMITTED"
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_hidden_child_revokes_status_and_mutations(tmp_path, legacy):
+@pytest.mark.parametrize("single_vault", [False, True])
+async def test_hidden_child_revokes_status_and_mutations(tmp_path, single_vault):
     source = tmp_path / "A.md"
     source.write_text("".join(f"# Topic {i}\n\nPublic words.\n\n" for i in range(45)), newline="\n")
-    owner = view(tmp_path, excluded=frozenset({"private"}), legacy=legacy, budget=1024)
+    owner = view(tmp_path, excluded=frozenset({"private"}), single_vault=single_vault, budget=1024)
     args = {"path": source.name, "max_bytes": 25}
     plan = await mutate(owner, "plan_note_split", args)
     receipt = await mutate(owner, "apply_note_split", apply_args(args, plan))
@@ -185,15 +185,15 @@ async def test_hidden_child_revokes_status_and_mutations(tmp_path, legacy):
     assert {p.name: p.read_bytes() for p in journal.iterdir()} == before
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_hidden_findings_preserve_plan_and_cursor_until_a_blocker(tmp_path, legacy):
+@pytest.mark.parametrize("single_vault", [False, True])
+async def test_hidden_findings_preserve_plan_and_cursor_until_a_blocker(tmp_path, single_vault):
     source = tmp_path / "A.md"
     original = "".join(f"# Topic {i}\n\nPublic words.\n\n" for i in range(19))
     source.write_text(original, newline="\n")
     hidden = tmp_path / "Hidden.md"
     hidden.write_text("#private [[A]]\n")
-    owner = view(tmp_path, excluded=frozenset({"private"}), legacy=legacy,
-                 budget=900 if legacy else 512)
+    owner = view(tmp_path, excluded=frozenset({"private"}), single_vault=single_vault,
+                 budget=900 if single_vault else 512)
     args = {"path": source.name, "max_bytes": 25}
     first = await mutate(owner, "plan_note_split", args)
     assert first["applicable"] and first["next_cursor"] and not first["findings"]
@@ -260,13 +260,13 @@ async def test_restart_uses_recorded_renderer_after_handoff(tmp_path, monkeypatc
     assert (split_id / "backup").read_bytes() == original
 
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("single_vault", [False, True])
 @pytest.mark.parametrize("oversized", ["backup", "restored", "grown"])
-async def test_oversized_split_stays_hidden_without_blocking_other_splits(tmp_path, legacy, oversized):
+async def test_oversized_split_stays_hidden_without_blocking_other_splits(tmp_path, single_vault, oversized):
     source = tmp_path / "A.md"
     original = "".join(f"# Part {i}\n\n{'x' * 1200}\n\n" for i in range(4)).encode()
     source.write_bytes(original)
-    owner = view(tmp_path, excluded=frozenset({"private"}), legacy=legacy)
+    owner = view(tmp_path, excluded=frozenset({"private"}), single_vault=single_vault)
     args = {"path": source.name, "max_bytes": 1500}
     plan = await mutate(owner, "plan_note_split", args)
     receipt = await mutate(owner, "apply_note_split", apply_args(args, plan))

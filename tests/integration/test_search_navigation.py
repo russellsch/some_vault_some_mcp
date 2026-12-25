@@ -31,8 +31,8 @@ async def _search(client, mode, query="needle", budget=12288, **kwargs):
     data = json.loads(result.content[0].text)
     assert result.is_error == (data.get("kind") == "error")
     if "hits" in data:
-        assert data["vault"] == "local" and data["unavailable"] == []
-        assert all(hit["vault"] == "local" for hit in data["hits"])
+        assert "vault" not in data and data["unavailable"] == []
+        assert all("vault" not in hit for hit in data["hits"])
     return data
 
 
@@ -323,12 +323,12 @@ async def test_partial_exact_search_warns_without_disclosing_rejected_paths(sett
 async def test_small_budget_prioritizes_hit_and_omits_unusable_line_locator(settings, mode, budget):
     vault, config = settings
     config.max_read_response_bytes = budget
-    note = vault / "long-line-navigation-test.md"
+    note = vault / "long-line-navigation-test-with-a-long-filename.md"
     async with Client(build_server(config, None, IndexGate()), mode=mode) as client:
         query = "😃" * 64
         note.write_text(query + "word", encoding="utf8")
         data = await _search(client, "exact", query, budget)
-        assert data["hits"][0]["path"] == "long-line-navigation-test.md" and "😃" in data["hits"][0]["matches"][0]["content"]
+        assert data["hits"][0]["path"] == "long-line-navigation-test-with-a-long-filename.md" and "😃" in data["hits"][0]["matches"][0]["content"]
         note.write_bytes(b"x" * 400_000 + b"needle")
         loc, = _locators(await _search(client, "exact", budget=budget))
         assert loc.get("page_start_byte") is None
