@@ -16,10 +16,10 @@ from some_vault_some_mcp.tools import write
 TAGS = frozenset({"private"})
 
 
-def _view(root, *, legacy=False, protected=TAGS, trusted=False):
-    config = VaultMcpConfig(vault_path=str(root), protected_tags=protected, shared_vault=None if legacy else "work",
-                           excluded_tags=protected if legacy else frozenset())
-    policy = None if legacy else SimpleNamespace(
+def _view(root, *, single_vault=False, protected=TAGS, trusted=False):
+    config = VaultMcpConfig(vault_path=str(root), protected_tags=protected, shared_vault=None if single_vault else "work",
+                           excluded_tags=protected if single_vault else frozenset())
+    policy = None if single_vault else SimpleNamespace(
         identities=("owner",),
         actions=lambda *args: ACTIONS,
         action_bounds=lambda *_: (ACTIONS, ACTIONS),
@@ -31,10 +31,10 @@ def _view(root, *, legacy=False, protected=TAGS, trusted=False):
     return View(runtime, "owner", {})
 
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("single_vault", [False, True])
 @pytest.mark.parametrize("rewrite_source", [False, True])
-async def test_move_refuses_rewrite_that_exposes_a_protected_tag(tmp_path, legacy, rewrite_source):
-    view = _view(tmp_path, legacy=legacy)
+async def test_move_refuses_rewrite_that_exposes_a_protected_tag(tmp_path, single_vault, rewrite_source):
+    view = _view(tmp_path, single_vault=single_vault)
     original = b'[details]([[Old]] "#private")'
     (tmp_path / "Old.md").write_bytes(original if rewrite_source else b"source")
     if not rewrite_source:
@@ -50,8 +50,8 @@ async def test_move_refuses_rewrite_that_exposes_a_protected_tag(tmp_path, legac
     assert (await _move(view, "Old", "New)", update_links=False))["moved"]
 
 
-async def test_legacy_move_filters_all_report_lists_and_warns_for_planning_failure(tmp_path):
-    view = _view(tmp_path, legacy=True)
+async def test_single_vault_move_filters_all_report_lists_and_warns_for_planning_failure(tmp_path):
+    view = _view(tmp_path, single_vault=True)
     notes = {
         "Old.md": b"---\naliases: [Alias]\n---\nsource",
         "Viewer.md": b"[[Old]]",
@@ -79,8 +79,8 @@ async def test_legacy_move_filters_all_report_lists_and_warns_for_planning_failu
         assert (tmp_path / path).read_bytes() == notes[path]
 
 
-async def test_legacy_move_warns_for_failed_rewrite_hidden_after_rename(tmp_path, monkeypatch):
-    view = _view(tmp_path, legacy=True)
+async def test_single_vault_move_warns_for_failed_rewrite_hidden_after_rename(tmp_path, monkeypatch):
+    view = _view(tmp_path, single_vault=True)
     (tmp_path / "Old.md").write_text("source")
     referrer = tmp_path / "Referrer.md"
     referrer.write_text("[[Old]]")
@@ -99,8 +99,8 @@ async def test_legacy_move_warns_for_failed_rewrite_hidden_after_rename(tmp_path
     assert (tmp_path / "New.md").read_text() == "source"
 
 
-async def test_legacy_move_bounded_receipt_keeps_status_after_commit(tmp_path):
-    view = _view(tmp_path, legacy=True)
+async def test_single_vault_move_bounded_receipt_keeps_status_after_commit(tmp_path):
+    view = _view(tmp_path, single_vault=True)
     view.budget = 200
     (tmp_path / "Old.md").write_text("source")
     referrer = tmp_path / ("visible-" + "a" * 180 + ".md")

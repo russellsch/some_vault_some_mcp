@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+import threading
 
 import pytest
 from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig, load_config
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.tools import split
+from some_vault_some_mcp import shared_mutations
 
 
 @pytest.mark.parametrize("key, value", [
@@ -38,19 +39,23 @@ async def test_gate_covers_all_writer_classes(tmp_path, monkeypatch):
                             enable_note_split_apply=True, note_split_grammar="basic-v1")
     app = build_server(config, None)
     (tmp_path / "note.md").write_text("old")
-    entered = asyncio.Event()
-    proceed = asyncio.Event()
+    entered = threading.Event()
+    proceed = threading.Event()
 
-    async def pause(*args):
-        entered.set()
-        await proceed.wait()
-        return dict(kind="note_split_receipt", state="HUB_COMMITTED")
+    mutate = shared_mutations.mutate
 
-    monkeypatch.setattr(split, "apply_note_split", pause)
+    async def pause(ctx, name, args):
+        if name == "apply_note_split":
+            entered.set()
+            assert proceed.wait(7)
+            return dict(kind="note_split_receipt", state="HUB_COMMITTED")
+        return await mutate(ctx, name, args)
+
+    monkeypatch.setattr(shared_mutations, "mutate", pause)
     async with asyncio.timeout(10):
         pending = asyncio.create_task(app.call_tool("apply_note_split", dict(
             path="note", plan_id="x", expected_revision="x")))
-        await entered.wait()
+        assert await asyncio.to_thread(entered.wait, 5)
         writers = [
             ("create_note", dict(path="one", content="a")),
             ("edit_note", dict(path="note", old_string="old", new_string="new")),
@@ -61,12 +66,13 @@ async def test_gate_covers_all_writer_classes(tmp_path, monkeypatch):
             ("undo_note_split", dict(split_id="unavailable")),
             ("finalize_note_split", dict(split_id="unavailable")),
         ]
+        reader = asyncio.create_task(app.call_tool("get_note", {"path": "note"}))
         tasks = [asyncio.create_task(app.call_tool(name, args)) for name, args in writers]
         await asyncio.sleep(0.1)
         assert not any(t.done() for t in tasks)
-        assert (await app.call_tool("get_note", dict(path="note"))).content[0].text == "old"
         proceed.set()
         await asyncio.gather(pending, *tasks)
+        assert json.loads((await reader).content[0].text)["kind"] == "note_page"
         assert (tmp_path / "2026-12-20.md").exists()
 
 
@@ -95,7 +101,7 @@ async def test_split_edit_detach_finalize(tmp_path):
         assert "cursor" in tools["plan_note_split"].input_schema["properties"]
         assert (await invoke("get_note_split_status", cursor="*"))["code"] == "INVALID_ARGUMENT"
         assert "next_cursor" not in await invoke("get_note_split_status")
-        child = plan["children"][0]["path"]
+        child = plan["children"][0]["filename"]
         edit = dict(path=child, old_string="Body.", new_string="Edited.", dry_run=True)
         assert (await invoke("edit_note", **edit))["code"] == "INVALID_PATH"
         await client.call_tool("append_to_note", dict(path=child, content="Appended"))
@@ -119,7 +125,8 @@ async def test_split_destination_is_rejected_before_writes(tmp_path, destination
             assert "destination_folder" not in tools[tool].input_schema["properties"]
         result = await client.call_tool_mcp("plan_note_split", args)
         plan = json.loads(result.content[0].text)
-        assert plan["children"][0]["path"].startswith("folder/")
+        assert plan["resolved_path"] == "folder/A.md"
+        assert "/" not in plan["children"][0]["filename"]
         review = {"plan_id": plan["plan_id"], "expected_revision": plan["revision"]}
         for tool, extra in (("plan_note_split", {}), ("apply_note_split", review)):
             result = await client.call_tool_mcp(tool, {**args, **extra, "destination_folder": destination})
@@ -128,7 +135,7 @@ async def test_split_destination_is_rejected_before_writes(tmp_path, destination
     assert not (tmp_path / ".vault-mcp-transactions").exists()
 
 
-async def test_legacy_split_requires_registered_status_before_publication(tmp_path):
+async def test_single_vault_split_requires_registered_status_before_publication(tmp_path):
     config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_split_apply=True,
                             note_split_grammar="basic-v1", disabled_tools={"get_note_split_status"})
     source = tmp_path / "A.md"

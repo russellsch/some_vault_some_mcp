@@ -1,6 +1,7 @@
 """Exercise the converted MCP wire, not just the raw page formatter."""
 
 import json
+import os
 from datetime import datetime
 from urllib.parse import quote
 
@@ -36,7 +37,7 @@ async def call(client, name, budget=12288, *, error=None, **kwargs):
 
 @pytest.mark.parametrize("strict", [True, False])
 @pytest.mark.parametrize("mode", ["legacy", "auto"])
-async def test_strict_errors_renames_and_legacy(tmp_path, monkeypatch, strict, mode):
+async def test_strict_errors_renames_and_literal_json(tmp_path, monkeypatch, strict, mode):
     monkeypatch.setattr(fastmcp.settings, "strict_input_validation", strict)
     note = tmp_path / "a.md"
     literal = '{"kind":"note_page","content":"a","next_cursor":"guess"}'
@@ -44,28 +45,24 @@ async def test_strict_errors_renames_and_legacy(tmp_path, monkeypatch, strict, m
     app = server(tmp_path, max_read_response_bytes=512,
                  tool_overrides={"get_note": ToolOverride(name="recall")})
     async with Client(app, mode=mode) as client:
-        result = await client.call_tool_mcp("recall", {"path": "./a"})
-        assert FORMAT not in (result.meta or {}) and result.content[0].text == literal
         resource, = await client.read_resource("obsidian://note/a.md")
         assert not resource.meta and resource.text == literal
         if mode == "auto":
             # The modern serverInfo stamp leaves too little room for this page.
             await call(client, "recall", 512, path="a", max_bytes=512, error="INVALID_PAGE_BUDGET")
         else:
-            raw = await client.call_tool_mcp("recall", {"path": "a", "max_bytes": 512})
-            assert raw.meta[FORMAT] == "note_page"
-            pieces = []
-            while True:
-                check_size(raw, 512)
-                data = json.loads(raw.content[0].text)
-                pieces.append(data["content"])
-                if not data["next_cursor"]:
-                    break
-                raw = await client.call_tool_mcp("recall", dict(path="a.md", cursor=data["next_cursor"]))
+            page = await call(client, "recall", 512, path="./a", vault="other")
+            assert page["kind"] == "note_page" and "vault" not in page
+            pieces = [page["content"]]
+            while page["next_cursor"]:
+                page = await call(client, "recall", 512, path="a.md", cursor=page["next_cursor"])
+                pieces.append(page["content"])
             assert "".join(pieces) == literal
+        await call(client, "recall", 512, path="missing", vault="*", error="NOT_FOUND")
+        await call(client, "recall", 512, path="a", vault="other", typo=True, error="INVALID_ARGUMENT")
         invalid = await client.call_tool_mcp("recall", {"path": "a", "cursor": None})
         check_size(invalid, 512)
-        assert invalid.is_error and invalid.meta[FORMAT] == "error"
+        assert invalid.is_error and FORMAT not in (invalid.meta or {})
         assert json.loads(invalid.content[0].text)["code"] == "INVALID_ARGUMENT"
         await call(client, "find_in_note", 512, error="INVALID_ARGUMENT", path="a", query="a", max_bytes=None)
         for name, args in [("recall", {"path": "a", "start_byte": "x"*15000}),
@@ -211,15 +208,16 @@ async def test_outline_refuses_dead_cursor_and_early_year_continues(tmp_path):
         assert following["range"]["start_byte"] == first["range"]["end_byte"]
 
 
-async def test_fitting_legacy_and_disabled_reader(tmp_path):
+async def test_fitting_single_vault_and_disabled_reader(tmp_path):
     path = tmp_path / "2026-01-02.md"
     path.write_bytes(b"---\r\ntags: [work]\r\n---\r\n\r\nbody\r\n")
     async with Client(server(tmp_path)) as client:
-        note = await client.call_tool_mcp("get_note", {"path": path.name})
-        assert note.content[0].text == '--- Frontmatter ---\ntags: ["work"]\n--- End Frontmatter ---\n\nTags: work\nbody\n'
-        daily = await client.call_tool_mcp("get_daily_note", {"date": "2026-01-02"})
-        assert daily.content[0].text == ('Daily Note: 2026-01-02\nPath: 2026-01-02.md\n\n'
-                                         '--- Frontmatter ---\ntags: ["work"]\n--- End Frontmatter ---\n\nbody\n')
+        note = await call(client, "get_note", path=path.name)
+        daily = await call(client, "get_daily_note", date="2026-01-02")
+        assert note["content"] == daily["content"] == path.read_bytes().decode()
+        assert note["kind"] == daily["kind"] == "note_page"
+        assert "vault" not in note and "vault" not in daily
+        assert daily["date"] == "2026-01-02"
         note_res, = await client.read_resource("obsidian://note/" + path.name)
         assert note_res.text == "body\n" and not note_res.meta
     path.write_bytes(b"x"*10000)
@@ -242,3 +240,48 @@ async def test_outline_cursor_preserves_smaller_budget_after_restart(tmp_path, m
     async with Client(server(tmp_path), mode=mode) as client:
         next_page = await call(client, "get_note_outline", budget, path="a.md", cursor=page["next_cursor"])
         assert next_page["next_cursor"] and next_page["next_cursor"] != page["next_cursor"]
+
+
+async def test_nullable_inputs_and_single_vault_tags_resource(tmp_path):
+    async with Client(server(tmp_path)) as client:
+        await call(client, "create_note", path="a", content="#example", frontmatter=None)
+        notes = await call(client, "list_notes", status=None)
+        assert notes["notes"][0]["path"] == "a.md"
+        await call(client, "get_note", path="a", cursor=None, error="INVALID_ARGUMENT")
+        tags = await call(client, "get_tags")
+        resource, = await client.read_resource("obsidian://tags")
+        assert json.loads(resource.text) == tags["tags"] == [{"tag": "example", "count": 1}]
+
+
+async def test_single_vault_file_alias_read_only(tmp_path):
+    target = tmp_path / "folder" / "target.md"
+    target.parent.mkdir()
+    target.write_text("needle")
+    (tmp_path / "Aliases").mkdir()
+    (tmp_path / "Aliases/alias.md").symlink_to(target)
+    async with Client(server(tmp_path, enable_note_editing=True)) as client:
+        page = await call(client, "get_note", path="Aliases/alias")
+        assert page["resolved_path"] == "folder/target.md" and page["content"] == "needle"
+        lookup = await call(client, "find_in_note", path="Aliases/alias", query="needle")
+        assert not lookup["matches"][0]["editable"]
+        search = await call(client, "search", mode="exact", query="needle", folder="Aliases")
+        hit, = search["hits"]
+        assert hit["path"] == "Aliases/alias.md" and "match_start_byte" not in hit["matches"][0]
+        edit = await client.call_tool_mcp("edit_note", dict(path="Aliases/alias", old_string="needle", new_string="bad"))
+        assert edit.is_error
+        assert target.read_text() == "needle" and (tmp_path / "Aliases/alias.md").is_symlink()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX filename characters")
+@pytest.mark.parametrize("path", ["Meeting 12:30.md", r"Project\Notes/notes\one.md"])
+async def test_single_vault_local_filename_round_trip(tmp_path, path):
+    (tmp_path / path).parent.mkdir(exist_ok=True)
+    (tmp_path / path).write_text("needle")
+    async with Client(server(tmp_path)) as client:
+        assert (await call(client, "list_notes"))["notes"][0]["path"] == path
+        assert (await call(client, "get_note", path=path))["content"] == "needle"
+        folder = path.rpartition("/")[0] or None
+        hits = (await call(client, "search", query="needle", mode="exact", folder=folder))["hits"]
+        assert hits[0]["path"] == path
+        assert (await call(client, "append_to_note", path=path, content="later"))["appended"]
+        assert (tmp_path / path).read_text().endswith("later")

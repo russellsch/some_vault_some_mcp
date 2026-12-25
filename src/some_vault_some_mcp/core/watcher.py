@@ -161,11 +161,11 @@ class _VaultEventHandler:
             # One batched call for the whole burst — one scan, one FTS rebuild.
             from contextlib import ExitStack
             options = self.index_options.copy()
-            config = options.pop("legacy_config", None)
+            config = options.pop("single_vault_config", None)
             with ExitStack() as stack:
                 if config:
                     try:
-                        stack.enter_context(config.root_lock.legacy(config))
+                        stack.enter_context(config.root_lock.single_vault(config))
                     except BlockingIOError:
                         self._queue(paths)
                         return

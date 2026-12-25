@@ -182,9 +182,9 @@ def test_index_diagnostics_uses_shared_exclusions_and_generation_coverage(tmp_pa
     provider = Provider()
     view = View(tmp_path, "diagnostics", provider)
     view.config.excluded_dirs = ["skip-shared"]
-    monkeypatch.setattr(paths, "_extra_excluded", frozenset({"skip-legacy"}))
+    monkeypatch.setattr(paths, "_extra_excluded", frozenset({"skip-single-vault"}))
     view.write("skip-shared/excluded.md", "apple excluded")
-    view.write("skip-legacy/included.md", "apple included")
+    view.write("skip-single-vault/included.md", "apple included")
     view.write("empty.md", "---\ntitle: empty\n---\n")
     view.index()
 
@@ -199,7 +199,7 @@ def test_index_diagnostics_uses_shared_exclusions_and_generation_coverage(tmp_pa
     view.index(incremental=True, single_file="invalid.md")
     assert status() == {"search": "ready", "files": 2, "chunks": 1, "pending": 3, "degraded": False}
 
-    (view.root / "skip-legacy/included.md").unlink()
+    (view.root / "skip-single-vault/included.md").unlink()
     assert status()["pending"] == 4
     view.index(incremental=True)
     assert status() == {"search": "ready", "files": 2, "chunks": 1, "pending": 1, "degraded": False}

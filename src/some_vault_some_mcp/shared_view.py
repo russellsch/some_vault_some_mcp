@@ -18,20 +18,24 @@ class View:
         self.config, self.features = runtime.config, runtime.features
         self.root = self.config.vault_path
         self.state_dir, self.provider = runtime.state_dir, runtime.provider
-        self.legacy = self.policy is None
-        self.excluded_tags = (self.config.excluded_tags if self.legacy else
+        self.single_vault = self.policy is None
+        self.excluded_tags = (self.config.excluded_tags if self.single_vault else
                               self.policy.exclusions(self.identity, self.vault))
+        self.unfiltered_local = self.single_vault and not self.excluded_tags
+        if self.unfiltered_local:
+            from .core.storage_identity import root_witness
+            self.binding = root_witness(self.root) or self.activation
         self.names = {k: v for k, v in names.items() if self.permits(k)}
         self.budget = self.config.max_read_response_bytes
         self.limits = NoteLimits(self.budget, self.config.max_source_bytes)
-        self.overhead = 0 if self.legacy else wire_size(json_text({"vault": self.vault})) - wire_size("{}") + 1
+        self.overhead = 0 if self.single_vault else wire_size(json_text({"vault": self.vault})) - wire_size("{}") + 1
 
     @property
     def gate(self):
         return self.runtime.gate
 
     def permits(self, name):
-        if self.legacy or name == "list_vaults":
+        if self.single_vault or name == "list_vaults":
             return True
         if name in {"get_daily_note", "create_daily_note"} and not self.runtime.ready:
             return False
@@ -47,8 +51,8 @@ class View:
             raise ValueError("VAULT_NOT_AVAILABLE")
 
     def guard(self, *, write=False, transaction=False):
-        if self.legacy and self.config.root_lock:
-            return self.config.root_lock.legacy(self.config, write=write, transaction=transaction)
+        if self.single_vault and self.config.root_lock:
+            return self.config.root_lock.single_vault(self.config, write=write, transaction=transaction)
         return nullcontext()
 
     def path(self, rel, *, prospective=False, managed=False):
@@ -57,8 +61,8 @@ class View:
     def actions(self, rel, *, strict_read=False):
         from .shared_policy import ACTIONS
         if rel != "/":
-            logical_path(rel)
-        grants = ACTIONS if self.legacy else self.policy.actions(self.identity, self.vault, rel)
+            logical_path(rel, local=self.unfiltered_local)
+        grants = ACTIONS if self.single_vault else self.policy.actions(self.identity, self.vault, rel)
         if grants and self.excluded_tags and rel.lower().endswith(".md"):
             try:
                 info = self.path(rel, prospective=True, managed=True).lstat()
@@ -91,7 +95,7 @@ class View:
         return "read" in self.actions(rel)
 
     def may_read_prefix(self, rel):
-        return self.legacy or self.policy.may_read_prefix(self.identity, self.vault, rel)
+        return self.single_vault or self.policy.may_read_prefix(self.identity, self.vault, rel)
 
     def read(self, rel):
         self.require(rel, "read")
@@ -143,7 +147,10 @@ class View:
                 yield rel
 
     def resolve(self, path, *, fallback=True):
-        candidate = ensure_md_extension(logical_path(path))
+        if self.unfiltered_local and fallback:
+            from .core.note_source import resolve_read_path
+            return resolve_read_path(self.root, path)
+        candidate = ensure_md_extension(logical_path(path, local=self.unfiltered_local))
         if self.visible(candidate):
             try:
                 return self.path(candidate, managed=True).relative_to(self.root).as_posix()
@@ -156,7 +163,7 @@ class View:
         raise ValueError("NOT_FOUND")
 
     def attachment(self, raw):
-        logical_path(raw)
+        logical_path(raw, local=self.unfiltered_local)
         if "discover" in self.actions(raw):
             try:
                 return self.path(raw, managed=True).relative_to(self.root).as_posix()
@@ -170,7 +177,7 @@ class View:
     def snapshot(self, rel):
         from .core.note_source import read_snapshot
         self.require(rel, "read")
-        self.path(rel, managed=True)
+        checked_path(self.config, rel, managed=True, read_alias=True)
         try:
             note = read_snapshot(self.root, rel, limits=self.limits)
         except EditError:
@@ -181,9 +188,14 @@ class View:
         return note
 
     def read_for_write(self, rel):
+        if self.unfiltered_local and self.path(rel, managed=True).stat().st_size > self.config.max_source_bytes:
+            raise EditError("LIMIT_EXCEEDED", "Note exceeds the source limit.")
         raw = read_bytes(self.config, rel)
         self.check_visible(rel, raw)
-        raw.decode()
+        try:
+            raw.decode()
+        except UnicodeDecodeError:
+            raise EditError("INVALID_UTF8", "Note contains invalid UTF-8.") from None
         return raw
 
     def check_change(self, rel, before, after):

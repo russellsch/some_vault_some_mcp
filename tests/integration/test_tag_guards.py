@@ -16,7 +16,7 @@ from some_vault_some_mcp.core.note_source import revision
 from some_vault_some_mcp.shared_server import build_shared_server
 from tests.integration.test_shared_search import Provider
 from tests.integration.test_shared_server import call, setup
-from tests.integration.test_tag_server import PRIVATE, legacy, refuse
+from tests.integration.test_tag_server import PRIVATE, single_vault, refuse
 
 
 async def check_edits(client, note):
@@ -37,10 +37,10 @@ async def check_edits(client, note):
 
 
 @pytest.mark.asyncio
-async def test_legacy_section_requires_callers_revision(tmp_path):
+async def test_single_vault_section_requires_callers_revision(tmp_path):
     root = tmp_path / "vault"
     root.mkdir()
-    async with legacy(root) as client:
+    async with single_vault(root) as client:
         await check_edits(client, root / "Open.md")
 
 
@@ -51,7 +51,7 @@ async def test_malformed_siblings_are_hidden(tmp_path):
     for n, value in enumerate(['!!timestamp private', '!!bool private', '!!int ""']):
         (root / f"Malformed{n}.md").write_text(f"---\ntags: {value}\n---\nhidden")
     (root / "Open.md").write_text("public")
-    async with legacy(root, provider=Provider()) as client:
+    async with single_vault(root, provider=Provider()) as client:
         search = await client.call_tool_mcp("search", {"mode": "hybrid", "query": "public"})
         text = search.content[0].text
         assert not search.is_error and "Open.md" in text and "Malformed" not in text and "Partial" not in text
@@ -86,10 +86,10 @@ def test_failed_upgrade_does_not_mark_old_index_ready(tmp_path, monkeypatch):
     monkeypatch.setattr(watcher, "start_watcher", lambda *a, **kw: None)
     gates = []
     monkeypatch.setattr(server, "build_server", lambda cfg, provider, gate: gates.append(gate))
-    monkeypatch.setattr(cli, "_run_legacy_transport", lambda *a: None)
+    monkeypatch.setattr(cli, "_run_single_vault_transport", lambda *a: None)
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
     with closing(RootLock(root, shared=False)) as config.root_lock:
-        cli._serve_legacy(SimpleNamespace(), config)
+        cli._serve_single_vault(SimpleNamespace(), config)
     assert gates[0].error and not gates[0].is_ready
 
 
@@ -105,15 +105,15 @@ def test_filtered_index_uses_the_validated_location(tmp_path, monkeypatch):
     config = VaultMcpConfig(vault_path=str(root), db_path="~/index", excluded_tags=PRIVATE)
     mcp = server.build_server(config, None)
     try:
-        assert mcp._filtered_runtime.config.db_path == str(home.resolve() / "index")
+        assert mcp._local_runtime.config.db_path == str(home.resolve() / "index")
     finally:
-        mcp._filtered_runtime.close()
+        mcp._local_runtime.close()
     monkeypatch.setattr(embeddings, "get_provider", Provider)
     monkeypatch.setattr(watcher, "start_watcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli, "_run_legacy_transport", lambda *a: None)
+    monkeypatch.setattr(cli, "_run_single_vault_transport", lambda *a: None)
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
     with closing(RootLock(root, shared=False)) as config.root_lock:
-        cli._serve_legacy(SimpleNamespace(), config)
+        cli._serve_single_vault(SimpleNamespace(), config)
     assert (home / "index").is_dir()
     assert not (root / "~").exists()
 
@@ -126,7 +126,7 @@ async def test_daily_resource_falls_back_to_enabled_note_reader(tmp_path):
     root.mkdir()
     note = root / f"{date.today()}.md"
     note.write_text("abc " * 1500)
-    async with legacy(root, disabled_tools={"get_daily_note"}, max_read_response_bytes=1024) as client:
+    async with single_vault(root, disabled_tools={"get_daily_note"}, max_read_response_bytes=1024) as client:
         resource, = await client.read_resource("obsidian://daily")
         page = json.loads(resource.text)
         second = await call(client, "get_note", path=page["resolved_path"], cursor=page["next_cursor"])
@@ -141,7 +141,7 @@ def test_filtered_server_refuses_index_uri_before_open(tmp_path):
     with pytest.raises(ValueError, match="local filesystem path"):
         server.build_server(config, None)
     with pytest.raises(SystemExit, match="local filesystem path"):
-        cli._serve_legacy(SimpleNamespace(), config)
+        cli._serve_single_vault(SimpleNamespace(), config)
     assert not index.exists()
 
 
@@ -191,7 +191,7 @@ async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch, final_r
         monkeypatch.setattr(View, "read", retag_before_read)
     else:
         monkeypatch.setattr(View, "paths", retag)
-    async with legacy(root) as client:
+    async with single_vault(root) as client:
         changed.write_text("public")
         listing = await call(client, "list_notes")
         assert listing["total"] == 1 and listing["notes"][0]["path"] == "Open.md"
@@ -205,17 +205,16 @@ async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch, final_r
 
 
 @pytest.mark.asyncio
-async def test_filtered_canvas_read_defaults_to_summary(tmp_path):
+async def test_filtered_canvas_read_returns_full_canvas(tmp_path):
     root = tmp_path / "vault"
     root.mkdir()
     detail = "a" * 100 + "tail"
     node = dict(id="n", type="text", text=detail, x=0, y=0, width=100, height=100)
     (root / "Board.canvas").write_text(json.dumps(dict(nodes=[node], edges=[])))
-    async with legacy(root) as client:
+    async with single_vault(root) as client:
         result = await client.call_tool_mcp("read_canvas", {"path": "Board"})
         assert not result.is_error
-        summary = result.content[0].text
-        assert "Nodes: 1 | Edges: 0" in summary and "tail" not in summary
+        assert json.loads(result.content[0].text)["canvas"]["nodes"] == [node]
         assert (await call(client, "read_canvas", path="Board", node_id="n"))["node"]["text"] == detail
 
 

@@ -500,7 +500,7 @@ def _arrow_schema(dimensions: int):
 def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
                          excluded_dirs=None, may_visit=None, may_read=None,
                          check_cancelled=None) -> VaultScan:
-    from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded, _legacy_link, redirected
+    from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded, _single_vault_link, redirected
     from ..shared_storage import canonical_relative
 
     vault = Path(vault_path)
@@ -551,7 +551,7 @@ def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
                     continue
                 info = entry.stat(follow_symlinks=True)
                 # Windows DirEntry caches a zero link count. Check the file
-                # itself before deciding whether a legacy link is managed.
+                # itself before deciding whether a single-vault link is managed.
                 if not shared and not info.st_nlink:
                     info = path.stat()
                 if not shared and (info.st_nlink != 1 or entry.is_symlink()):
@@ -560,7 +560,7 @@ def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
                                                     literal_backslash=True)
                     except ValueError:
                         continue
-                    if not _legacy_link(vault_root, actual, info):
+                    if not _single_vault_link(vault_root, actual, info):
                         continue
                 if stat.S_ISREG(info.st_mode):
                     result.files[rel] = ScannedFile(rel, info.st_mtime)

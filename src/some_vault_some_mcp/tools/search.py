@@ -4,7 +4,7 @@ import logging
 import re
 from collections import defaultdict
 
-from some_vault_some_mcp.core.note_source import EditError, NoteLimits, json_text, read_snapshot
+from some_vault_some_mcp.core.note_source import EditError, NoteLimits, read_snapshot
 from some_vault_some_mcp.core.paths import walk_vault
 from some_vault_some_mcp.core.filters import escape_like, like_token, split_tokens
 from some_vault_some_mcp.models import SearchResult, TextSearchMatch, TextSearchResult
@@ -239,109 +239,3 @@ def _exact_search(query, vault_path, top_k, folder, case_sensitive, tags, limits
             if len(results) >= top_k:
                 break
     return results, skipped
-
-
-def _locator_line(path, hit):
-    if hit.source_revision is None:
-        return ""
-    fields = hit.model_dump(exclude_none=True, include={
-        "source_revision", "page_start_byte", "source_start_byte", "source_end_byte",
-        "match_start_byte", "match_end_byte", "section_id",
-    })
-    return "\n   Locator: " + json_text({"path": path, **fields})
-
-
-def _format_results(results, mode, top_k, limits, lookup_name, skipped, *, truncated=False):
-    from some_vault_some_mcp.core.note_source import wire_size
-
-    exact = mode == "exact"
-    truncated |= len(results) > top_k
-    advice = "\nTruncated: true\nNarrow the query or folder."
-    if exact and lookup_name:
-        advice += f" Use {lookup_name} within a note for more hits."
-    if wire_size(advice) > limits.response // 2:
-        advice = "\nTruncated: true\nNarrow the query or folder."
-
-    def display(value, cap=160):
-        nonlocal truncated
-        if len(value) > cap:
-            value = value[:cap] + "…"
-            truncated = True
-        return json_text(value)[1:-1]
-
-    warning = ""
-    if skipped:
-        warning = ("Partial search. Some notes were unreadable or exceeded the source limit.\n" if exact
-                   else "Partial search. Some indexed matches could not be verified.\n")
-    if not results:
-        return warning + "No results verified." if skipped else "No results found."
-    count = min(len(results), top_k)
-    text = warning + f"Found {count} results ({mode}):\n"
-    for index, result in enumerate(results[:top_k], 1):
-        if exact:
-            path = result.relative_path
-            heading = f"\n## {display(path)}"
-            hits = result.matches
-        else:
-            path = result.file_path
-            section = f" > {display(result.heading)}" if result.heading else ""
-            heading = (f"\n**{index}. {display(result.title or path)}**{section}"
-                       f"\n   Path: {display(path)}\n   Score: {result.score:.3f}")
-            hits = [result]
-        for hit in hits:
-            if exact and not hit.line:
-                truncated = True
-                break
-            truncated |= hit.clipped
-            prefix = f"\n  Line {hit.line}: " if exact else "\n   "
-            snippet = hit.content if exact else hit.snippet
-            item = heading + prefix + display(snippet, 300) + ("…" if hit.clipped else "")
-            locator = _locator_line(path, hit)
-            if wire_size(text + item + locator + advice) > limits.response:
-                truncated = True
-                # Preserve the actual hit when a long escaped line cannot fit.
-                start = hit.hit_offset if exact else 0
-                compact = (f"\n## {display(path, 32)}" if heading else "") + prefix
-                compact += display(snippet[start:start + 16]) + "…"
-                if wire_size(text + compact + locator + advice) <= limits.response:
-                    item = compact
-                else:
-                    locator = ""
-                    if wire_size(text + item + advice) > limits.response:
-                        item = compact
-            if wire_size(text + item + locator + advice) > limits.response:
-                return text.rstrip() + advice
-            text += item + locator
-            heading = ""
-        text += "\n"
-    return text.rstrip() + (advice if truncated else "")
-
-
-def search_text(query, mode, top_k, tags, folder, case_sensitive, *, vault_path, db_path,
-                provider, limits, reader_name, lookup_name, gate_message=None):
-    """Return one bounded text item, including on provider and index failures."""
-    if mode not in ("hybrid", "semantic", "exact"):
-        return "Unknown mode. Use 'hybrid', 'semantic', or 'exact'."
-    if type(top_k) is not int or not 1 <= top_k <= 100:
-        return "top_k must be an integer from 1 to 100."
-    if not query:
-        return "Supply a nonempty search query."
-    try:
-        if mode == "exact":
-            results, skipped = _exact_search(query, vault_path, top_k + 1, folder, case_sensitive,
-                                             tags, limits, bool(reader_name))
-        else:
-            results = None
-            if provider is not None and db_path:
-                results, skipped = _ranked(query, db_path, provider, top_k + 1, tags, folder, vault_path,
-                                           limits, bool(reader_name), mode == "hybrid")
-            if results is None:
-                if gate_message and "being built" in gate_message:
-                    return "The search index is being built. Use mode='exact' while waiting."
-                return "No compatible search index is available. Use mode='exact' or rebuild the index."
-        return _format_results(results, mode, top_k, limits, lookup_name, skipped)
-    except EmbeddingError:
-        return "Embedding provider error. Use mode='exact' or retry later."
-    except Exception:
-        logger.exception("Search failed")
-        return "Search failed. Check the vault and index configuration."

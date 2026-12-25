@@ -10,6 +10,7 @@ import yaml
 from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
+from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import RootLock, Service
 from some_vault_some_mcp.shared_server import build_shared_server
@@ -61,6 +62,69 @@ async def call(client, name, **args):
     result = await client.call_tool_mcp(name, args)
     assert not result.is_error, result.content
     return json.loads(result.content[0].text)
+
+
+@pytest.mark.asyncio
+async def test_same_tool_payloads_for_single_filtered_and_shared_vaults(setup):
+    work, _, data, start = setup
+    data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
+    local, filtered = work.parent / "local", work.parent / "filtered"
+    local.mkdir()
+    filtered.mkdir()
+    path = "Parity/Example.md"
+    with start() as service:
+        async with (
+            Client(build_server(VaultMcpConfig(vault_path=str(local)), None)) as single,
+            Client(build_server(VaultMcpConfig(vault_path=str(filtered), db_path=str(work.parent / "index"),
+                                                excluded_tags=frozenset({"private"})),
+                                None)) as private,
+            Client(build_shared_server(service, "user")) as shared,
+        ):
+            for client in (single, private):
+                tools = await client.list_tools()
+                assert "list_vaults" not in {tool.name for tool in tools}
+                assert all("vault" not in tool.input_schema["properties"] for tool in tools)
+            for name, args in [
+                ("create_note", dict(path=path, content='{"kind":"error","text":"parityneedle"}')),
+                ("get_note", dict(path=path)),
+                ("find_in_note", dict(path=path, query="parityneedle")),
+                ("list_notes", dict(folder="Parity")),
+                ("search", dict(query="parityneedle", mode="exact")),
+                ("append_to_note", dict(path=path, content="more")),
+                ("move_note", dict(old_path=path, new_path="Parity/Renamed.md")),
+                ("delete_note", dict(path="Parity/Renamed.md")),
+                ("create_canvas", dict(path="Parity/Board.canvas")),
+                ("read_canvas", dict(path="Parity/Board.canvas")),
+            ]:
+                expected = await call(shared, name, vault="work", **args)
+                assert expected.pop("vault") == "work"
+                if name == "search":
+                    hit, = expected["hits"]
+                    assert hit.pop("vault") == "work"
+                for client in (single, private):
+                    assert await call(client, name, vault="*", **args) == expected, name
+
+
+@pytest.mark.asyncio
+async def test_single_vault_checks_blocked_suffix_before_adding_extension(tmp_path):
+    config = VaultMcpConfig(vault_path=str(tmp_path), blocked_path_suffixes=[".bak"],
+                            blocked_suffix_message="Choose another name.")
+    async with Client(build_server(config, None)) as client:
+        for name, args in [("create_note", {"content": "note"}), ("create_canvas", {})]:
+            result = await client.call_tool_mcp(name, dict(path="hidden.bak", **args))
+            assert result.is_error and json.loads(result.content[0].text)["message"] == "Choose another name."
+    assert not list(tmp_path.glob("hidden*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [b"invalid UTF-8 \xff", b"long" * 50])
+async def test_unfiltered_trash_does_not_require_a_readable_note(tmp_path, raw):
+    note = tmp_path / "broken.md"
+    note.write_bytes(raw)
+    config = VaultMcpConfig(vault_path=str(tmp_path), max_source_bytes=32)
+    async with Client(build_server(config, None)) as client:
+        assert (await call(client, "delete_note", path=note.name))["kind"] == "deleted"
+    assert not note.exists() and (tmp_path / ".trash" / note.name).read_bytes() == raw
 
 
 @pytest.mark.asyncio
@@ -230,7 +294,7 @@ async def test_paging_and_vault_identity(setup):
             assert (await call(user, "get_note", path="Inbox"))["vault"] == "work"
 
 
-def test_legacy_shared_handoff(tmp_path, monkeypatch):
+def test_single_vault_shared_handoff(tmp_path, monkeypatch):
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
     root = tmp_path / "work"
     root.mkdir()
@@ -765,6 +829,7 @@ async def test_native_crash_recovery(setup):
     child = """
 import asyncio, os, sys
 from some_vault_some_mcp.core.split_storage import Storage
+from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import Service
 from some_vault_some_mcp.shared_server import Gateway
@@ -854,7 +919,7 @@ async def test_detached_peer_cannot_enter_another_vault(setup):
             assert result.is_error and "hello other" not in str(result)
 
 
-async def test_unmanaged_links_are_excluded_from_legacy_reads(setup):
+async def test_unmanaged_links_are_excluded_from_single_vault_reads(setup):
     from some_vault_some_mcp.server import build_server
     from some_vault_some_mcp.core.paths import walk_vault
     work, other, _, _ = setup
@@ -900,7 +965,7 @@ def test_windows_local_entries_reject_offline_and_redirects():
     assert not local_entry(0x400400, 0x9000301A)
 
 @pytest.mark.asyncio
-async def test_legacy_scan_allows_atomic_edits_and_retries_after_transaction(setup, monkeypatch):
+async def test_single_vault_scan_allows_atomic_edits_and_retries_after_transaction(setup, monkeypatch):
     from contextlib import closing
     from unittest.mock import Mock
     from some_vault_some_mcp.server import build_server
@@ -909,21 +974,21 @@ async def test_legacy_scan_allows_atomic_edits_and_retries_after_transaction(set
     root, *_ = setup
     with closing(RootLock(root, shared=False)) as lock, closing(RootLock(root, shared=False)) as peer:
         config = VaultMcpConfig(vault_path=str(root), root_lock=lock)
-        with peer.legacy(config):
+        with peer.single_vault(config):
             async with Client(build_server(config, None)) as client:
                 await client.call_tool("append_to_note", {"path": "Inbox.md", "content": "captured"})
                 assert "captured" in (root / "Inbox.md").read_text()
-            with pytest.raises(BlockingIOError), lock.legacy(config, transaction=True):
+            with pytest.raises(BlockingIOError), lock.single_vault(config, transaction=True):
                 pytest.fail("transaction overlapped a scan")
-        with peer.legacy(config, write=True), pytest.raises(BlockingIOError), lock.legacy(config, write=True):
+        with peer.single_vault(config, write=True), pytest.raises(BlockingIOError), lock.single_vault(config, write=True):
             pytest.fail("two concurrent writers")
 
         index = Mock()
         monkeypatch.setattr(watcher, "incremental_index", index)
         handler = watcher._VaultEventHandler(str(root), str(root.parent / "db"), None)
-        handler.index_options = {"legacy_config": config}
+        handler.index_options = {"single_vault_config": config}
         try:
-            with peer.legacy(config, transaction=True):
+            with peer.single_vault(config, transaction=True):
                 handler._pending.add("Inbox.md")
                 handler._flush()
                 assert handler._pending == {"Inbox.md"} and not handler.is_buffering

@@ -31,7 +31,7 @@ async def test_opt_in_and_sdk_guard(tmp_path, monkeypatch, enabled, strict):
         assert (tool in names) == enabled
 
 
-async def test_renamed_disabled_and_legacy(tmp_path):
+async def test_single_vault_tool_overrides(tmp_path):
     cfg = VaultMcpConfig(vault_path=str(tmp_path), enable_note_editing=True,
                          tool_overrides={"edit_note": ToolOverride(name="replace")},
                          disabled_tools={"find_in_note"})

@@ -117,7 +117,7 @@ def _check_excluded(rel: str) -> None:
             raise VaultPathError(f"Access to excluded directory denied: {rel}")
 
 
-def _legacy_link(root, rel, info):
+def _single_vault_link(root, rel, info):
     if info.st_nlink == 1 or not stat.S_ISREG(info.st_mode):
         return True
     from ..shared_mutations import managed_link
@@ -160,7 +160,7 @@ def resolve_vault_path(vault_path: str, relative_path: str, *, allow_file_symlin
     config = write_root.get()
     if config is not None and config.shared_vault is None:
         try:
-            if not _legacy_link(vault, rel, (vault / rel).lstat()):
+            if not _single_vault_link(vault, rel, (vault / rel).lstat()):
                 raise VaultPathError("Unmanaged hard link")
         except FileNotFoundError:
             pass
@@ -222,7 +222,7 @@ def _walk_files(vault_path: str, suffix: str) -> list[str]:
             try:
                 actual = canonical_relative(root, rel, allow_hardlinks=True, allow_file_symlink=True,
                                             literal_backslash=True)
-                if (root / actual).is_file() and _legacy_link(root, actual, (root / actual).stat()):
+                if (root / actual).is_file() and _single_vault_link(root, actual, (root / actual).stat()):
                     results.append(rel)
             except (OSError, ValueError):
                 continue

@@ -19,10 +19,15 @@ from .server import IndexGate
 log = logging.getLogger(__name__)
 
 
-def logical_path(rel):
+def logical_path(rel, *, local=False):
     from .shared_policy import path_parts
     try:
-        path_parts(rel)
+        if local:
+            from .core.paths import valid_component
+            if not all(valid_component(part, literal_backslash=True) for part in rel.split("/")):
+                raise ValueError
+        else:
+            path_parts(rel)
         if len(rel) > 4096:
             raise ValueError
     except ValueError:
@@ -30,13 +35,15 @@ def logical_path(rel):
     return rel
 
 
-def checked_path(config, rel, *, prospective=False, managed=False):
+def checked_path(config, rel, *, prospective=False, managed=False, read_alias=False):
     from .shared_storage import canonical_relative
-    logical_path(rel)
+    local = config.shared_vault is None and not config.excluded_tags
+    logical_path(rel, local=local)
     root = Path(config.vault_path)
     if config.root_identity is not None and not os.path.samestat(root.stat(), config.root_identity):
         raise ValueError("VAULT_NOT_AVAILABLE")
-    rel = canonical_relative(root, rel, prospective=prospective, allow_hardlinks=managed)
+    rel = canonical_relative(root, rel, prospective=prospective, allow_hardlinks=managed,
+                             allow_file_symlink=local and read_alias, literal_backslash=local)
     path = root / rel
     try:
         info = path.lstat()

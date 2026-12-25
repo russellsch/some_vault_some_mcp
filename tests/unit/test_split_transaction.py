@@ -510,7 +510,7 @@ async def test_read_only_recovery_visible(vault, monkeypatch):
     assert not get_note_split_status(config)["splits"]
 
 
-async def test_legacy_detachment_lookup_preview_and_finalize(vault):
+async def test_single_vault_detachment_lookup_preview_and_finalize(vault):
     from some_vault_some_mcp.core.note_navigation import find_in_note
     from some_vault_some_mcp.tools.edit import edit_note
     from some_vault_some_mcp.tools.write import append_to_note

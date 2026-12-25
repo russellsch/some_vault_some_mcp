@@ -94,9 +94,9 @@ def serve(args) -> None:
         config.root_lock = lock
         config.vault_path = str(root)
         config.db_path = str(Path(config.db_path).expanduser().resolve() / (lock.witness or lock.activation))
-        with lock.legacy(config, write=not args.navigation_only, recover=not args.navigation_only):
+        with lock.single_vault(config, write=not args.navigation_only, recover=not args.navigation_only):
             pass
-        _serve_legacy(args, config)
+        _serve_single_vault(args, config)
     finally:
         lock.close()
 
@@ -130,7 +130,7 @@ def _serve_shared(args, config, policy):
             serve_network(service, config.host, config.port)
 
 
-def _serve_legacy(args, config) -> None:
+def _serve_single_vault(args, config) -> None:
     from some_vault_some_mcp.core.embeddings import get_provider
     from some_vault_some_mcp.core.indexer import (
         _check_dimension_mismatch, _get_db, _get_table, check_and_maybe_migrate,
@@ -146,7 +146,7 @@ def _serve_legacy(args, config) -> None:
         if getattr(args, "reindex_force", False):
             logger.error("--navigation-only conflicts with --reindex-force")
             sys.exit(2)
-        _run_legacy_transport(config, build_server(config, None, navigation_only=True))
+        _run_single_vault_transport(config, build_server(config, None, navigation_only=True))
         return
 
     if config.excluded_tags:
@@ -224,11 +224,11 @@ def _serve_legacy(args, config) -> None:
     # Capture changes before any scan. Full publication is refused if capture
     # cannot start, because a scan/cutover gap would otherwise lose changes.
     watcher = start_watcher(config.vault_path, config.db_path, provider, buffering=True,
-                            index_options=dict(index_options, legacy_config=config))
+                            index_options=dict(index_options, single_vault_config=config))
 
     def _background_index():
         try:
-            with config.root_lock.legacy(config):
+            with config.root_lock.single_vault(config):
                 _build()
         except Exception as exc:
             gate.set_failed(str(exc))
@@ -261,18 +261,18 @@ def _serve_legacy(args, config) -> None:
     worker = threading.Thread(target=_background_index, daemon=True, name="background-indexer")
     worker.start()
     try:
-        _run_legacy_transport(config, mcp)
+        _run_single_vault_transport(config, mcp)
     finally:
         worker.join()
         if watcher is not None:
             watcher.stop()
 
 
-def _run_legacy_transport(config, mcp):
+def _run_single_vault_transport(config, mcp):
     try:
         _run_transport(config, mcp)
     finally:
-        if runtime := getattr(mcp, "_filtered_runtime", None):
+        if runtime := getattr(mcp, "_local_runtime", None):
             runtime.close()
 
 

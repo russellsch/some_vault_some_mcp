@@ -136,7 +136,7 @@ def test_invalid_shared_privacy_is_rejected(shared_file, privacy):
         load(shared_file)
 
 
-def test_shared_policy_rejects_duplicate_keys_and_legacy_env(shared_file, monkeypatch):
+def test_shared_policy_rejects_duplicate_keys_and_single_vault_env(shared_file, monkeypatch):
     settings, path = shared_file
     path.write_text(yaml.safe_dump(settings) + "privacy:\n  excluded_tags: []\n  excluded_tags: [private]\n",
                     encoding="utf-8")
@@ -147,7 +147,7 @@ def test_shared_policy_rejects_duplicate_keys_and_legacy_env(shared_file, monkey
         load(shared_file)
 
 
-def test_legacy_tag_config(monkeypatch):
+def test_single_vault_tag_config(monkeypatch):
     monkeypatch.delenv("VAULT_EXCLUDED_TAGS", raising=False)
     assert load_config().excluded_tags == VaultMcpConfig().protected_tags == frozenset()
     monkeypatch.setenv("VAULT_EXCLUDED_TAGS", " Private ,Medical, Cafe\u0301 ")

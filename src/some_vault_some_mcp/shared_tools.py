@@ -3,19 +3,19 @@ import asyncio
 import json
 import os
 from collections import Counter
-from datetime import datetime
 from pathlib import Path
 
 from anyio import to_thread
 
 from .core.atomic_write import write_guard, write_root
-from .core.canvas import canvas_summary, find_edge, find_node, parse_canvas
+from .core.canvas import find_edge, find_node, parse_canvas
 from .core.frontmatter import extract_all_tags, parse_frontmatter
 from .core.note_navigation import find_in_note
 from .core.note_pages import page, parse_cursor
 from .core.note_source import EditError, json_text, revision, wire_size
-from .core.paths import ensure_canvas_extension, ensure_md_extension
+from .core.paths import check_blocked_suffixes, ensure_canvas_extension, ensure_md_extension
 from .core.text_pages import text_page
+from .core.storage_identity import cursor_root
 from .tools import canvas, daily, edit, links, write
 from .shared_runtime import logical_path
 
@@ -28,15 +28,19 @@ SPLITS = {"plan_note_split", "apply_note_split", "get_note_split_status", "undo_
 def daily_target(ctx, date=None, clock=None):
     from .shared_policy import path_parts
 
-    captured = datetime.strptime(clock, "%Y%m%d%H%M%S") if clock else (
-        daily.parse_date_str(date) if date else datetime.now())
+    captured = daily.datetime.strptime(clock, "%Y%m%d%H%M%S") if clock else (
+        daily.parse_date_str(date) if date else daily.datetime.now())
     if clock and date and daily.parse_date_str(date).date() != captured.date():
         raise ValueError("INVALID_CURSOR")
-    config = (daily._get_daily_note_config(ctx.root) if getattr(ctx, "legacy", False)
+    config = (daily._get_daily_note_config(ctx.root) if getattr(ctx, "single_vault", False)
               else daily._shared_daily_settings(ctx.root))
     path, formatted = daily._daily_path(config, captured)
-    path_parts(path)
-    return logical_path(path), formatted, f"{captured.year:04d}" + captured.strftime("%m%d%H%M%S")
+    if getattr(ctx, "unfiltered_local", False):
+        path = daily._validated_daily_relpath(ctx.root, path)
+    else:
+        path_parts(path)
+        logical_path(path)
+    return path, formatted, f"{captured.year:04d}" + captured.strftime("%m%d%H%M%S")
 
 
 def note_page(ctx, name, args, uri):
@@ -57,15 +61,11 @@ def note_page(ctx, name, args, uri):
         rel = ctx.resolve(path, fallback=fallback and mode != "section")
         literal = rel == ensure_md_extension(path)
     note = ctx.snapshot(rel)
-    if (ctx.legacy and mode in ("daily", "note") and literal and not parsed
-            and not any(args.get(k) is not None for k in ("expected_revision", "start_byte", "max_bytes"))):
-        from .tools.read import _legacy_text
-        try:
-            text = _legacy_text(note, date, uri is not None)
-            if wire_size(text, uri=uri) <= ctx.budget:
-                return text
-        except (AttributeError, TypeError, ValueError, RecursionError):
-            pass
+    if uri and ctx.single_vault and literal:
+        text = note.raw.decode().replace("\r\n", "\n").replace("\r", "\n")
+        _, body = parse_frontmatter(text)
+        if wire_size(body, uri=uri) <= ctx.budget:
+            return body
     if uri and mode == "daily" and "get_daily_note" not in ctx.names:
         mode, date, clock = "note", None, None
     reader = "get_daily_note" if mode == "daily" else "get_note"
@@ -117,8 +117,9 @@ def _entry(ctx, rel, args):
     return result
 
 
-def _bounded(ctx, key, items, limit=None, uri=None, partial=False):
-    result = {key: [], "total": len(items), "truncated": False}
+def _bounded(ctx, key, items, limit=None, uri=None, partial=False, total=None):
+    total = len(items) if total is None else total
+    result = {key: [], "total": total, "truncated": total > len(items)}
     if partial:
         result["partial"] = True
     for item in items:
@@ -145,7 +146,22 @@ def browse(ctx, name, args, uri):
             except (OSError, UnicodeError):
                 partial = True
         tags = sorted(counts, key=lambda t: (0 if args.get("sort_by") == "name" else -counts[t], t))
-        return _bounded(ctx, "tags", [{"tag": t, "count": counts[t]} for t in tags], uri=uri, partial=partial)
+        items = [{"tag": t, "count": counts[t]} for t in tags]
+        if uri and ctx.unfiltered_local:
+            return json_text(items)
+        return _bounded(ctx, "tags", items, uri=uri, partial=partial)
+    if name == "list_notes" and ctx.unfiltered_local:
+        # Preserve indexed filtering and avoid reading every file for a short listing.
+        from .tools.read import list_notes
+        if any(args.get(k) for k in ("tags", "projects", "status", "area")) and not ctx.gate.is_ready:
+            raise ValueError("INDEX_UNAVAILABLE" if ctx.gate.error else "INDEX_BUSY")
+        try:
+            notes, total = list_notes(ctx.root, ctx.config.db_path, **args)
+        except RuntimeError as exc:
+            raise EditError("INDEX_UNAVAILABLE", str(exc)) from None
+        items = [{"path": n.file_path, "type": "markdown", "tags": n.tags, "title": n.title,
+                  "status": n.status or "", "area": n.area or ""} for n in notes]
+        return _bounded(ctx, "notes", items, total=total)
     if name in ("list_notes", "list_canvases"):
         prop, value = args.get("frontmatter_property"), args.get("frontmatter_value")
         if (prop is None) != (value is None) or prop is not None and not prop.strip():
@@ -166,21 +182,17 @@ def browse(ctx, name, args, uri):
         return _bounded(ctx, "notes" if md else "canvases", items, args.get("limit", 50 if md else None),
                         partial=partial)
     if name == "read_canvas":
-        rel = ensure_canvas_extension(logical_path(args["path"]))
+        rel = ensure_canvas_extension(logical_path(args["path"], local=ctx.unfiltered_local))
         data = parse_canvas(ctx.read(rel).decode())
         node, edge = args.get("node_id"), args.get("edge_id")
         if node is not None and edge is not None:
             raise ValueError("INVALID_ARGUMENT")
         scope = [name, rel, node, edge]
-        if ctx.legacy and node is None and edge is None:
-            report = canvas_summary(data, args["path"])
-            result = text_page(report, args.get("cursor"), ctx.budget, scope)
-            return report if result == report else json.loads(result)
         item = find_node(data, node) if node is not None else find_edge(data, edge) if edge is not None else data
         if item is None:
             raise ValueError("NOT_FOUND")
         key = "node" if node is not None else "edge" if edge is not None else "canvas"
-        report = json_text({key: item.model_dump(mode="json", by_alias=True, exclude_none=True)})
+        report = json_text({key: item.model_dump(mode="json", by_alias=True, exclude_unset=True)})
         return json.loads(text_page(report, args.get("cursor"), ctx.budget, scope))
     if name in GRAPH:
         candidates = set(ctx.paths(action="discover"))
@@ -207,9 +219,16 @@ def browse(ctx, name, args, uri):
                         raise ValueError("LIMIT_EXCEEDED") from None
                     partial = True
             paths.append(rel)
+        limit = None
+        if name == "find_broken_links":
+            limit = args.get("max_results", 200)
+            args["max_results"] = limit + 1
         result = getattr(links, name)((paths, contents), **args)
         if isinstance(result, list):
-            return _bounded(ctx, "results", result, partial=partial)
+            report = _bounded(ctx, "results", result, limit, partial=partial)
+            if limit and len(result) > limit:
+                report.pop("total")
+            return report
         if partial:
             result["partial"] = True
         return result
@@ -226,18 +245,18 @@ def _json(value, expected):
 async def write_file(ctx, name, args, *, retry_from=None):
     if name == "create_daily_note":
         if args.get("content") is not None and args.get("template_path") is not None:
-            raise ValueError("INVALID_ARGUMENT")
+            raise EditError("INVALID_ARGUMENT", "Supply only one of content and template_path.")
         rel, formatted, _ = daily_target(ctx, args.get("date"))
         ctx.require(rel, "create")
         content = args.get("content") or ""
         if args.get("template_path") is not None:
-            template = ensure_md_extension(logical_path(args["template_path"]))
+            template = ensure_md_extension(logical_path(args["template_path"], local=ctx.unfiltered_local))
             content = ctx.read(template).decode().replace("{{date}}", formatted)
         name, args = "create_note", dict(path=rel, content=content)
 
     is_canvas = "canvas" in name
     key = "canvas_path" if "canvas_path" in args else "path"
-    input_path = logical_path(args[key])
+    input_path = logical_path(args[key], local=ctx.unfiltered_local)
     rel = (ensure_canvas_extension if is_canvas else ensure_md_extension)(input_path)
     creating = name in ("create_canvas", "create_note")
     deleting = name == "delete_note"
@@ -247,12 +266,17 @@ async def write_file(ctx, name, args, *, retry_from=None):
     if permanent:
         required += ("delete_hard",)
     ctx.require(rel, *required)
+    if creating:
+        try:
+            check_blocked_suffixes(input_path, ctx.config.blocked_path_suffixes, ctx.config.blocked_suffix_message)
+        except ValueError as exc:
+            raise EditError("INVALID_ARGUMENT", str(exc)) from None
     managed = not creating and not deleting
     target = ctx.path(rel, prospective=creating, managed=managed)
     rel = target.relative_to(ctx.root).as_posix()
     args = {**args, key: rel}
     original = None if creating else target.lstat()
-    before = None if creating else ctx.read_for_write(rel)
+    before = None if creating or (deleting and ctx.unfiltered_local) else ctx.read_for_write(rel)
     if retry_from is not None and not before.startswith(retry_from):
         raise ValueError("STALE_REVISION")
     result = {"kind": "created" if creating else "updated", "path": rel}
@@ -303,8 +327,11 @@ async def write_file(ctx, name, args, *, retry_from=None):
                 if args.get(field) is not None:
                     args[field] = _json(args[field], list)
                     if field.endswith("_ids") and (not args[field] or
-                            any(not isinstance(v, str) or not v for v in args[field])):
+                            any(not isinstance(v, str) or not v.strip() for v in args[field])):
                         raise ValueError("INVALID_ARGUMENT")
+                    if field.endswith("_ids"):
+                        for value in args[field]:
+                            value.encode("utf-8")
             if name in {"create_canvas", "add_canvas_node", "update_canvas_node"}:
                 args["resolve_target"] = ctx.attachment
             if creating:
@@ -338,14 +365,45 @@ async def write_file(ctx, name, args, *, retry_from=None):
     return await write_file(ctx, name, args, retry_from=before)
 
 
+def _reindex_local(ctx, path):
+    from .core.indexer import has_compatible_index
+    from .core.paths import AmbiguousNoteError
+    from .tools.index import vault_reindex
+
+    runtime, cfg = ctx.runtime, ctx.config
+    # Shutdown drains this lock even when the request has been cancelled.
+    if not runtime.index_lock.acquire(blocking=False):
+        raise ValueError("INDEX_BUSY")
+    try:
+        if runtime.closed or not ctx.provider or not cfg.db_path:
+            raise ValueError("INDEX_UNAVAILABLE")
+        with ctx.guard():
+            ctx.ensure_available()
+            try:
+                vault_reindex(ctx.root, cfg.db_path, ctx.provider, single_file=path,
+                              verify_root=cfg.root_lock.verify if cfg.root_lock else None)
+            except AmbiguousNoteError:
+                raise
+            except Exception as exc:
+                if not has_compatible_index(cfg.db_path, ctx.provider):
+                    ctx.gate.set_failed(str(exc))
+                raise ValueError("INDEX_UNAVAILABLE") from exc
+            ctx.gate.reset_to_ready()
+    finally:
+        runtime.index_lock.release()
+
+
 async def index_tool(ctx, name, args):
     runtime = ctx.runtime
     if name == "vault_reindex":
         ctx.require("/", "reindex")
         path = args.get("path")
-        if path is not None:
-            path = ctx.resolve(path)
-        await to_thread.run_sync(runtime.reindex, path)
+        if ctx.single_vault and not ctx.gate.is_ready and not ctx.gate.error:
+            raise ValueError("INDEX_BUSY")
+        if ctx.unfiltered_local:
+            await to_thread.run_sync(_reindex_local, ctx, path)
+        else:
+            await to_thread.run_sync(runtime.reindex, ctx.resolve(path) if path is not None else None)
         return {"accepted": True}
     ctx.require("/", "diagnostics")
     if not ctx.features["semantic_search"]:
@@ -354,12 +412,23 @@ async def index_tool(ctx, name, args):
         return {"search": "unavailable" if ctx.gate.error else "indexing"}
     if ctx.excluded_tags:
         return {"search": "ready"}
+    if ctx.unfiltered_local:
+        from .core.indexer import get_index_status, has_compatible_index
+        if (ctx.provider is None or not ctx.config.db_path
+                or not await to_thread.run_sync(has_compatible_index, ctx.config.db_path, ctx.provider)):
+            return {"search": "unavailable"}
+        status = await to_thread.run_sync(get_index_status, ctx.root, ctx.config.db_path, ctx.provider.dimensions)
+        return {"search": "ready", "files": status["total_files"], "chunks": status["total_chunks"],
+                "pending": status["pending_reindex"], "degraded": status["serving_degraded"]}
     from .core.indexer import get_shared_index_status
     return await to_thread.run_sync(get_shared_index_status, ctx.config, ctx.provider)
 
 
 async def execute(ctx, name, args, uri=None):
     runtime = ctx.runtime
+    # Keep reads and exact search available while the local index rebuilds.
+    if name == "vault_reindex" and ctx.unfiltered_local:
+        return await index_tool(ctx, name, args)
     if name in READERS or name in GRAPH or name in {"get_tags", "list_notes", "read_canvas", "list_canvases"}:
         def read():
             with ctx.guard():
@@ -367,7 +436,11 @@ async def execute(ctx, name, args, uri=None):
                 result = (note_page if name in READERS else browse)(ctx, name, args, uri)
                 ctx.ensure_available()
                 return result
-        return await runtime.io(read)
+        token = cursor_root.set(ctx.binding if ctx.unfiltered_local else "")
+        try:
+            return await runtime.io(read)
+        finally:
+            cursor_root.reset(token)
     # The existing write adapters also do synchronous I/O between awaits.
     def run():
         ctx.ensure_available()
@@ -386,7 +459,7 @@ async def _change(ctx, name, args):
         return await index_tool(ctx, name, args)
     if name in SPLITS or name == "move_note":
         from .shared_mutations import mutate, outstanding, needs_recovery
-        writes = not ctx.legacy and name not in {"plan_note_split", "get_note_split_status"}
+        writes = not ctx.single_vault and name not in {"plan_note_split", "get_note_split_status"}
         if writes:
             try:
                 runtime.lock.mark(True)

@@ -678,7 +678,7 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
                    "VAULT_ENABLE_NOTE_EDITING", "VAULT_ENABLE_NOTE_SPLIT_APPLY", "VAULT_NOTE_SPLIT_GRAMMAR"}
     conflicts = conflicting & os.environ.keys()
     if conflicts:
-        raise ValueError(f"Unset legacy settings in shared mode: {', '.join(sorted(conflicts))}. "
+        raise ValueError(f"Unset single-vault settings in shared mode: {', '.join(sorted(conflicts))}. "
                          "Use index_root and shared editing and splitting features in VAULT_CONFIG.")
     settings = _read_yaml(path, "VAULT_CONFIG")
     _mapping(settings, "VAULT_CONFIG", {"index_root", "default_vault", "features", "vaults", "profiles", "identities",
