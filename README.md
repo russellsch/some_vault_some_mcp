@@ -31,7 +31,7 @@ Warning: This is a hot vibe coded mess, user beware
 
 ## Quick start
 
-For multiple agents on a Linux workstation, [run one shared service with systemd](SYSTEMD.md). The setup below starts a single-vault server for one client.
+For multiple agents on a Linux workstation, [run one shared service with systemd](SYSTEMD.md). The setup below starts a single-vault server for one client. After connecting, you can add [shared memory instructions](#suggested-agent-instructions) to your clients.
 
 Add this to your MCP client config (Cursor, Windsurf, Claude Code, etc.):
 
@@ -192,6 +192,41 @@ some-vault-some-mcp serve --transport http
 The shared server listens on loopback and exposes both Streamable HTTP at `http://127.0.0.1:3789/mcp` and SSE at `http://127.0.0.1:3789/sse`. Clients send `Authorization: Bearer <token>` on every request, including SSE message posts and reconnects. Legacy API-key and unauthenticated SSE settings are rejected in shared mode.
 
 For remote clients, put a TLS reverse proxy in front of the loopback listener and set `VAULT_MCP_PUBLIC_ORIGIN` to one HTTPS origin such as `https://vault.example.com`. Preserve the external Host, any Origin header and Authorization. Forward `/mcp`, `/sse` and `/messages/` and allow SSE streams to run without buffering. Keep the upstream listener private. Drain and restart the service after changing policies or tokens. Reconnect with fresh sessions.
+
+### Suggested agent instructions
+
+For a shared knowledge vault, give each client the same short instructions. Adapt the server name, vault ID and note paths to your setup. The example assumes a writable `ai` vault with the listed notes and folders. Create those notes first or substitute existing ones. The server does not create this layout automatically.
+
+```markdown
+## Shared memory
+
+Use only `some-vault-mcp` for the `ai` vault. Start each session by reading
+`002 Now`. Search for prior work. Consult the vault’s `AGENTS.md` for conventions.
+
+- `001 Projects` — project state, decisions and plans
+- `002 Now` — priorities, blockers and open handoffs
+- `003 Knowledge` — systems, infrastructure and user preferences
+- `004 Agents` — profiles, playbooks and shared lessons
+- `daily/` — append substantive session summaries with timestamp, agent and project
+- `handoffs/` — transfer unfinished work and link it from `002 Now`
+
+Record milestones, findings, outcomes and next steps proactively. Capture useful
+work habits and preferences. Label inferences. Correct stale facts when verified.
+Update existing notes first. Use templates and link new notes. Respect read-only
+requests. Never store secrets or private material.
+```
+
+Append the block once to the appropriate user instructions file. Preserve existing instructions. Use project-level instructions instead if only one project should share this memory.
+
+| Client | Default user instructions |
+|---|---|
+| [Codex](https://developers.openai.com/codex/guides/agents-md/) | `~/.codex/AGENTS.md` |
+| [Antigravity CLI (agy)](https://antigravity.google/docs/rules/?tab=cli) | `~/.gemini/config/AGENTS.md` |
+| [Kimi Code](https://moonshotai.github.io/kimi-code/en/customization/agents.html) | `~/.kimi-code/AGENTS.md` |
+| [Claude Code](https://code.claude.com/docs/en/memory) | `~/.claude/CLAUDE.md` |
+| [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/configuration.md#context-files) | `~/.pi/agent/AGENTS.md` |
+
+Start a fresh session. Ask which note it should read first and request a read-only summary of that note through MCP. Check the [vault permissions](#shared-vaults) separately. Instructions alone cannot enforce access.
 
 ### Routing and features
 
