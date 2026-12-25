@@ -556,6 +556,40 @@ async def test_failed_marker_sync_stops_writes_until_restart(setup, monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_cancelled_discovery_keeps_lock_until_check_returns(setup, monkeypatch):
+    import asyncio
+    import threading
+    from some_vault_some_mcp.shared_server import Gateway
+
+    work, _, _, start = setup
+    entered, release = threading.Event(), threading.Event()
+
+    def check():
+        entered.set()
+        assert release.wait(5)
+
+    with start() as service:
+        runtime = service.runtimes["work"]
+        monkeypatch.setattr(runtime.lock, "check", check)
+        gateway = Gateway(service, "user", {})
+        discovery = asyncio.create_task(gateway.refresh(discovery=True))
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            discovery.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await discovery
+            closing = asyncio.create_task(asyncio.to_thread(service.close))
+            done, _ = await asyncio.wait({closing}, timeout=0.2)
+            assert not done
+            with pytest.raises(OSError):
+                RootLock(work, shared=False)
+        finally:
+            release.set()
+        await closing
+    RootLock(work, shared=False).close()
+
+
+@pytest.mark.asyncio
 async def test_cancelled_publication_holds_worker_and_root_until_done(setup, monkeypatch):
     import asyncio
     import threading

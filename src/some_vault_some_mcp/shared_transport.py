@@ -2,6 +2,7 @@
 
 import hmac
 import ipaddress
+import logging
 import os
 import re
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -15,6 +16,8 @@ from starlette.responses import Response
 from starlette.routing import Router
 
 from .shared_policy import token_values
+
+log = logging.getLogger(__name__)
 
 
 class _PrincipalToken(TokenVerifier):
@@ -174,5 +177,24 @@ def serve_network(service, host: str, port: int) -> None:
     import uvicorn
 
     host, port = _listener(host, port)
-    uvicorn.run(build_app(service, host, port), host=host, port=port, proxy_headers=False,
-                access_log=False, lifespan="on")
+
+    class SharedServer(uvicorn.Server):
+        async def shutdown(self, sockets=None):
+            await super().shutdown(sockets=sockets)
+            # Uvicorn re-raises SIGTERM before the CLI context manager can unwind.
+            log.info("Closing shared vault service")
+            service.close()
+            log.info("Shared vault service closed")
+
+    config = uvicorn.Config(build_app(service, host, port), host=host, port=port, proxy_headers=False,
+                            access_log=False, lifespan="on", timeout_graceful_shutdown=10)
+    if config.workers > 1:
+        log.error("Shared MCP requires a single Uvicorn worker")
+        raise SystemExit(3)
+    server = SharedServer(config)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        raise SystemExit(3)  # Match uvicorn.run's startup failure status.

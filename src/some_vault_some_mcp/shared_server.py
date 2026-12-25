@@ -65,7 +65,7 @@ class Gateway:
                 # Clients can rediscover tools before unrelated calls. Avoid
                 # queueing discovery behind a blocked vault worker.
                 try:
-                    await asyncio.to_thread(runtime.lock.check)
+                    await asyncio.to_thread(runtime.check_discovery)
                 except (OSError, ValueError):
                     await runtime.io(runtime.valid)
         await asyncio.gather(*(check(runtime) for runtime in self.service.runtimes.values()))

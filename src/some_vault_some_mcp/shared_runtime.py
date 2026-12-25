@@ -8,6 +8,7 @@ import stat
 import threading
 from itertools import chain
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
@@ -105,6 +106,7 @@ class Runtime:
         self.operations = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault-io")
         self.closed = False
         self.index_lock = threading.Lock()
+        self.discovery_lock = threading.Lock()
         self.watcher = self.worker = None
         self.ready = False
         self.offline = False
@@ -265,12 +267,19 @@ class Runtime:
         self.operations.shutdown(wait=True, cancel_futures=True)
         self._release()
 
+    def check_discovery(self):
+        # Cancelling asyncio.to_thread leaves the filesystem check running.
+        with self.discovery_lock:
+            if self.lock:
+                self.lock.check()
+
     def _release(self):
         self.ready = False
         self.stop_index()
-        if self.lock:
-            self.lock.close()
-            self.lock = None
+        with self.discovery_lock:
+            if self.lock:
+                self.lock.close()
+                self.lock = None
 
     def connect(self, force=False):
         """Retry a disconnected vault. Failed recovery requires operator attention."""
@@ -298,6 +307,7 @@ class Service:
         base = replace(base, excluded_dirs=policy.discovery_exclusions,
                        blocked_path_suffixes=policy.blocked_suffixes)
         self.policy, self.config = policy, base
+        self._closed = False
         self.navigation_only = navigation_only
         self.runtimes = {v: Runtime(policy, v, base, provider, navigation_only) for v in policy.vaults}
         reservations = {}
@@ -306,8 +316,13 @@ class Service:
             runtime.connect(force)
 
     def close(self):
-        for runtime in self.runtimes.values():
-            runtime.close()
+        if self._closed:
+            return
+        self._closed = True
+        # A failed close must not prevent other vaults from draining.
+        with ExitStack() as stack:
+            for runtime in reversed(self.runtimes.values()):
+                stack.callback(runtime.close)
 
     def __enter__(self):
         return self
