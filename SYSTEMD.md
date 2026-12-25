@@ -120,6 +120,7 @@ For agents that share project memory, adapt the [suggested agent instructions](R
 
 - **Logs** — `journalctl --user -u some-vault-mcp.service -n 100 -f`. Check for missing tokens, offline roots or another server holding a lock.
 - **Policy or token changes** — drain active calls, validate the updated policy, run `systemctl --user restart some-vault-mcp.service` and reconnect clients with fresh credentials.
+- **Shutdown** — the shared server gives open connections up to 10 seconds to drain. Active vault workers can take longer. They finish before the server releases each vault lock. If a client loses a write response, check the note before retrying.
 - **Retire the service** — run `systemctl --user disable --now some-vault-mcp.service` after draining work. Preserve vaults, locks and private state for recovery.
 
 ### Upgrade a running installation

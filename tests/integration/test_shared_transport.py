@@ -3,7 +3,10 @@
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import multiprocessing
+import os
 import secrets
+import signal
 import socket
 
 import httpx2
@@ -18,10 +21,10 @@ from some_vault_some_mcp.shared_transport import build_app, serve_network
 
 
 @pytest.fixture
-def service(tmp_path, monkeypatch):
+def network_policy(tmp_path, monkeypatch):
     for name in ("VAULT_PATH", "LANCE_DB_PATH", "VAULT_API_KEY", "VAULT_ALLOW_UNAUTH_SSE",
                  "VAULT_ENABLE_NOTE_EDITING", "VAULT_ENABLE_NOTE_SPLIT_APPLY", "VAULT_NOTE_SPLIT_GRAMMAR",
-                 "VAULT_MCP_OVERRIDES", "some_vault_some_mcp_OVERRIDES", "VAULT_MCP_PUBLIC_ORIGIN"):
+                 "VAULT_MCP_OVERRIDES", "some_vault_some_mcp_OVERRIDES", "VAULT_MCP_PUBLIC_ORIGIN", "WEB_CONCURRENCY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
     data = {"index_root": str(tmp_path / "state"), "features": {"semantic_search": False},
@@ -42,6 +45,12 @@ def service(tmp_path, monkeypatch):
         }
     path = tmp_path / "policy.yaml"
     path.write_text(yaml.safe_dump(data))
+    return path, tokens
+
+
+@pytest.fixture
+def service(network_policy):
+    path, tokens = network_policy
     policy = load_shared(str(path), require_tokens=True)
     with Service(policy, VaultMcpConfig(), navigation_only=True) as shared:
         yield shared, tokens
@@ -182,8 +191,123 @@ def test_network_requires_a_loopback_listener_and_https_proxy_origin(service, mo
 def test_serve_network_ignores_forwarded_headers(service, monkeypatch):
     shared, _ = service
     calls = []
-    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    def run(server):
+        server.started = True
+        calls.append(server.config)
+
+    monkeypatch.setattr(uvicorn.Server, "run", run)
     serve_network(shared, "localhost", 3789)
-    assert callable(calls[0][0])
-    assert calls[0][1] == {"host": "127.0.0.1", "port": 3789,
-                          "proxy_headers": False, "access_log": False, "lifespan": "on"}
+    config, = calls
+    assert callable(config.app)
+    assert (config.host, config.port) == ("127.0.0.1", 3789)
+    assert not config.proxy_headers and not config.access_log
+    assert config.lifespan == "on" and config.timeout_graceful_shutdown == 10
+
+
+def test_shared_network_rejects_multiple_workers(service, monkeypatch):
+    shared, _ = service
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    with pytest.raises(SystemExit) as error:
+        serve_network(shared, "localhost", 3789)
+    assert error.value.code == 3
+
+
+def test_close_drains_other_vaults_and_propagates_failure(service, monkeypatch):
+    shared, _ = service
+    first, second = shared.runtimes.values()
+    close = first.close
+
+    def fail_after_close():
+        close()
+        raise OSError("cleanup failed")
+
+    monkeypatch.setattr(first, "close", fail_after_close)
+    with pytest.raises(OSError, match="cleanup failed"):
+        shared.close()
+    assert second.lock is None
+    shared.close()  # The CLI context manager also closes the service.
+
+
+def _serve_with_slow_append(path, port, writing, closing, release, closed):
+    from sse_starlette.sse import AppStatus
+    from some_vault_some_mcp.tools import write
+
+    # Model a client stream that stays open even after the server gets SIGTERM.
+    AppStatus.disable_automatic_graceful_drain()
+    append = write.append_to_note
+
+    async def delayed_append(*args, **kwargs):
+        writing.set()
+        assert release.wait(30)
+        await append(*args, **kwargs)
+
+    write.append_to_note = delayed_append
+    with Service(load_shared(str(path), require_tokens=True), VaultMcpConfig()) as service:
+        runtime = service.runtimes["a"]
+        close = runtime.close
+
+        def observed_close():
+            closing.set()
+            close()
+            assert runtime.lock is None
+            closed.set()
+
+        runtime.close = observed_close
+        serve_network(service, "127.0.0.1", port)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows terminate() does not deliver SIGTERM")
+async def test_sigterm_drains_write_before_releasing_vault(network_policy):
+    path, tokens = network_policy
+    data = yaml.safe_load(path.read_text())
+    data["identities"]["a"]["access"]["a"][0]["allow"].append("append")
+    path.write_text(yaml.safe_dump(data))
+    ctx = multiprocessing.get_context("spawn")
+    writing, closing, release, closed = (ctx.Event() for _ in range(4))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    child = ctx.Process(target=_serve_with_slow_append, args=(path, port, writing, closing, release, closed))
+    child.start()
+    try:
+        async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+            headers = auth(tokens["a"], Accept="application/json, text/event-stream")
+            async with asyncio.timeout(30):
+                while True:
+                    assert child.is_alive()
+                    try:
+                        opening = await client.post("/mcp", json=initialize(), headers=headers)
+                        break
+                    except httpx2.ConnectError:
+                        await asyncio.sleep(0.05)
+            headers["Mcp-Session-Id"] = opening.headers["mcp-session-id"]
+            headers["MCP-Protocol-Version"] = opening.json()["result"]["protocolVersion"]
+            ready = rpc("notifications/initialized", request_id=None)
+            assert (await client.post("/mcp", headers=headers, json=ready)).status_code == 202
+            async with (client.stream("GET", "/mcp", headers=headers) as stream,
+                        client.stream("GET", "/sse", headers=auth(tokens["b"])) as sse):
+                assert stream.status_code == sse.status_code == 200
+                request = rpc("tools/call", {"name": "append_to_note",
+                                             "arguments": {"path": "Plan.md", "content": "saved"}})
+                post = asyncio.create_task(client.post("/mcp", headers=headers, json=request, timeout=30))
+                try:
+                    assert await asyncio.to_thread(writing.wait, 10)
+                    child.terminate()
+                    assert await asyncio.to_thread(closing.wait, 20)
+                    assert not closed.is_set()
+                    with Service(load_shared(str(path)), VaultMcpConfig()) as other:
+                        assert not other.runtimes["a"].ready
+                finally:
+                    release.set()
+                    await asyncio.gather(post, return_exceptions=True)
+                await asyncio.to_thread(child.join, 10)
+                assert child.exitcode in (0, -signal.SIGTERM) and closed.is_set()
+    finally:
+        release.set()
+        if child.is_alive():
+            child.kill()
+        child.join(10)
+    with Service(load_shared(str(path)), VaultMcpConfig()) as restarted:
+        assert all(runtime.ready for runtime in restarted.runtimes.values())
+    assert (path.parent / "a" / "Plan.md").read_bytes() == b"private marker for a\nsaved"
