@@ -163,9 +163,10 @@ def register_notes(mcp, register, config, limits, names, navigation_only):
                           expected_revision=expected_revision, include_descendants=include_descendants,
                           cursor=cursor, max_bytes=max_bytes)
 
-    expose(get_note, "Read Markdown by vault-relative path or unique basename. Basename fallback, large notes or explicit max_bytes return a "
-           "note_page with exact content, range, revision and next_cursor. Repeat with resolved_path "
-           "and cursor. To seek, supply start_byte and expected_revision. Use read_tools for lookup.")
+    expose(get_note, "Read Markdown by vault-relative path or unique basename. Basename fallback, large notes or "
+           "explicit max_bytes return a note_page with exact content, range and revision. "
+           "If next_cursor is set, continue with path=resolved_path and cursor=next_cursor. "
+           "To seek, supply start_byte and expected_revision. The read_tools field lists available readers.")
     expose(get_daily_note, "Read today's note or YYYY-MM-DD. Large notes return a note_page with date, "
            "resolved_path, revision, content and next_cursor. Repeat with cursor to continue.")
     expose(get_note_outline, "Page through note_outline sections, IDs and raw ranges. Use resolved_path, "

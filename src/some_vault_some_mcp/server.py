@@ -277,7 +277,14 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return f"Error creating note: {e}"
 
-    _reg("create_note", "Create a new note. Fails if it already exists. The .md extension is added automatically — do not add .md or other extensions to the path. Never create redirect stubs, backups, or temporary files.", create_note)
+    _reg(
+        "create_note",
+        "Create a note. Fails if it exists. Omit the extension (.md is added). "
+        "Pass frontmatter as a string containing a JSON object, e.g. '{\"tags\":[\"idea\"]}'. "
+        "For YAML, omit frontmatter and start content with a block between --- lines. "
+        "Never create redirect stubs, backups, or temporary files.",
+        create_note,
+    )
 
     async def append_to_note(path: str, content: str):
         """Append text to end of an existing note."""
@@ -323,7 +330,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return f"Error updating frontmatter: {e}"
 
-    _reg("update_frontmatter", "Merge key-value pairs into YAML frontmatter. Unlisted keys preserved. The .md extension is added automatically.", update_frontmatter)
+    _reg(
+        "update_frontmatter",
+        "Merge properties into YAML frontmatter. Pass properties as a string containing a JSON object, "
+        "e.g. '{\"status\":\"done\"}'. Unlisted keys are preserved. The .md extension is optional.",
+        update_frontmatter,
+    )
 
     async def move_note(old_path: str, new_path: str, update_links: bool = True):
         """Move or rename a note, optionally rewriting wikilinks."""
@@ -403,7 +415,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except Exception as e:
             return f"Error creating daily note: {e}"
 
-    _reg("create_daily_note", "Create a daily note for today or a given date. Supply at most one of content and template_path. Fails if one exists.", create_daily_note)
+    _reg(
+        "create_daily_note",
+        "Create a daily note. Omit date for today or use YYYY-MM-DD. "
+        "Supply at most one of content and template_path. Fails if the note exists.",
+        create_daily_note,
+    )
 
     # ── tags ──────────────────────────────────────────────────────────────
     def get_tags(sort_by: Literal["count", "name"] = "count"):
@@ -686,7 +703,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("create_canvas", "Create a new .canvas file with optional initial nodes/edges.", create_canvas)
+    _reg(
+        "create_canvas",
+        "Create a .canvas file. Optional nodes and edges each take a string containing a JSON array of objects. "
+        "Set type on each node. Use fromNode and toNode for edge endpoint IDs.",
+        create_canvas,
+    )
 
     async def add_canvas_node(
         canvas_path: str,
@@ -775,7 +797,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("remove_canvas_nodes", "Remove nodes by ID. Auto-removes dangling edges.", remove_canvas_nodes)
+    _reg(
+        "remove_canvas_nodes",
+        "Remove nodes and their connected edges. "
+        "Pass node_ids as a string containing a JSON array of non-empty ID strings, e.g. '[\"a\",\"b\"]'.",
+        remove_canvas_nodes,
+    )
 
     async def add_canvas_edge(
         canvas_path: str,
@@ -847,7 +874,12 @@ def build_server(config: VaultMcpConfig, provider: EmbeddingProvider | None, gat
         except (ValueError, FileNotFoundError) as e:
             return f"Error: {e}"
 
-    _reg("remove_canvas_edges", "Remove edges from a canvas by ID.", remove_canvas_edges)
+    _reg(
+        "remove_canvas_edges",
+        "Remove canvas edges. "
+        "Pass edge_ids as a string containing a JSON array of non-empty ID strings, e.g. '[\"e1\",\"e2\"]'.",
+        remove_canvas_edges,
+    )
 
     # ── MCP resources ─────────────────────────────────────────────────────
     @mcp.resource("obsidian://tags")
