@@ -54,7 +54,7 @@ class View:
         assert vault == self.vault
         return self.grants.get((identity, rel), self.grants[identity, "/"])
 
-    def actions(self, rel):
+    def actions(self, rel, *, strict_read=False):
         return self.effective_actions(self.identity, self.vault, rel if rel == "/" else logical_path(rel))
 
     def visible(self, rel):

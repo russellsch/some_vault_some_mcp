@@ -38,7 +38,7 @@ def split_status(journals, split_id, budget, *, shared=False, warning=False):
     if split_id is None:
         result["splits"] = [{"split_id": key, "state": item[0]} for key, item in journals.items()]
         if warning:
-            result["warning"] = "Unknown transaction storage requires inspection."
+            result["warning"] = "Split status may be incomplete. Retry or ask the vault operator to inspect storage."
     else:
         if split_id not in journals:
             raise EditError("NOT_FOUND", "Split journal not found.")

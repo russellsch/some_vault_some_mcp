@@ -54,7 +54,7 @@ class View:
     def path(self, rel, *, prospective=False, managed=False):
         return checked_path(self.config, rel, prospective=prospective, managed=managed)
 
-    def actions(self, rel):
+    def actions(self, rel, *, strict_read=False):
         from .shared_policy import ACTIONS
         if rel != "/":
             logical_path(rel)
@@ -63,10 +63,15 @@ class View:
             try:
                 self.path(rel, prospective=True, managed=True).lstat()
                 raw = read_bytes(self.config, rel)
-                self.check_visible(rel, raw)
             except FileNotFoundError:
-                pass  # A prospective leaf is governed by create and the proposed bytes.
+                return grants  # A prospective leaf is governed by create and the proposed bytes.
             except (OSError, ValueError, EditError):
+                if strict_read:
+                    raise
+                return frozenset()
+            try:
+                self.check_visible(rel, raw)
+            except ValueError:
                 return frozenset()
         return grants
 

@@ -117,6 +117,45 @@ def test_tag_merge_refuses_to_change_aliased_unrelated_metadata(tmp_path):
     assert plan.blockers == ["SPLIT_REFUSED"]
 
 
+async def test_incomplete_tag_inspection_warns_and_blocks_apply(tmp_path, monkeypatch):
+    from some_vault_some_mcp import shared_view
+
+    owner = view(tmp_path, excluded=frozenset({"private"}))
+    first = tmp_path / "First.md"
+    second = tmp_path / "Second.md"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    args = {"path": first.name}
+    plan = await mutate(owner, "plan_note_split", args)
+    receipt = await mutate(owner, "apply_note_split", apply_args(args, plan))
+    args = {"path": second.name}
+    plan = await mutate(owner, "plan_note_split", args)
+    read = shared_view.read_bytes
+
+    def fail_once(config, path):
+        if path == first.name:
+            monkeypatch.setattr(shared_view, "read_bytes", read)
+            raise OSError("temporary read failure")
+        return read(config, path)
+
+    monkeypatch.setattr(shared_view, "read_bytes", fail_once)
+    pending = await mutate(owner, "get_note_split_status", {})
+    assert pending["warning"] and not pending["splits"] and receipt["split_id"] not in str(pending)
+    monkeypatch.setattr(shared_view, "read_bytes", fail_once)
+    with pytest.raises(EditError) as error:
+        await mutate(owner, "apply_note_split", apply_args(args, plan))
+    assert error.value.code == "NEEDS_ATTENTION"
+    assert second.read_bytes() == b"second"
+    item, = (await mutate(owner, "get_note_split_status", {}))["splits"]
+    assert item["split_id"] == receipt["split_id"]
+
+    first.write_bytes(b"#private")
+    pending = await mutate(owner, "get_note_split_status", {})
+    assert not pending["splits"] and "warning" not in pending
+    plan = await mutate(owner, "plan_note_split", args)
+    assert (await mutate(owner, "apply_note_split", apply_args(args, plan)))["state"] == "HUB_COMMITTED"
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_hidden_child_revokes_status_and_mutations(tmp_path, legacy):
     source = tmp_path / "A.md"
@@ -222,7 +261,8 @@ async def test_restart_uses_recorded_renderer_after_handoff(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-async def test_smaller_read_limit_hides_oversized_retained_source(tmp_path, legacy):
+@pytest.mark.parametrize("undo", [False, True])
+async def test_smaller_read_limit_hides_oversized_retained_source(tmp_path, legacy, undo):
     source = tmp_path / "A.md"
     original = "".join(f"# Part {i}\n\n{'x' * 1200}\n\n" for i in range(4)).encode()
     source.write_bytes(original)
@@ -231,14 +271,21 @@ async def test_smaller_read_limit_hides_oversized_retained_source(tmp_path, lega
     plan = await mutate(owner, "plan_note_split", args)
     receipt = await mutate(owner, "apply_note_split", apply_args(args, plan))
     key = {"split_id": receipt["split_id"]}
+    if undo:
+        await mutate(owner, "undo_note_split", key)
     owner.config.max_source_bytes = 2048
-    assert max(path.stat().st_size for path in tmp_path.glob("*.md")) < owner.config.max_source_bytes
+    if not undo:
+        assert max(path.stat().st_size for path in tmp_path.glob("*.md")) < owner.config.max_source_bytes
     assert (await mutate(owner, "get_note_split_status", {}))["splits"] == []
     for tool in ("get_note_split_status", "undo_note_split", "finalize_note_split"):
         with pytest.raises(EditError) as caught:
             await mutate(owner, tool, key)
         assert caught.value.code == "NOT_FOUND"
     assert (tmp_path / ROOT / key["split_id"] / "backup").read_bytes() == original
+    (tmp_path / "Other.md").write_bytes(b"small")
+    args = {"path": "Other.md"}
+    plan = await mutate(owner, "plan_note_split", args)
+    assert (await mutate(owner, "apply_note_split", apply_args(args, plan)))["state"] == "HUB_COMMITTED"
 
 
 @pytest.mark.parametrize("slot", ["q0", "q1"])
