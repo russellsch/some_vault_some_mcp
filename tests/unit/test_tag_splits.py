@@ -77,14 +77,15 @@ async def test_inline_classification_is_propagated_and_authorized_undo_restores_
     assert plan["plan_id"] != recorded["plan"]
     assert source.read_bytes().startswith(b"\xef\xbb\xbf---\r\n")
     assert b"  # Existing tags\r\n" + status_line in source.read_bytes()
-    for path in status["paths"]:
+    assert status["source_path"] == source.name and status["child_count"] == plan["child_count"]
+    for path in recorded["paths"]:
         raw = (tmp_path / path).read_bytes()
         assert metadata(raw)[1]["Tags"] == ["work", "family", "private/medical"]
         assert classify(raw, owner.config.protected_tags) == {"private/medical"}
         assert not guest.visible(path)
     assert (await mutate(owner, "undo_note_split", status_args))["state"] == "UNDONE"
     assert source.read_bytes() == original
-    assert all(not (tmp_path / path).exists() for path in status["paths"][1:])
+    assert all(not (tmp_path / path).exists() for path in recorded["paths"][1:])
     assert (await mutate(owner, "finalize_note_split", status_args))["state"] == "FINALIZED"
 
 
@@ -117,7 +118,7 @@ def test_tag_merge_refuses_to_change_aliased_unrelated_metadata(tmp_path):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-async def test_hidden_child_revokes_status_cursor_and_mutations(tmp_path, legacy):
+async def test_hidden_child_revokes_status_and_mutations(tmp_path, legacy):
     source = tmp_path / "A.md"
     source.write_text("".join(f"# Topic {i}\n\nPublic words.\n\n" for i in range(45)), newline="\n")
     owner = view(tmp_path, excluded=frozenset({"private"}), legacy=legacy, budget=1024)
@@ -126,9 +127,9 @@ async def test_hidden_child_revokes_status_cursor_and_mutations(tmp_path, legacy
     receipt = await mutate(owner, "apply_note_split", apply_args(args, plan))
     assert receipt["state"] == "HUB_COMMITTED"
     id_args = {"split_id": receipt["split_id"]}
-    page = await mutate(owner, "get_note_split_status", id_args)
-    assert page["next_cursor"]
-    child = tmp_path / page["paths"][1]
+    status = await mutate(owner, "get_note_split_status", id_args)
+    assert status["child_count"] == plan["child_count"] and "paths" not in status
+    child = tmp_path / plan["children"][0]["path" if legacy else "filename"]
     child.write_bytes(child.read_bytes() + b"\n#private\n")
     journal = tmp_path / ROOT / receipt["split_id"]
     before = {p.name: p.read_bytes() for p in journal.iterdir()}
@@ -136,7 +137,6 @@ async def test_hidden_child_revokes_status_cursor_and_mutations(tmp_path, legacy
     assert (await mutate(owner, "get_note_split_status", {}))["splits"] == []
     for name, params in (
         ("get_note_split_status", id_args),
-        ("get_note_split_status", {**id_args, "cursor": page["next_cursor"]}),
         ("undo_note_split", id_args),
         ("finalize_note_split", id_args),
     ):
@@ -257,9 +257,8 @@ async def test_retained_outputs_are_checked_after_child_path_reuse(tmp_path, mon
     plan = await mutate(owner, "plan_note_split", args)
     receipt = await mutate(owner, "apply_note_split", apply_args(args, plan))
     key = {"split_id": receipt["split_id"]}
-    status = await mutate(owner, "get_note_split_status", key)
     await mutate(owner, "undo_note_split", key)
-    (tmp_path / status["paths"][1]).write_bytes(b"public")
+    (tmp_path / plan["children"][0]["filename"]).write_bytes(b"public")
     journal = tmp_path / ROOT / key["split_id"]
     retained = journal / slot
     limit = retained.stat().st_size - 1

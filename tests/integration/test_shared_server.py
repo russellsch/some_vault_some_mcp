@@ -420,6 +420,10 @@ async def test_mcp_split_restart_ownership_and_move(setup):
             split = {"split_id": receipt["split_id"]}
             status = await call(user, "get_note_split_status", **split)
             assert status["state"] == "HUB_COMMITTED"
+            assert status["source_path"] == source.name and status["child_count"] == plan["child_count"]
+            assert status["advice"] and not {"backup", "paths", "next_cursor"}.intersection(status)
+            tool = next(t for t in await user.list_tools() if t.name == "get_note_split_status")
+            assert set(tool.input_schema["properties"]) == {"split_id", "vault"}
             await call(user, "undo_note_split", **split)
             await call(user, "finalize_note_split", **split)
             assert source.read_text() == original

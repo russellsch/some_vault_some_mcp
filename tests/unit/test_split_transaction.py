@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from some_vault_some_mcp.config import VaultMcpConfig
-from some_vault_some_mcp.core import split_storage as storage
+from some_vault_some_mcp.core import split_storage as storage, split_transaction
 from some_vault_some_mcp.core.note_source import EditError, fits, read_snapshot
 from some_vault_some_mcp.core.note_split import _build_plan, build_plan
 from some_vault_some_mcp.core.ownership import RootLock
@@ -258,7 +258,47 @@ async def test_swapped_destination_cannot_receive_link_outside_vault(vault, monk
             assert list(folder.iterdir()) == []
 
 
-def test_discovery_paging_and_unknown_journal(vault):
+async def test_incomplete_preflight_scan_blocks_apply(vault, monkeypatch):
+    root, _, _ = vault
+    entries = split_transaction._entries
+
+    def fail_once(store):
+        monkeypatch.setattr(split_transaction, "_entries", entries)
+        raise OSError("Cannot read transaction storage")
+
+    monkeypatch.setattr(split_transaction, "_entries", fail_once)
+    with pytest.raises(EditError) as error:
+        await apply(vault)
+    assert error.value.code == "NEEDS_ATTENTION"
+    assert (root / "Long.md").read_bytes() == ORIGINAL and not (root / storage.ROOT).exists()
+
+
+@pytest.mark.parametrize("budget", [512, 513])
+async def test_apply_keeps_pending_ids_discoverable(vault, budget):
+    root, config, _ = vault
+    config.max_read_response_bytes = budget
+    # Four committed IDs and one read-only recovery state need 513 bytes.
+    for i in range(4):
+        path = f"Short{i}.md"
+        (root / path).write_text("Short note.")
+        await apply((root, config, build_plan(config, path, 22)))
+    pending = get_note_split_status(config)
+    pending_plan = (root, config, build_plan(config, "Long.md", 22))
+    if budget == 513:
+        receipt = await apply(pending_plan)
+        result = get_note_split_status(config)
+        item = next(item for item in result["splits"] if item["split_id"] == receipt["split_id"])
+        item["state"] = "RECOVERY_BLOCKED_READ_ONLY"
+        assert fits(result, budget) and not fits(result, budget - 1)
+        return
+    with pytest.raises(EditError) as error:
+        await apply(pending_plan)
+    assert error.value.code == "LIMIT_EXCEEDED"
+    assert get_note_split_status(config) == pending
+    assert (root / "Long.md").read_bytes() == ORIGINAL
+
+
+def test_discovery_limit_and_unknown_journal(vault):
     root, config, _ = vault
     journals = root / storage.ROOT
     with storage.Storage(root) as store:
@@ -266,13 +306,16 @@ def test_discovery_paging_and_unknown_journal(vault):
     (journals / "never-echo").mkdir()
     for i in range(15):
         (journals / f"{i:032x}").mkdir(mode=0o700)
+    result = get_note_split_status(config)
+    assert len(result["splits"]) == 15 and "next_cursor" not in result
+    assert result["warning"] and "never-echo" not in str(result)
+    assert all(item["state"] == "NEEDS_ATTENTION" for item in result["splits"])
     config.max_read_response_bytes = 512
-    page = get_note_split_status(config)
-    assert fits(page, 512) and page["next_cursor"] and "never-echo" not in str(page)
-    assert all(item["state"] == "NEEDS_ATTENTION" for item in page["splits"])
-    (journals / ("f" * 32)).mkdir(mode=0o700)
-    with pytest.raises(EditError):
-        get_note_split_status(config, cursor=page["next_cursor"])
+    with pytest.raises(EditError) as error:
+        get_note_split_status(config)
+    assert error.value.code == "LIMIT_EXCEEDED"
+    detail = get_note_split_status(config, result["splits"][0]["split_id"])
+    assert detail["advice"] and "source_path" not in detail and "child_count" not in detail
     with pytest.raises(EditError):
         get_note_split_status(config, "../Long.md")
 
@@ -622,7 +665,7 @@ async def test_read_only_journal_progress_remains_discoverable(vault, monkeypatc
         assert discovery["splits"] == [{"split_id": sid, "state": "RECOVERY_BLOCKED_READ_ONLY"}]
         detail = get_note_split_status(config, sid)
         assert detail["state"] == "RECOVERY_BLOCKED_READ_ONLY"
-        assert detail["paths"] == [plan.path, *plan.children]
+        assert detail["source_path"] == plan.path and detail["child_count"] == len(plan.children)
         assert ("backup" in detail) == (stop == "next")
     finally:
         protected.chmod(0o700)
@@ -762,7 +805,8 @@ async def test_existing_journal_survives_index_exclusions(vault):
     sid = (await apply((root, config, plan)))["split_id"]
     configure_excluded_dirs(["notes"])
     recover_note_splits(config)
-    assert get_note_split_status(config, sid)["paths"] == [plan.path, *plan.children]
+    detail = get_note_split_status(config, sid)
+    assert detail["source_path"] == plan.path and detail["child_count"] == len(plan.children)
     assert (await undo_note_split(config, sid))["state"] == "UNDONE"
     assert (await finalize_note_split(config, sid))["state"] == "FINALIZED"
     with pytest.raises(EditError, match="allowed note names"):
@@ -813,29 +857,17 @@ async def test_failed_finalize_is_not_a_success_receipt(vault, monkeypatch, undo
     assert (await finalize_note_split(config, sid))["state"] == "FINALIZED"
 
 
-@pytest.mark.parametrize("length", [210, 240])
-async def test_status_cursors_for_long_child_paths(vault, length):
+async def test_status_omits_long_child_paths_from_legacy_journal(vault):
     root, config, _ = vault
-    folder = "x" * length
+    folder = "x" * 240
     (root / folder).mkdir()
     plan = _build_plan(config, "Long", 22, version=1, destination_folder=folder)
     sid = legacy_apply(config, plan)["split_id"]
     config.max_read_response_bytes = 512
-    if length == 240:
-        with pytest.raises(EditError) as exc:
-            get_note_split_status(config, sid)
-        assert exc.value.code == "INVALID_PAGE_BUDGET"
-        return
-    page = get_note_split_status(config, sid)
-    assert "backup" in page and page["next_cursor"]
-    paths = []
-    while True:
-        assert fits(page, 512)
-        paths.extend(page["paths"])
-        if not page["next_cursor"]:
-            break
-        page = get_note_split_status(config, sid, cursor=page["next_cursor"])
-    assert paths == [plan.path, *plan.children]
+    detail = get_note_split_status(config, sid)
+    assert fits(detail, 512) and "backup" in detail and "advice" in detail
+    assert detail["source_path"] == plan.path and detail["child_count"] == len(plan.children)
+    assert "paths" not in detail and "next_cursor" not in detail
 
 
 @pytest.mark.parametrize("undo", [False, True])

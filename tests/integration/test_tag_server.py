@@ -213,7 +213,9 @@ async def test_single_vault_privacy_preserves_split_ownership_and_hidden_mainten
     async def check_outputs(user, split_id):
         status = await call(user, "get_note_split_status", split_id=split_id)
         assert status["backup"] == f".vault-mcp-transactions/{split_id}/backup"
-        for path in status["paths"]:
+        paths = [status["source_path"], *(item["path"] for item in plan["children"])]
+        assert len(paths) == status["child_count"] + 1
+        for path in paths:
             result = await user.call_tool_mcp("get_note", {"path": path})
             assert not result.is_error and "Part" in result.content[0].text
 
@@ -269,6 +271,8 @@ async def test_access_explain_reads_authorized_managed_split_outputs(setup):
                                  expected_revision=plan["revision"])
             status = await call(user, "get_note_split_status", split_id=receipt["split_id"])
             assert "backup" not in status
-            for path in status["paths"]:
+            paths = [status["source_path"], *(item["filename"] for item in plan["children"])]
+            assert len(paths) == status["child_count"] + 1
+            for path in paths:
                 report = service.policy.explain("user", "work", path)
                 assert report["privacy"] == "visible" and "read" in report["actions"]

@@ -2,16 +2,15 @@
 
 import asyncio
 import os
-import re
 
 import anyio
 
 from ..core.atomic_write import file_locks
-from ..core.note_source import EditError, fits, json_text, revision
+from ..core.note_source import EditError, fits
 from ..core.note_split import build_plan, plan_note_split, public_plan_id
 from ..core.split_storage import ROOT, confined
 from ..core.split_transaction import (
-    ID, apply, change, inspect_journals, recover_note_splits,
+    ATTENTION, ID, apply, change, inspect_journals, recover_note_splits,
 )
 
 __all__ = ["plan_note_split", "apply_note_split", "get_note_split_status",
@@ -27,78 +26,49 @@ def _detail(config, split_id):
     return journals[split_id]
 
 
-def get_note_split_status(config, split_id=None, cursor=None):
+def get_note_split_status(config, split_id=None):
     if split_id is not None and (not isinstance(split_id, str) or not ID.fullmatch(split_id)):
         raise EditError("INVALID_ARGUMENT", "Use the complete split ID.")
     journals, warning = inspect_journals(config)
-    return status_page(journals, split_id, cursor, config.max_read_response_bytes, warning=warning, activation=config.activation)
+    return split_status(journals, split_id, config.max_read_response_bytes, warning=warning)
 
 
-def status_page(journals, split_id, cursor, budget, *, scope=None, warning=False, activation=''):
+def split_status(journals, split_id, budget, *, shared=False, warning=False):
+    result = {"kind": "note_split_status"}
     if split_id is None:
-        items = [{"split_id": key, "state": value[0]} for key, value in journals.items()]
-        page = {"kind": "note_split_status", "splits": [], "next_cursor": None}
+        result["splits"] = [{"split_id": key, "state": item[0]} for key, item in journals.items()]
         if warning:
-            page["warning"] = "Unknown transaction storage requires inspection."
-        bucket = page["splits"]
-        snapshot = [items, warning]
+            result["warning"] = "Unknown transaction storage requires inspection."
     else:
         if split_id not in journals:
             raise EditError("NOT_FOUND", "Split journal not found.")
-        state, items, seq, plan, backup = journals[split_id]
-        page = {"kind": "note_split_status", "split_id": split_id, "state": state, "paths": [], "next_cursor": None}
-        if backup and scope is None:
-            page["backup"] = f"{ROOT}/{split_id}/backup"
-        if scope is None:
-            page["advice"] = {
-                "HUB_COMMITTED": "Linked files reject targeted edits. Replacement prevents undo. Finalize removes backup and links.",
-                "UNDONE": "Finalize to remove retained copies.",
-                "RECOVERY_BLOCKED_READ_ONLY": "Restart with writable storage for recovery.",
-            }.get(state, "Preserve files for manual inspection.")
-        snapshot = [split_id, state, seq, plan]
-        bucket = page["paths"]
-    token = revision(json_text([activation, scope, snapshot]).encode())[7:]
-    index = 0
-    if cursor is not None:
-        match = isinstance(cursor, str) and re.fullmatch(r"status1-([0-9a-f]{64})-([1-9][0-9]{0,18})", cursor)
-        if not match or int(match[2]) >= len(items):
-            raise EditError("INVALID_CURSOR", "Invalid split status cursor.")
-        if match[1] != token:
-            raise EditError("STALE_CURSOR", "Split status changed.")
-        index = int(match[2])
-    if split_id and not index:
-        # Continuations can omit the backup and advice already shown on the first page.
-        minimal = {k: v for k, v in page.items() if k not in ("backup", "advice")}
-        for i, path in enumerate(items[1:], 2):
-            following = f"status1-{token}-{i}" if i < len(items) else None
-            if not fits(dict(minimal, paths=[path], next_cursor=following), budget):
-                raise EditError("INVALID_PAGE_BUDGET", "Increase the response limit for split status.")
-    for i in range(index, len(items)):
-        bucket.append(items[i])
-        previous = page["next_cursor"]
-        page["next_cursor"] = f"status1-{token}-{i+1}" if i+1 < len(items) else None
-        if not fits(page, budget):
-            page.pop("advice", None)
-            if index and not fits(page, budget):
-                page.pop("backup", None)
-            if fits(page, budget):
-                continue
-            bucket.pop()
-            page["next_cursor"] = previous
-            if not bucket:
-                raise EditError("INVALID_PAGE_BUDGET", "Increase the response limit for split status.")
-            break
-    if not fits(page, budget):
-        raise EditError("INVALID_PAGE_BUDGET", "Increase the response limit for split status.")
-    return page
+        state, paths, backup = journals[split_id]
+        result.update(split_id=split_id, state=state)
+        if paths:  # A damaged journal may have no verified paths.
+            result.update(source_path=paths[0], child_count=len(paths) - 1)
+        if backup and not shared:
+            result["backup"] = f"{ROOT}/{split_id}/backup"
+        result["advice"] = {
+            "HUB_COMMITTED": "Review the hub before undo or finalize. Finalizing prevents undo.",
+            "UNDONE": "Finalize to remove retained copies.",
+            "RECOVERY_BLOCKED_READ_ONLY": "Restart with writable storage for recovery.",
+        }.get(state, "Preserve files for manual inspection.")
+    if not fits(result, budget):
+        raise EditError("LIMIT_EXCEEDED", "Increase VAULT_MAX_READ_RESPONSE_BYTES for split status.")
+    return result
 
 
-def preflight_receipt(plan, split_id, budget, *, scope=None):
-    state = "HUB_COMMITTED"
-    status_page({split_id: (state, [plan.path, *plan.children], 0, plan.plan_id, True)},
-                split_id, None, budget, scope=scope)
-    if not fits({"kind": "note_split_receipt", "split_id": split_id, "state": state}, budget):
-        raise EditError("INVALID_PAGE_BUDGET", "Increase the response limit for split status.")
+def preflight_status(plan, split_id, budget, inspection, *, shared=False):
+    journals, warning = inspection
+    if warning:
+        raise EditError(ATTENTION, "The split could not start safely.")
+    # Reserve the longest recovery state in case the apply reply is lost.
+    paths = [plan.path, *plan.children]
+    pending = {**journals, split_id: ("RECOVERY_BLOCKED_READ_ONLY", paths, True)}
+    split_status(pending, None, budget)
+    # Committed detail includes more advice and is larger than the apply receipt.
+    pending[split_id] = ("HUB_COMMITTED", paths, True)
+    split_status(pending, split_id, budget, shared=shared)
 
 
 async def _run(config, paths, action, *args):
@@ -139,7 +109,8 @@ async def apply_note_split(config, path, plan_id, expected_revision, max_bytes=N
         if plan_id != public_plan_id(config, plan):
             raise EditError("STALE_PLAN", "Request a fresh plan for this vault.")
         plan_id = plan.plan_id
-    preflight_receipt(plan, "0" * 32, config.max_read_response_bytes)
+    inspection = await anyio.to_thread.run_sync(inspect_journals, config)
+    preflight_status(plan, "0" * 32, config.max_read_response_bytes, inspection)
     return await _run(config, [plan.path, *plan.children], apply, path, plan_id, expected_revision,
                       max_bytes)
 

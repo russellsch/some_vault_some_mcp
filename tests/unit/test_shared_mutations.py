@@ -3,7 +3,6 @@
 import errno
 import os
 from contextlib import closing
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -364,16 +363,11 @@ async def test_split_paging_ownership_renamed_status_and_hub_moves(view):
     receipt = await mutate(view, "apply_note_split", _apply_args(args, plan))
     assert receipt["state"] == "HUB_COMMITTED" and fits(receipt, 490)
     detail_args = {"split_id": receipt["split_id"]}
-    paths = []
-    while True:
-        page = await mutate(view, "get_note_split_status", detail_args)
-        assert "backup" not in page and fits(page, 490)
-        paths.extend(page["paths"])
-        if not page["next_cursor"]:
-            break
-        detail_args["cursor"] = page["next_cursor"]
-    assert paths[0] == "project/A.md" and len(paths) == plan["child_count"] + 1
-    assert all(Path(path).name.endswith("-part.md") and managed_link(view.config, path) for path in paths[1:])
+    status = await mutate(view, "get_note_split_status", detail_args)
+    assert status["source_path"] == "project/A.md" and status["child_count"] == plan["child_count"]
+    assert fits(status, 490) and not {"backup", "paths", "next_cursor"}.intersection(status)
+    children = sorted(path.relative_to(root).as_posix() for path in folder.glob("*-part.md"))
+    assert len(children) == plan["child_count"] and all(managed_link(view.config, p) for p in children)
     assert not needs_recovery(view.config, view.state_dir)
     assert outstanding(view.config, view.state_dir)
     view.grants["guest", "/"] = ALL
@@ -385,13 +379,13 @@ async def test_split_paging_ownership_renamed_status_and_hub_moves(view):
     view.identity = "owner"
     assert (await mutate(view, "finalize_note_split", {"split_id": receipt["split_id"]}))["state"] == "FINALIZED"
     assert not outstanding(view.config, view.state_dir)
-    child = paths[1]
+    child = children[0]
     assert await mutate(view, "move_note", {"old_path": child, "new_path": "parts/New child"}) == {"moved": True}
     assert "../parts/New%20child.md" in source.read_text()
     assert await mutate(view, "move_note", {"old_path": "project/A", "new_path": "moved/Hub"}) == {"moved": True}
     hub = (root / "moved" / "Hub.md").read_text()
     assert "../parts/New%20child.md" in hub
-    for remaining in paths[2:]:
+    for remaining in children[1:]:
         assert f"../{remaining}" in hub
 
 

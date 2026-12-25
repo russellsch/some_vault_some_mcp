@@ -671,10 +671,12 @@ def inspect_journals(config, *, owners=None, visible=None):
                             state = "RECOVERY_BLOCKED_READ_ONLY"
                         elif state in STABLE:
                             state = "RECOVERY_PENDING"
-                    result[name] = (state, data["paths"], data["seq"], data["plan"], "backup" in data["files"])
+                    result[name] = (state, data["paths"], "backup" in data["files"])
                 except _FAILURES:
                     if visible is None:
-                        result[name] = (ATTENTION, [], 0, None, False)
+                        result[name] = (ATTENTION, [], False)
+                    else:
+                        warning = True
     except _FAILURES:
         warning = True
     return result, warning

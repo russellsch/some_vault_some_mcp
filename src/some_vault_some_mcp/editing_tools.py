@@ -271,9 +271,9 @@ def _register_splits(expose, config):
         from .core.note_split import plan_note_split as plan
         return await to_thread.run_sync(plan, config, path, max_bytes, cursor)
 
-    async def get_note_split_status(split_id: _OptionalText = None, cursor: _OptionalText = None):
+    async def get_note_split_status(split_id: _OptionalText = None):
         from .tools.split import get_note_split_status as status
-        return await to_thread.run_sync(status, config, split_id, cursor)
+        return await to_thread.run_sync(status, config, split_id)
 
     async def apply_note_split(path: str, plan_id: str, expected_revision: str, max_bytes: _OptionalInt = None):
         from .tools.split import apply_note_split as apply
@@ -289,7 +289,7 @@ def _register_splits(expose, config):
 
     expose(plan_note_split, "Preview a split into sibling Markdown files without writing. max_bytes targets child size. "
            "Inspect blockers, children and references. Repeat identical settings with cursor for more.")
-    expose(get_note_split_status, "List pending splits, or inspect one split_id and recovery steps. Continue with cursor.")
+    expose(get_note_split_status, "List pending split IDs and states. Supply split_id for the source path, child count and recovery advice.")
     if config.enable_note_split_apply and config.note_split_grammar == "basic-v1":
         expose(apply_note_split, "Publish an explicitly reviewed split on a quiet vault. Repeat the plan "
                "settings with plan_id and expected_revision. Keep the split_id for undo or finalize.")
