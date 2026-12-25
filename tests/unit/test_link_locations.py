@@ -1,3 +1,5 @@
+import json
+
 from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
@@ -23,10 +25,11 @@ async def test_one_file_cap_and_exact_total(tmp_path):
     assert [r["line"] for r in hits] == [1, 3]
     server = build_server(VaultMcpConfig(vault_path=str(tmp_path)), None)
     limited = await server.call_tool("find_broken_links", {"max_results": 2})
-    text = limited.content[0].text
-    assert "Truncated" in text and "Total:" not in text and "[[C]]" not in text
+    data = json.loads(limited.content[0].text)
+    assert data["truncated"] and "total" not in data and data["results"] == hits
     complete = await server.call_tool("find_broken_links", {"max_results": 3})
-    assert "Total: 3" in complete.content[0].text
+    data = json.loads(complete.content[0].text)
+    assert data["total"] == 3 and not data["truncated"]
     async with Client(server) as client:
         invalid = await client.call_tool_mcp("find_broken_links", {"max_results": 0})
     assert invalid.is_error

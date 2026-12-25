@@ -131,7 +131,7 @@ async def _split(ctx, name, args):
                     all("delete_soft" in ctx.actions(child) for child in plan.children))
             public, _ = _review(ctx, plan)
             return plan_page(public, args.get("cursor"), ctx.budget, handle=_plan_handle(ctx, public),
-                             undo_available=undo, shared=not legacy)
+                             undo_available=undo, shared=True)
         if legacy and (not ctx.config.enable_note_split_apply or ctx.config.note_split_grammar != "basic-v1"):
             raise EditError("DISABLED", "Split apply is disabled.")
         if "get_note_split_status" not in ctx.names:
@@ -146,7 +146,7 @@ async def _split(ctx, name, args):
             if handle == args["plan_id"] and plan.revision == args["expected_revision"]:
                 public.require_safe()
                 inspection = _owned_journals(ctx, owner)
-                preflight_status(plan, split_id, ctx.budget, inspection, shared=not legacy)
+                preflight_status(plan, split_id, ctx.budget, inspection, shared=True)
             return handle
 
         return await _run(ctx.config, [source], apply, source, args["plan_id"],
@@ -157,7 +157,7 @@ async def _split(ctx, name, args):
         raise EditError("NOT_FOUND", "Split journal not found.")
     journals, warning = await to_thread.run_sync(_owned_journals, ctx, owner)
     if name == "get_note_split_status":
-        return split_status(journals, split_id, ctx.budget, shared=not legacy, warning=warning)
+        return split_status(journals, split_id, ctx.budget, shared=True, warning=warning)
     if split_id not in journals:
         raise EditError("NOT_FOUND", "Split journal not found.")
     action = "undo" if name == "undo_note_split" else "finalize"
@@ -661,7 +661,9 @@ async def _legacy_move(ctx, old_path, new_path, update_links):
     finally:
         write_root.reset(token)
     if not report.pop("maintenance_incomplete"):
-        receipt = {"moved": True, "maintenance_incomplete": False}
+        if not report["skipped_alias_referrers"]:
+            return {"moved": True}
+        receipt = {"moved": True, "warning": "Some alias links were skipped."}
     detailed = {**receipt, **report}
     return detailed if fits(detailed, ctx.budget) else receipt
 

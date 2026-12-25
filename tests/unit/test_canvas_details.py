@@ -20,10 +20,10 @@ async def test_complete_canvas_details(tmp_path):
         assert wire_size(text) <= 512
         return text
 
-    assert "[n] text" in await read()
-    assert json.loads(await read(edge_id="e")) == {"edge": edge}
-    assert "only one" in await read(error=True, node_id="n", edge_id="e")
-    assert "not found" in await read(error=True, node_id="missing")
+    assert json.loads(await read())["next_cursor"]
+    assert json.loads(await read(edge_id="e")) == {"edge": edge, "vault": "local"}
+    assert json.loads(await read(error=True, node_id="n", edge_id="e"))["code"] == "INVALID_ARGUMENT"
+    assert json.loads(await read(error=True, node_id="missing"))["code"] == "NOT_FOUND"
     page = json.loads(await read(node_id="n"))
     first = page["next_cursor"]
     assert first
@@ -33,12 +33,12 @@ async def test_complete_canvas_details(tmp_path):
         assert page["text"]
         parts.append(page["text"])
     assert json.loads("".join(parts)) == {"node": node}
-    assert "stale" in await read(error=True, edge_id="e", cursor=first)
+    assert json.loads(await read(error=True, edge_id="e", cursor=first))["code"] == "INVALID_CURSOR"
     path.write_text(json.dumps(dict(nodes=[dict(node, text="changed")])))
-    assert "stale" in await read(error=True, node_id="n", cursor=first)
+    assert json.loads(await read(error=True, node_id="n", cursor=first))["code"] == "INVALID_CURSOR"
 
 
-async def test_canvas_summary_pages_and_schema(tmp_path):
+async def test_canvas_pages_and_schema(tmp_path):
     nodes = [dict(id=str(i), type="text", x=i, y=2, width=3, height=4, text="中" * 80) for i in range(8)]
     (tmp_path / "a.canvas").write_text(json.dumps(dict(nodes=nodes)))
     server = build_server(VaultMcpConfig(vault_path=str(tmp_path), max_read_response_bytes=512), None)
@@ -58,6 +58,5 @@ async def test_canvas_summary_pages_and_schema(tmp_path):
         if page["next_cursor"] is None:
             break
         args["cursor"] = page["next_cursor"]
-    lines = ["Canvas: a", "Nodes: 8 | Edges: 0\n", "Nodes:"]
-    lines.extend(f"  [{i}] text ({i},2 3x4) " + "中" * 80 for i in range(8))
-    assert len(parts) > 1 and "".join(parts) == "\n".join(lines)
+    assert len(parts) > 1
+    assert json.loads("".join(parts))["canvas"]["nodes"] == nodes

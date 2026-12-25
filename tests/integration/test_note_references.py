@@ -3,6 +3,7 @@ import json
 from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
+from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.tools import index
 
@@ -13,8 +14,8 @@ async def test_reference_resolution(tmp_path):
     literal = '{"kind":"note_page"}\r\n[[other]]'
     (folder / "task.md").write_bytes(literal.encode())
     (tmp_path / "other.md").write_text("body")
-    config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_editing=True)
-    async with Client(build_server(config, None)) as client:
+    config = VaultMcpConfig(vault_path=str(tmp_path), enable_note_editing=True, db_path=str(tmp_path / ".index"))
+    async with Client(build_server(config, MockProvider())) as client:
         result = await client.call_tool("get_note", {"path": "task"})
         first = json.loads(result.content[0].text)
         assert first["resolved_path"] == "project/task.md" and first["content"] == literal
@@ -40,7 +41,7 @@ async def test_reference_resolution(tmp_path):
             result = await client.call_tool(name, args, raise_on_error=False)
             assert result.is_error and "archive/task.md" in result.content[0].text
         result = await client.call_tool("get_note", {"path": "archive/task"})
-        assert result.content[0].text == "second"
+        assert json.loads(result.content[0].text)["content"] == "second"
 
 
 def test_targeted_reindex_handles_missing_notes(tmp_path, monkeypatch):

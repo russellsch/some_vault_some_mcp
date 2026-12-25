@@ -72,11 +72,16 @@ def mcp_url(docker_image):
 
 
 @pytest.fixture(scope="module")
-def mcp_rw_url(docker_image, tmp_path_factory):
-    """Container with a writable copy of the test vault."""
+def writable_vault(tmp_path_factory):
     vault_copy = tmp_path_factory.mktemp("vault_rw")
     shutil.copytree(TEST_VAULT, vault_copy, dirs_exist_ok=True)
-    container = _start_container(docker_image, str(vault_copy.resolve()), "rw")
+    return vault_copy
+
+
+@pytest.fixture(scope="module")
+def mcp_rw_url(docker_image, writable_vault):
+    """Container with a writable copy of the test vault."""
+    container = _start_container(docker_image, str(writable_vault.resolve()), "rw")
     # Atomic replacements must retain the bind-mounted file owner and group.
     if hasattr(os, "getuid"):
         container.with_kwargs(user=f"{os.getuid()}:{os.getgid()}")
@@ -99,9 +104,12 @@ async def _mcp_result(url: str, tool: str, args: dict | None = None):
             return await session.call_tool(tool, arguments=args or {})
 
 
-async def _mcp_call(url: str, tool: str, args: dict | None = None) -> str:
+async def _mcp_call(url: str, tool: str, args: dict | None = None) -> dict:
     result = await _mcp_result(url, tool, args)
-    return result.content[0].text
+    assert result.structured_content is None and len(result.content) == 1
+    data = json.loads(result.content[0].text)
+    assert bool(result.is_error) == (data.get("kind") == "error")
+    return data
 
 
 # ── container build + health ─────────────────────────────────────────────
@@ -148,73 +156,71 @@ class TestMCPProtocol:
 
 class TestVaultTools:
     async def test_list_notes_finds_fixtures(self, mcp_url):
-        text = await _mcp_call(mcp_url, "list_notes")
-        assert "simple.md" in text
-        assert "linked-note.md" in text
-        assert "large-note.md" in text
+        data = await _mcp_call(mcp_url, "list_notes")
+        assert {"simple.md", "linked-note.md", "large-note.md"} <= {note["path"] for note in data["notes"]}
 
     async def test_read_note_content(self, mcp_url):
-        text = await _mcp_call(mcp_url, "get_note", {"path": "simple.md"})
-        assert "Simple Note" in text
-        assert "linked-note" in text
+        data = await _mcp_call(mcp_url, "get_note", {"path": "simple.md"})
+        assert data["kind"] == "note_page"
+        assert "Simple Note" in data["content"]
+        assert "[[linked-note]]" in data["content"]
 
     async def test_read_note_not_found(self, mcp_url):
-        text = await _mcp_call(mcp_url, "get_note", {"path": "nonexistent.md"})
-        assert "not found" in text.lower()
+        data = await _mcp_call(mcp_url, "get_note", {"path": "nonexistent.md"})
+        assert data["code"] == "NOT_FOUND"
 
     async def test_tags_from_vault(self, mcp_url):
-        text = await _mcp_call(mcp_url, "get_tags")
-        assert "reference" in text
-        assert "test" in text
-        assert "project" in text
+        data = await _mcp_call(mcp_url, "get_tags")
+        assert {"reference", "test", "project"} <= {item["tag"] for item in data["tags"]}
 
     async def test_backlinks(self, mcp_url):
-        text = await _mcp_call(mcp_url, "get_backlinks", {"path": "linked-note.md"})
-        assert "simple" in text.lower()
+        data = await _mcp_call(mcp_url, "get_backlinks", {"path": "linked-note.md"})
+        assert "simple.md" in {link["source"] for link in data["results"]}
 
     async def test_outlinks(self, mcp_url):
-        text = await _mcp_call(mcp_url, "get_outlinks", {"path": "simple.md"})
-        assert "linked-note" in text
-        assert "deep-note" in text
+        data = await _mcp_call(mcp_url, "get_outlinks", {"path": "simple.md"})
+        assert {"linked-note.md", "projects/alpha/deep-note.md"} <= {
+            link["resolved_path"] for link in data["valid"]
+        }
 
     async def test_broken_links(self, mcp_url):
-        text = await _mcp_call(mcp_url, "find_broken_links")
-        assert "does-not-exist" in text
+        data = await _mcp_call(mcp_url, "find_broken_links")
+        assert "does-not-exist" in {link["target_link"] for link in data["results"]}
 
     async def test_find_orphans(self, mcp_url):
-        text = await _mcp_call(mcp_url, "find_orphans")
-        assert "no-frontmatter.md" in text
+        data = await _mcp_call(mcp_url, "find_orphans")
+        assert "no-frontmatter.md" in data["fully_isolated"]
 
     async def test_graph_neighbors(self, mcp_url):
-        text = await _mcp_call(mcp_url, "get_graph_neighbors", {
+        data = await _mcp_call(mcp_url, "get_graph_neighbors", {
             "path": "simple.md",
             "depth": 2,
         })
-        assert "linked-note" in text
+        assert "linked-note.md" in {neighbor["path"] for neighbor in data["results"]}
 
     async def test_exact_search(self, mcp_url):
-        text = await _mcp_call(mcp_url, "search", {
+        data = await _mcp_call(mcp_url, "search", {
             "query": "simple note with frontmatter",
             "mode": "exact",
         })
-        assert "simple" in text.lower()
+        assert "simple.md" in {hit["path"] for hit in data["hits"]}
 
     async def test_semantic_search(self, mcp_url):
-        text = await _mcp_call(mcp_url, "search", {
+        data = await _mcp_call(mcp_url, "search", {
             "query": "deeply nested architecture",
             "mode": "semantic",
         })
-        assert "result" in text.lower()
+        assert data["hits"]
 
     async def test_index_status(self, mcp_url):
-        text = await _mcp_call(mcp_url, "vault_index_status")
-        assert "Files indexed:" in text
-        assert "Total chunks:" in text
+        data = await _mcp_call(mcp_url, "vault_index_status")
+        assert data["search"] == "ready"
+        assert data["files"] > 0
+        assert data["chunks"] > 0
 
     async def test_vault_reindex(self, mcp_url):
-        text = await _mcp_call(mcp_url, "vault_reindex")
-        assert "Reindex complete" in text
-        assert "Files indexed:" in text
+        data = await _mcp_call(mcp_url, "vault_reindex")
+        assert data["accepted"] is True
 
 
 # ── read-only canvas operations ─────────────────────────────────────────
@@ -222,18 +228,18 @@ class TestVaultTools:
 
 class TestCanvasReadOnly:
     async def test_list_canvases(self, mcp_url):
-        text = await _mcp_call(mcp_url, "list_canvases")
-        assert "test-canvas.canvas" in text
+        data = await _mcp_call(mcp_url, "list_canvases")
+        assert "test-canvas.canvas" in {entry["path"] for entry in data["canvases"]}
 
     async def test_read_canvas(self, mcp_url):
-        text = await _mcp_call(mcp_url, "read_canvas", {"path": "test-canvas.canvas"})
-        assert "node1aaa00000000" in text
-        assert "Hello world" in text
-        assert "edge1aaa00000000" in text
+        data = await _mcp_call(mcp_url, "read_canvas", {"path": "test-canvas.canvas"})
+        assert any(node["id"] == "node1aaa00000000" and node["text"] == "Hello world"
+                   for node in data["canvas"]["nodes"])
+        assert "edge1aaa00000000" in {edge["id"] for edge in data["canvas"]["edges"]}
 
     async def test_read_canvas_not_found(self, mcp_url):
-        text = await _mcp_call(mcp_url, "read_canvas", {"path": "nope.canvas"})
-        assert "not found" in text.lower()
+        data = await _mcp_call(mcp_url, "read_canvas", {"path": "nope.canvas"})
+        assert data["code"] == "NOT_FOUND"
 
 
 # ── daily notes (read-only) ─────────────────────────────────────────────
@@ -241,13 +247,13 @@ class TestCanvasReadOnly:
 
 class TestDailyReadOnly:
     async def test_get_daily_note_by_date(self, mcp_url):
-        text = await _mcp_call(mcp_url, "get_daily_note", {"date": "2026-05-08"})
-        assert "2026-05-08" in text
-        assert "Today's daily note" in text
+        data = await _mcp_call(mcp_url, "get_daily_note", {"date": "2026-05-08"})
+        assert data["date"] == "2026-05-08"
+        assert "Today's daily note" in data["content"]
 
     async def test_get_daily_note_not_found(self, mcp_url):
-        text = await _mcp_call(mcp_url, "get_daily_note", {"date": "1999-01-01"})
-        assert "not found" in text.lower()
+        data = await _mcp_call(mcp_url, "get_daily_note", {"date": "1999-01-01"})
+        assert data["code"] == "NOT_FOUND"
 
 
 # ── write operations (writable vault) ───────────────────────────────────
@@ -255,52 +261,52 @@ class TestDailyReadOnly:
 
 class TestWriteTools:
     async def test_create_note(self, mcp_rw_url):
-        text = await _mcp_call(mcp_rw_url, "create_note", {
+        data = await _mcp_call(mcp_rw_url, "create_note", {
             "path": "new-note.md",
             "content": "Hello from E2E test.",
         })
-        assert "Created" in text
+        assert data["kind"] == "created"
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "new-note.md"})
-        assert "Hello from E2E test" in text
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "new-note.md"})
+        assert "Hello from E2E test" in data["content"]
 
     async def test_create_note_with_frontmatter(self, mcp_rw_url):
-        text = await _mcp_call(mcp_rw_url, "create_note", {
+        data = await _mcp_call(mcp_rw_url, "create_note", {
             "path": "fm-note.md",
             "content": "Body text.",
             "frontmatter": '{"title": "FM Note", "tags": ["e2e"]}',
         })
-        assert "Created" in text
+        assert data["kind"] == "created"
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "fm-note.md"})
-        assert "FM Note" in text
-        assert "e2e" in text
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "fm-note.md"})
+        assert "FM Note" in data["content"]
+        assert "e2e" in data["content"]
 
     async def test_create_note_duplicate_fails(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_note", {
             "path": "dup-note.md",
             "content": "first",
         })
-        text = await _mcp_call(mcp_rw_url, "create_note", {
+        data = await _mcp_call(mcp_rw_url, "create_note", {
             "path": "dup-note.md",
             "content": "second",
         })
-        assert "error" in text.lower() or "exists" in text.lower()
+        assert data["kind"] == "error"
 
     async def test_append_to_note(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_note", {
             "path": "append-target.md",
             "content": "Original.",
         })
-        text = await _mcp_call(mcp_rw_url, "append_to_note", {
+        data = await _mcp_call(mcp_rw_url, "append_to_note", {
             "path": "append-target.md",
             "content": "\nAppended line.",
         })
-        assert "Appended" in text
+        assert data["appended"] is True
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "append-target.md"})
-        assert "Original" in text
-        assert "Appended line" in text
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "append-target.md"})
+        assert "Original" in data["content"]
+        assert "Appended line" in data["content"]
 
     async def test_prepend_to_note(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_note", {
@@ -308,16 +314,16 @@ class TestWriteTools:
             "content": "Body text.",
             "frontmatter": '{"title": "Prepend Test"}',
         })
-        text = await _mcp_call(mcp_rw_url, "prepend_to_note", {
+        data = await _mcp_call(mcp_rw_url, "prepend_to_note", {
             "path": "prepend-target.md",
             "content": "Prepended line.\n",
         })
-        assert "Prepended" in text
+        assert data["kind"] == "updated"
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "prepend-target.md"})
-        assert "Prepend Test" in text
-        assert "Prepended line" in text
-        assert text.index("Prepended line") < text.index("Body text")
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "prepend-target.md"})
+        assert "Prepend Test" in data["content"]
+        assert "Prepended line" in data["content"]
+        assert data["content"].index("Prepended line") < data["content"].index("Body text")
 
     async def test_update_frontmatter(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_note", {
@@ -325,61 +331,64 @@ class TestWriteTools:
             "content": "Content.",
             "frontmatter": '{"status": "draft"}',
         })
-        text = await _mcp_call(mcp_rw_url, "update_frontmatter", {
+        data = await _mcp_call(mcp_rw_url, "update_frontmatter", {
             "path": "fm-update.md",
             "properties": '{"status": "done", "priority": "high"}',
         })
-        assert "Updated" in text
+        assert data["kind"] == "updated"
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "fm-update.md"})
-        assert "done" in text
-        assert "high" in text
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "fm-update.md"})
+        assert "done" in data["content"]
+        assert "high" in data["content"]
 
-    async def test_delete_note_soft(self, mcp_rw_url):
+    async def test_delete_note_soft(self, mcp_rw_url, writable_vault):
         await _mcp_call(mcp_rw_url, "create_note", {
             "path": "to-delete.md",
             "content": "Goodbye.",
         })
-        text = await _mcp_call(mcp_rw_url, "delete_note", {"path": "to-delete.md"})
-        assert "trash" in text.lower()
+        data = await _mcp_call(mcp_rw_url, "delete_note", {"path": "to-delete.md"})
+        assert data["kind"] == "deleted"
+        assert (writable_vault / ".trash" / "to-delete.md").read_text() == "Goodbye."
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "to-delete.md"})
-        assert "not found" in text.lower()
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "to-delete.md"})
+        assert data["code"] == "NOT_FOUND"
 
-    async def test_delete_note_permanent(self, mcp_rw_url):
+    async def test_delete_note_permanent(self, mcp_rw_url, writable_vault):
         await _mcp_call(mcp_rw_url, "create_note", {
             "path": "to-perm-delete.md",
             "content": "Gone forever.",
         })
-        text = await _mcp_call(mcp_rw_url, "delete_note", {
+        data = await _mcp_call(mcp_rw_url, "delete_note", {
             "path": "to-perm-delete.md",
             "permanent": True,
         })
-        assert "permanently" in text.lower()
+        assert data["kind"] == "deleted"
+        assert not (writable_vault / "to-perm-delete.md").exists()
+        assert not (writable_vault / ".trash" / "to-perm-delete.md").exists()
 
     async def test_move_note(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_note", {
             "path": "move-source.md",
             "content": "Moving this.",
         })
-        text = await _mcp_call(mcp_rw_url, "move_note", {
+        data = await _mcp_call(mcp_rw_url, "move_note", {
             "old_path": "move-source.md",
             "new_path": "moved/move-dest.md",
         })
-        assert "Moved" in text
+        assert data["moved"] is True
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "move-source.md"})
-        assert "not found" in text.lower()
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "move-source.md"})
+        assert data["code"] == "NOT_FOUND"
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "moved/move-dest.md"})
-        assert "Moving this" in text
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "moved/move-dest.md"})
+        assert "Moving this" in data["content"]
 
     async def test_append_to_missing_note_fails(self, mcp_rw_url):
-        text = await _mcp_call(mcp_rw_url, "append_to_note", {
+        data = await _mcp_call(mcp_rw_url, "append_to_note", {
             "path": "no-such-note.md",
             "content": "whatever",
         })
-        assert "error" in text.lower() or "not found" in text.lower()
+        assert data["code"] == "NOT_FOUND"
 
 
 # ── canvas write operations (writable vault) ────────────────────────────
@@ -387,101 +396,105 @@ class TestWriteTools:
 
 class TestCanvasWrite:
     async def test_create_canvas(self, mcp_rw_url):
-        text = await _mcp_call(mcp_rw_url, "create_canvas", {
+        data = await _mcp_call(mcp_rw_url, "create_canvas", {
             "path": "e2e-canvas.canvas",
             "nodes": json.dumps([
                 {"type": "text", "text": "Node A"},
                 {"type": "text", "text": "Node B"},
             ]),
         })
-        assert "Created" in text
+        assert data["kind"] == "created"
 
-        text = await _mcp_call(mcp_rw_url, "read_canvas", {"path": "e2e-canvas.canvas"})
-        assert "Node A" in text
-        assert "Node B" in text
+        data = await _mcp_call(mcp_rw_url, "read_canvas", {"path": "e2e-canvas.canvas"})
+        assert [node["text"] for node in data["canvas"]["nodes"]] == ["Node A", "Node B"]
 
     async def test_create_canvas_duplicate_fails(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_canvas", {"path": "dup.canvas"})
-        text = await _mcp_call(mcp_rw_url, "create_canvas", {"path": "dup.canvas"})
-        assert "error" in text.lower() or "exists" in text.lower()
+        data = await _mcp_call(mcp_rw_url, "create_canvas", {"path": "dup.canvas"})
+        assert data["kind"] == "error"
 
     async def test_add_and_update_canvas_node(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_canvas", {"path": "node-ops.canvas"})
 
-        text = await _mcp_call(mcp_rw_url, "add_canvas_node", {
+        data = await _mcp_call(mcp_rw_url, "add_canvas_node", {
             "canvas_path": "node-ops.canvas",
             "node_type": "text",
             "text": "Original text",
         })
-        assert "Added" in text
-        node_id = text.split("[")[1].split("]")[0]
+        node_id = data["id"]
 
-        text = await _mcp_call(mcp_rw_url, "update_canvas_node", {
+        data = await _mcp_call(mcp_rw_url, "update_canvas_node", {
             "canvas_path": "node-ops.canvas",
             "node_id": node_id,
             "text": "Updated text",
             "color": "1",
         })
-        assert "Updated" in text
+        assert data["kind"] == "updated"
 
-        text = await _mcp_call(mcp_rw_url, "read_canvas", {"path": "node-ops.canvas"})
-        assert "Updated text" in text
+        data = await _mcp_call(mcp_rw_url, "read_canvas", {"path": "node-ops.canvas"})
+        node = data["canvas"]["nodes"][0]
+        assert node["id"] == node_id
+        assert node["text"] == "Updated text"
+        assert node["color"] == "1"
 
     async def test_add_edge_and_remove(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_canvas", {"path": "edge-ops.canvas"})
 
-        text_a = await _mcp_call(mcp_rw_url, "add_canvas_node", {
+        node_a = await _mcp_call(mcp_rw_url, "add_canvas_node", {
             "canvas_path": "edge-ops.canvas",
             "node_type": "text",
             "text": "From",
         })
-        id_a = text_a.split("[")[1].split("]")[0]
+        id_a = node_a["id"]
 
-        text_b = await _mcp_call(mcp_rw_url, "add_canvas_node", {
+        node_b = await _mcp_call(mcp_rw_url, "add_canvas_node", {
             "canvas_path": "edge-ops.canvas",
             "node_type": "text",
             "text": "To",
         })
-        id_b = text_b.split("[")[1].split("]")[0]
+        id_b = node_b["id"]
 
-        text = await _mcp_call(mcp_rw_url, "add_canvas_edge", {
+        data = await _mcp_call(mcp_rw_url, "add_canvas_edge", {
             "canvas_path": "edge-ops.canvas",
             "from_node": id_a,
             "to_node": id_b,
             "label": "connects",
         })
-        assert "Added edge" in text
-        edge_id = text.split("[")[1].split("]")[0]
+        edge_id = data["id"]
 
-        text = await _mcp_call(mcp_rw_url, "update_canvas_edge", {
+        data = await _mcp_call(mcp_rw_url, "update_canvas_edge", {
             "canvas_path": "edge-ops.canvas",
             "edge_id": edge_id,
             "label": "updated-label",
         })
-        assert "Updated" in text
+        assert data["kind"] == "updated"
+        data = await _mcp_call(mcp_rw_url, "read_canvas", {"path": "edge-ops.canvas", "edge_id": edge_id})
+        assert data["edge"]["label"] == "updated-label"
 
-        text = await _mcp_call(mcp_rw_url, "remove_canvas_edges", {
+        data = await _mcp_call(mcp_rw_url, "remove_canvas_edges", {
             "canvas_path": "edge-ops.canvas",
             "edge_ids": json.dumps([edge_id]),
         })
-        assert "Removed" in text
+        assert data["kind"] == "updated"
+        data = await _mcp_call(mcp_rw_url, "read_canvas", {"path": "edge-ops.canvas"})
+        assert data["canvas"]["edges"] == []
 
     async def test_remove_node_cleans_edges(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_canvas", {"path": "cleanup.canvas"})
 
-        text_a = await _mcp_call(mcp_rw_url, "add_canvas_node", {
+        node_a = await _mcp_call(mcp_rw_url, "add_canvas_node", {
             "canvas_path": "cleanup.canvas",
             "node_type": "text",
             "text": "Keep",
         })
-        id_a = text_a.split("[")[1].split("]")[0]
+        id_a = node_a["id"]
 
-        text_b = await _mcp_call(mcp_rw_url, "add_canvas_node", {
+        node_b = await _mcp_call(mcp_rw_url, "add_canvas_node", {
             "canvas_path": "cleanup.canvas",
             "node_type": "text",
             "text": "Remove me",
         })
-        id_b = text_b.split("[")[1].split("]")[0]
+        id_b = node_b["id"]
 
         await _mcp_call(mcp_rw_url, "add_canvas_edge", {
             "canvas_path": "cleanup.canvas",
@@ -489,12 +502,14 @@ class TestCanvasWrite:
             "to_node": id_b,
         })
 
-        text = await _mcp_call(mcp_rw_url, "remove_canvas_nodes", {
+        data = await _mcp_call(mcp_rw_url, "remove_canvas_nodes", {
             "canvas_path": "cleanup.canvas",
             "node_ids": json.dumps([id_b]),
         })
-        assert "Removed 1 node" in text
-        assert "dangling edge" in text.lower()
+        assert data["kind"] == "updated"
+        data = await _mcp_call(mcp_rw_url, "read_canvas", {"path": "cleanup.canvas"})
+        assert [node["id"] for node in data["canvas"]["nodes"]] == [id_a]
+        assert data["canvas"]["edges"] == []
 
 
 # ── daily note write operations ─────────────────────────────────────────
@@ -502,25 +517,25 @@ class TestCanvasWrite:
 
 class TestDailyWrite:
     async def test_create_daily_note(self, mcp_rw_url):
-        text = await _mcp_call(mcp_rw_url, "create_daily_note", {
+        data = await _mcp_call(mcp_rw_url, "create_daily_note", {
             "date": "2099-12-31",
             "content": "Future daily note.",
         })
-        assert "Created" in text
+        assert data["kind"] == "created"
 
-        text = await _mcp_call(mcp_rw_url, "get_daily_note", {"date": "2099-12-31"})
-        assert "Future daily note" in text
+        data = await _mcp_call(mcp_rw_url, "get_daily_note", {"date": "2099-12-31"})
+        assert "Future daily note" in data["content"]
 
     async def test_create_daily_note_duplicate_fails(self, mcp_rw_url):
         await _mcp_call(mcp_rw_url, "create_daily_note", {
             "date": "2099-01-01",
             "content": "First.",
         })
-        text = await _mcp_call(mcp_rw_url, "create_daily_note", {
+        data = await _mcp_call(mcp_rw_url, "create_daily_note", {
             "date": "2099-01-01",
             "content": "Second.",
         })
-        assert "error" in text.lower() or "exists" in text.lower()
+        assert data["kind"] == "error"
 
 
 # ── cross-tool workflow ─────────────────────────────────────────────────
@@ -539,33 +554,33 @@ class TestWorkflow:
             "content": "Link to [[wf-target]].",
         })
 
-        text = await _mcp_call(mcp_rw_url, "get_backlinks", {"path": "wf-target.md"})
-        assert "wf-source" in text
+        data = await _mcp_call(mcp_rw_url, "get_backlinks", {"path": "wf-target.md"})
+        assert "wf-source.md" in {link["source"] for link in data["results"]}
 
-        text = await _mcp_call(mcp_rw_url, "get_outlinks", {"path": "wf-source.md"})
-        assert "wf-target" in text
+        data = await _mcp_call(mcp_rw_url, "get_outlinks", {"path": "wf-source.md"})
+        assert "wf-target.md" in {link["resolved_path"] for link in data["valid"]}
 
-        text = await _mcp_call(mcp_rw_url, "search", {
+        data = await _mcp_call(mcp_rw_url, "search", {
             "query": "I am the target",
             "mode": "exact",
         })
-        assert "wf-target" in text
+        assert "wf-target.md" in {hit["path"] for hit in data["hits"]}
 
         await _mcp_call(mcp_rw_url, "move_note", {
             "old_path": "wf-target.md",
             "new_path": "workflow/wf-target-moved.md",
         })
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "wf-source.md"})
-        assert "wf-target-moved" in text
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "wf-source.md"})
+        assert "wf-target-moved" in data["content"]
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "wf-target.md"})
-        assert "not found" in text.lower()
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "wf-target.md"})
+        assert data["code"] == "NOT_FOUND"
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {
+        data = await _mcp_call(mcp_rw_url, "get_note", {
             "path": "workflow/wf-target-moved.md",
         })
-        assert "I am the target" in text
+        assert "I am the target" in data["content"]
 
     async def test_note_lifecycle(self, mcp_rw_url):
         """Create → update frontmatter → append → prepend → delete."""
@@ -590,24 +605,23 @@ class TestWorkflow:
             "content": "Prepended.\n",
         })
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "lifecycle.md"})
-        assert "active" in text
-        assert "high" in text
-        assert "Prepended" in text
-        assert "Initial body" in text
-        assert "Appended" in text
-        assert text.index("Prepended") < text.index("Initial body")
-        assert text.index("Initial body") < text.index("Appended")
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "lifecycle.md"})
+        assert "active" in data["content"]
+        assert "high" in data["content"]
+        assert "Prepended" in data["content"]
+        assert "Initial body" in data["content"]
+        assert "Appended" in data["content"]
+        assert data["content"].index("Prepended") < data["content"].index("Initial body")
+        assert data["content"].index("Initial body") < data["content"].index("Appended")
 
-        text = await _mcp_call(mcp_rw_url, "delete_note", {
+        data = await _mcp_call(mcp_rw_url, "delete_note", {
             "path": "lifecycle.md",
             "permanent": True,
         })
-        assert "permanently" in text.lower()
+        assert data["kind"] == "deleted"
 
-        text = await _mcp_call(mcp_rw_url, "get_note", {"path": "lifecycle.md"})
-        assert "not found" in text.lower()
-
+        data = await _mcp_call(mcp_rw_url, "get_note", {"path": "lifecycle.md"})
+        assert data["code"] == "NOT_FOUND"
 
 
 @pytest.mark.parametrize("fixture", ["mcp_url", "mcp_rw_url"])
@@ -631,14 +645,15 @@ async def test_paged_read_and_lookup_on_writable_mount(mcp_rw_url):
     raw = "Line 🐾\n" * 3000 + "last needle\n"
     await _mcp_call(mcp_rw_url, "create_note", {"path": "Paged", "content": raw})
     first = await _mcp_result(mcp_rw_url, "get_note", {"path": "Paged"})
-    assert first.meta["some-vault-some-mcp/format"] == "note_page"
+    assert not first.is_error and first.structured_content is None and len(first.content) == 1
     page = json.loads(first.content[0].text)
+    assert page["kind"] == "note_page"
     parts = [page["content"]]
     while page["next_cursor"]:
-        page = json.loads(await _mcp_call(mcp_rw_url, "get_note", {
+        page = await _mcp_call(mcp_rw_url, "get_note", {
             "path": page["resolved_path"], "cursor": page["next_cursor"],
-        }))
+        })
         parts.append(page["content"])
     assert "".join(parts) == raw
-    result = json.loads(await _mcp_call(mcp_rw_url, "find_in_note", {"path": "Paged", "query": "needle"}))
+    result = await _mcp_call(mcp_rw_url, "find_in_note", {"path": "Paged", "query": "needle"})
     assert result["matches"][0]["line"] == 3001

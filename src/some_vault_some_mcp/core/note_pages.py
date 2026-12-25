@@ -192,7 +192,7 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
         result.update(range=dict(start_byte=pos, end_byte=stop), content=raw[pos:stop].decode(),
                       continued_line_end=within_line(stop),
                       next_cursor=cursor_for(stop) if stop < end else None)
-        return wire_size(json_text(result), kind if mode != "section" else None, uri) <= budget
+        return wire_size(json_text(result), kind if uri else None, uri) <= budget
 
     if end - pos <= budget:
         while not fill(end):
@@ -210,8 +210,7 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
         # A cursor must also make progress in the tool on the next call.
         worst = dict(result, range=dict(start_byte=end, end_byte=end), content="\x01",
                      continued_line_start=False, continued_line_end=False, next_cursor=cursor_for(end))
-        marker = kind if mode != "section" else None
-        if max(wire_size(json_text(worst), marker, target) for target in (uri, None)) <= budget:
+        if max(wire_size(json_text(worst), kind if target else None, target) for target in (uri, None)) <= budget:
             break
         if len(result.get("read_tools", [])) <= minimum:
             raise _budget_error()

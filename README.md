@@ -265,7 +265,7 @@ Use `tags: [private]` in YAML frontmatter or `#private` in prose. Names are case
 
 A hidden note disappears from discovery, graph resolution, daily notes and search. Even blind append is refused. Readable text stays intact, so links and copied details in readable notes can still reveal information. Automatic link maintenance can rewrite targets in hidden notes. Agents cannot add, remove or change protected classifications, even if they can read the note. Make those changes outside MCP. When splitting an authorized note, the hub and every child inherit all its protected tags in frontmatter as needed.
 
-Single-vault clients keep their tool arguments and note and search formats. Enabling exclusions switches listings, graph results and write receipts to bounded JSON. Index status shows readiness only. The first indexed launch may rebuild an older index before ranked search becomes available.
+With tag exclusions, index status shows readiness only. The first indexed launch may rebuild an older index before ranked search becomes available.
 
 **The index and embedding provider can receive private note contents.** Choose a provider trusted with the whole vault. Keep the index outside the vault and restrict direct access to files, backups, credentials and other servers. Before changing protection, finish recovery with clients disconnected and check earlier split outputs individually. New exclusions do not retroactively propagate tags to siblings. Stop affected clients before rolling back to a server without tag filtering.
 
@@ -326,6 +326,14 @@ To use Ollama instead: `docker run ... -e EMBEDDING_PROVIDER=ollama -e OLLAMA_UR
 
 ## Tools
 
+### Tool responses and migration
+
+**Breaking change for single-vault clients.** Both modes return one JSON object as MCP text. Parse `content[0].text` once. Check `isError` and handle tool errors by `code`. Note text that looks like JSON is still literal Markdown inside `content`.
+
+- With `VAULT_PATH`, keep your existing arguments. The result label `"vault":"local"` identifies this server’s vault. Omit the `vault` argument.
+- With `VAULT_CONFIG`, use the returned vault ID for follow-up calls. Only shared servers expose `list_vaults` and accept a `vault` argument. Cross-vault searches identify the vault on each hit.
+- Replace text parsing with `hits` for searches, `content` for note pages, and the named arrays on listings, such as `notes` or `tags`. Handle write receipts directly, for example `kind: "created"`, `appended: true` or `moved: true`. Check for warnings after a move.
+
 ### Search
 
 #### `search`
@@ -341,23 +349,23 @@ Find notes by text, meaning, or exact string.
 | `folder` | string | `null` | Pre-filter by folder path prefix |
 | `case_sensitive` | bool | `false` | Exact mode only - match case |
 
-Legacy search reports `Truncated: true` when results are clipped. Narrow the query or folder. Exact mode shows at most 20 matching lines per file. Use `find_in_note` for more matches in one note. Ranked results require a discoverable live path and matching content hash.
+Search returns `hits`, `partial`, `unavailable` and `truncated`. Each hit includes `vault` and `path`. Ranked hits include `score` and `snippet`, plus fields such as `title` and `heading` when space permits. Exact hits include `matching_lines` and up to 20 previews in `matches`. Narrow a truncated search or use `find_in_note` for more matches in one note.
 
-When available, a `Locator` line carries JSON. Call `get_note` with `path`, `expected_revision` set to `source_revision` and `start_byte` set to `match_start_byte` for exact hits or `source_start_byte` for indexed passages. The corresponding end offset is exclusive. A normalized snippet can differ from the original text. For line context, use `page_start_byte` when present. If the server cannot verify some indexed matches, it flags the search as partial. Retry after reindexing or use exact search.
+Byte locators appear on ranked hits and on individual exact matches when available. Call `get_note` with the hit’s `path`, `expected_revision` set to `source_revision` and `start_byte` set to `match_start_byte` for exact matches or `source_start_byte` for ranked passages. End offsets are exclusive. For line context, use `page_start_byte` when present. A normalized snippet can differ from the original text. If indexed matches could not be verified, retry after reindexing or use exact search.
 
-Shared search returns JSON with `hits`, `partial`, `unavailable` and `truncated`. Each hit identifies its vault and path. Use those fields with any revision and byte locator in a follow-up `get_note` call. A wildcard exact search orders notes by total matching lines and includes up to 20 previews per note. A wildcard ranked search omits exact-only vaults from ranking and reports them with reason `disabled`.
+In shared mode, a wildcard exact search orders notes by total matching lines. A wildcard ranked search omits exact-only vaults from ranking and reports them with reason `disabled`.
 
 ### Read
 
 #### `get_note`
 
-Read a single note with parsed frontmatter and tags.
+Read exact Markdown, including any frontmatter, as a `note_page`.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `path` | string | (required) | Vault-relative path to the note. Extension-agnostic — `todo` and `todo.md` both resolve to `todo.md`. A literal path wins. A bare name can also match a unique basename anywhere in the vault. A supplied folder must match. |
 
-Fitting literal reads retain the original display text. Large reads and basename or case fallbacks return a `note_page` with the exact `resolved_path`. To request the raw file from the beginning, even for short notes, pass `max_bytes` between 512 and the server limit. A smaller budget applies to the whole reply. If it cannot hold a character and the required fields, increase it. No request bypasses the source ceiling.
+Every page includes the exact `resolved_path`. To reduce the response budget, pass `max_bytes` between 512 and the server limit. The budget applies to the whole reply. If it cannot hold a character and the required fields, increase it. No request bypasses the source ceiling.
 
 ```json
 {"path":"Projects/Website.md","max_bytes":4096}
@@ -371,7 +379,6 @@ For the next page, copy the returned `resolved_path` and `next_cursor`.
 
 - Concatenate `content` in order until `next_cursor` is null. Pages preserve the BOM, frontmatter, line endings and UTF-8 text. `range` is a half-open byte interval. `continued_line_start` and `continued_line_end` identify partial lines.
 - For a direct seek, supply `start_byte` and `expected_revision` on the exact resolved path. A lookup hit gives you `match_range.start_byte` and `revision`. Keep cursors separate from seeks. On `STALE_REVISION` start again.
-- Mixed-format tools mark generated JSON in result `_meta["some-vault-some-mcp/format"]` as `note_page` or `error`. A resource places this marker on its content item. Unmarked text is literal even when it looks like page JSON. Clients that discard metadata should request raw pages explicitly.
 - `read_tools` lists available continuations or lookup helpers after overrides, as space permits. `source_bytes` gives the total raw length. An error includes `code` and `message`.
 
 #### `get_note_outline` and `get_note_section`
@@ -382,7 +389,7 @@ Use the outline’s `resolved_path`, `section_id` and `revision` as the path, ID
 
 #### `list_notes`
 
-Enumerate vault notes with optional metadata filters. Index-backed fields (tags, projects, status, area) query LanceDB when available. Frontmatter property filtering scans files directly.
+Enumerate vault notes with optional metadata filters. Unfiltered single-vault servers use LanceDB for tags, projects, status and area when available. Shared servers and servers with tag exclusions check visible notes directly. Frontmatter property filtering scans files directly.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
@@ -474,7 +481,7 @@ Use pagination for reading. A physical split changes the vault and is always exp
 
 In v2, both split tools place children beside the source note. Remove `destination_folder` from client calls and regenerate any unapplied plans created by v1. Move children separately after splitting if needed.
 
-1. Call `plan_note_split(path, max_bytes=32768)`. This makes no writes. The size is a target. The planner keeps lists, quotes, fences and other indivisible blocks together. Review the hub preview, generated fields, paths, references and blockers. Repeat the settings with `cursor` until `next_cursor` is null.
+1. Call `plan_note_split(path, max_bytes=32768)`. This makes no writes. The size is a target. The planner keeps lists, quotes, fences and other indivisible blocks together. Review the hub preview, generated fields, child filenames (`children[].filename`), references and blockers. Repeat the settings with `cursor` until `next_cursor` is null.
 2. In legacy mode, enable apply with both `VAULT_ENABLE_NOTE_SPLIT_APPLY=true` and `VAULT_NOTE_SPLIT_GRAMMAR=basic-v1`, then restart. Shared mode requires the `splitting` feature, authorization for every change and equivalent source and child permissions for each identity. Recheck the plan, then call `apply_note_split` with the identical path and settings, `plan_id` and the plan’s `revision` as `expected_revision`. Replan on `STALE_PLAN`. The source becomes a hub linking to the children. The hub keeps the original frontmatter. Children may copy tags, projects, status and area.
 3. Save `split_id`. If a reply is lost, `get_note_split_status()` lists pending IDs and states. Pass `split_id` for the state, `source_path`, `child_count` and recovery advice. A damaged journal may lack verified source and child information. Use the plan for individual child names. Normal startup attempts recovery before serving even if apply was disabled.
 4. `undo_note_split(split_id)` requires the unchanged published files and a safe scan of remaining links. `finalize_note_split(split_id)` permanently removes retained private copies and ends undo eligibility. Undo and finalize remain available after disabling apply. The hub and children share hard links with the journal until cleanup, which blocks targeted edits and previews. A replacement such as append can detach a file and prevent undo.
@@ -571,7 +578,7 @@ Delete a note. By default the server moves it to `.trash` and uses a unique name
 
 #### `get_daily_note`
 
-Read today's or a specific date's daily note using Obsidian's folder and date format. Large reads return a `note_page` with the resolved date and path. Repeat with `cursor` for the next page. Use `get_note` on the resolved path for direct seeks.
+Read today's or a specific date's daily note using Obsidian's folder and date format. Each read returns a `note_page` with the resolved date and path. Repeat with `cursor` for the next page. Use `get_note` on the resolved path for direct seeks.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
@@ -657,15 +664,13 @@ List all .canvas files in the vault.
 
 #### `read_canvas`
 
-Read a summary, or supply one ID to get a JSON object under `node` or `edge` with full text, styles and custom fields.
-If the response contains `next_cursor`, repeat with the same arguments and that cursor until it is null.
-Join the `text` fields without separators before parsing detail JSON. Restart if the report changes.
+Read the full `canvas` object, or supply one ID to get a `node` or `edge` with full text, styles and custom fields. For paged responses, repeat the same arguments with `cursor=next_cursor` until it is null. Join the `text` fields without separators and parse the resulting JSON. Restart if the report changes.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `path` | string | (required) | Vault-relative path to .canvas file |
-| `node_id` | string | omitted | Node ID from the summary |
-| `edge_id` | string | omitted | Edge ID from the summary |
+| `node_id` | string | omitted | Node ID from the canvas |
+| `edge_id` | string | omitted | Edge ID from the canvas |
 | `cursor` | string | omitted | Continuation from the previous page |
 
 #### `create_canvas`
@@ -767,8 +772,7 @@ Remove edges from a canvas by ID.
 
 #### `vault_index_status`
 
-Check search index health and statistics, including rebuild progress, degraded
-fallback serving, pending changes, and the last rebuild error. No arguments.
+Check search readiness in `search`. When available, diagnostics also include `files`, `chunks`, `pending` and `degraded`. No arguments.
 
 #### `vault_reindex`
 
@@ -786,6 +790,8 @@ when the path is omitted.
 - `obsidian://daily` - today's daily note
 
 Shared mode also exposes vault-qualified forms such as `obsidian://vault/work/note/Research%2FPlan.md`, `obsidian://vault/work/tags` and `obsidian://vault/work/daily`. Use the same vault for a continuation.
+
+Single-vault note and daily resources still return literal body text when it fits. Their generated pages and errors carry `_meta["some-vault-some-mcp/format"]` on the resource content item. Tool calls always use JSON.
 
 Large resources return the first page. Continue through the first tool in `read_tools` with the returned cursor. A whole-note continuation also requires `resolved_path` as `path`.
 

@@ -21,10 +21,14 @@ class View:
         self.legacy = self.policy is None
         self.excluded_tags = (self.config.excluded_tags if self.legacy else
                               self.policy.exclusions(self.identity, self.vault))
+        self.unfiltered_local = self.legacy and not self.excluded_tags
+        if self.unfiltered_local:
+            from .core.storage_identity import root_witness
+            self.binding = root_witness(self.root) or self.activation
         self.names = {k: v for k, v in names.items() if self.permits(k)}
         self.budget = self.config.max_read_response_bytes
         self.limits = NoteLimits(self.budget, self.config.max_source_bytes)
-        self.overhead = 0 if self.legacy else wire_size(json_text({"vault": self.vault})) - wire_size("{}") + 1
+        self.overhead = wire_size(json_text({"vault": self.vault})) - wire_size("{}") + 1
 
     @property
     def gate(self):
@@ -57,7 +61,7 @@ class View:
     def actions(self, rel, *, strict_read=False):
         from .shared_policy import ACTIONS
         if rel != "/":
-            logical_path(rel)
+            logical_path(rel, local=self.unfiltered_local)
         grants = ACTIONS if self.legacy else self.policy.actions(self.identity, self.vault, rel)
         if grants and self.excluded_tags and rel.lower().endswith(".md"):
             try:
@@ -143,7 +147,10 @@ class View:
                 yield rel
 
     def resolve(self, path, *, fallback=True):
-        candidate = ensure_md_extension(logical_path(path))
+        if self.unfiltered_local and fallback:
+            from .core.note_source import resolve_read_path
+            return resolve_read_path(self.root, path)
+        candidate = ensure_md_extension(logical_path(path, local=self.unfiltered_local))
         if self.visible(candidate):
             try:
                 return self.path(candidate, managed=True).relative_to(self.root).as_posix()
@@ -156,7 +163,7 @@ class View:
         raise ValueError("NOT_FOUND")
 
     def attachment(self, raw):
-        logical_path(raw)
+        logical_path(raw, local=self.unfiltered_local)
         if "discover" in self.actions(raw):
             try:
                 return self.path(raw, managed=True).relative_to(self.root).as_posix()
@@ -170,7 +177,7 @@ class View:
     def snapshot(self, rel):
         from .core.note_source import read_snapshot
         self.require(rel, "read")
-        self.path(rel, managed=True)
+        checked_path(self.config, rel, managed=True, read_alias=True)
         try:
             note = read_snapshot(self.root, rel, limits=self.limits)
         except EditError:
@@ -181,9 +188,14 @@ class View:
         return note
 
     def read_for_write(self, rel):
+        if self.unfiltered_local and self.path(rel, managed=True).stat().st_size > self.config.max_source_bytes:
+            raise EditError("LIMIT_EXCEEDED", "Note exceeds the source limit.")
         raw = read_bytes(self.config, rel)
         self.check_visible(rel, raw)
-        raw.decode()
+        try:
+            raw.decode()
+        except UnicodeDecodeError:
+            raise EditError("INVALID_UTF8", "Note contains invalid UTF-8.") from None
         return raw
 
     def check_change(self, rel, before, after):

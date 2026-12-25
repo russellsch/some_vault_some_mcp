@@ -26,14 +26,19 @@ def settings(tmp_path):
 
 async def _search(client, mode, query="needle", budget=12288, **kwargs):
     result = await client.call_tool_mcp("search", dict(mode=mode, query=query, **kwargs))
-    assert not result.is_error and result.structured_content is None
+    assert result.structured_content is None
     assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= budget
-    return result.content[0].text
+    data = json.loads(result.content[0].text)
+    assert result.is_error == (data.get("kind") == "error")
+    if "hits" in data:
+        assert data["vault"] == "local" and data["unavailable"] == []
+        assert all(hit["vault"] == "local" for hit in data["hits"])
+    return data
 
 
-def _locators(text):
-    return [json.loads(line.split("Locator: ", 1)[1]) for line in text.splitlines()
-            if line.startswith("   Locator: ")]
+def _locators(data):
+    return [dict(loc, path=hit["path"]) for hit in data["hits"]
+            for loc in hit.get("matches", [hit]) if "source_revision" in loc]
 
 
 async def _open(client, loc, kind):
@@ -57,26 +62,26 @@ async def test_exact_unicode_caps_and_long_line(settings):
     note = vault / "note.md"
     note.write_bytes("  Straße\r\nİHIT\r\n".encode())
     async with Client(build_server(config, None, IndexGate())) as client:
-        text = await _search(client, "exact", "hit", 1024)
-        loc, = _locators(text)
+        data = await _search(client, "exact", "hit", 1024)
+        loc, = _locators(data)
         assert loc["match_start_byte"] == 13
         assert await _open(client, loc, "match") == b"HIT"
         assert not _locators(await _search(client, "exact", "strasse", 1024))
         lookup = await client.call_tool_mcp("find_in_note", {"path": "note.md", "query": "strasse"})
         assert json.loads(lookup.content[0].text)["matches"]
         note.write_bytes(b"x" * 400_000 + b"needle")
-        text = await _search(client, "exact", budget=1024)
-        assert "needle" in text and "Truncated: true" in text
-        loc, = _locators(text)
+        data = await _search(client, "exact", budget=1024)
+        assert "needle" in data["hits"][0]["matches"][0]["content"] and data["truncated"]
+        loc, = _locators(data)
         assert loc["match_start_byte"] == 400_000 and loc["page_start_byte"] == 0
         assert await _open(client, loc, "match") == b"needle"
         note.write_bytes(b"needle\n" * 21)
-        text = await _search(client, "exact", budget=1024)
-        assert "Truncated: true" in text and "find_in_note" in text
+        data = await _search(client, "exact", budget=1024)
+        assert data["truncated"] and data["hits"][0]["matching_lines"] == 21
         (vault / "b.md").write_bytes(b"needle")
         note.write_bytes(b"needle")
-        text = await _search(client, "exact", top_k=1, budget=1024)
-        assert "Truncated: true" in text and "folder" in text
+        data = await _search(client, "exact", top_k=1, budget=1024)
+        assert data["truncated"] and len(data["hits"]) == 1
 
 
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])
@@ -92,18 +97,18 @@ async def test_live_ranked_anchors_and_reused_database(settings, tmp_path, mode)
     indexer.full_index(str(vault), config.db_path, provider)
     config.max_read_response_bytes = 4096
     async with Client(build_server(config, provider)) as client:
-        text = await _search(client, mode, budget=4096)
-        anchors = _locators(text)
+        data = await _search(client, mode, budget=4096)
+        anchors = _locators(data)
         assert len(anchors) >= 3
         assert {loc["section_id"] for loc in anchors} == {"s-0001", "s-0002"}
         for loc in anchors:
             assert await _open(client, loc, "source") == raw[loc["source_start_byte"]:loc["source_end_byte"]]
         assert min(loc["source_start_byte"] for loc in anchors) == raw.index(b"needle")
         configure_excluded_dirs(["notes"])
-        assert "No results" in await _search(client, mode)
+        assert (await _search(client, mode))["hits"] == []
         configure_excluded_dirs([])
         note.write_bytes(b"new needle")
-        assert "No results" in await _search(client, mode)
+        assert (await _search(client, mode))["hits"] == []
         indexer.incremental_index(str(vault), config.db_path, provider, single_file="notes/live.md")
         updated, = _locators(await _search(client, mode))
         assert await _open(client, updated, "source") == b"new needle"
@@ -115,7 +120,7 @@ async def test_live_ranked_anchors_and_reused_database(settings, tmp_path, mode)
     (other / "notes/live.md").write_bytes(b"other")
     config.vault_path = str(other)
     async with Client(build_server(config, provider)) as client:
-        assert "No results" in await _search(client, mode)
+        assert (await _search(client, mode))["hits"] == []
 
 
 async def test_legacy_active_during_failed_migration_and_previous_fallback(settings, monkeypatch):
@@ -140,8 +145,8 @@ async def test_legacy_active_during_failed_migration_and_previous_fallback(setti
 
     async def check(client):
         for mode in ("semantic", "hybrid"):
-            text = await _search(client, mode)
-            assert "needle in old schema" in text and not _locators(text)
+            data = await _search(client, mode)
+            assert "needle in old schema" in data["hits"][0]["snippet"] and not _locators(data)
 
     async with Client(build_server(config, provider, gate)) as client:
         with monkeypatch.context() as patch:
@@ -151,7 +156,7 @@ async def test_legacy_active_during_failed_migration_and_previous_fallback(setti
                 assert await asyncio.to_thread(entered.wait, 10)
                 await check(client)
                 result = await client.call_tool_mcp("vault_reindex", {})
-                assert "already being built" in result.content[0].text
+                assert json.loads(result.content[0].text)["code"] == "INDEX_BUSY"
             finally:
                 resume.set()
                 with pytest.raises(RuntimeError, match="injected"):
@@ -163,7 +168,7 @@ async def test_legacy_active_during_failed_migration_and_previous_fallback(setti
         await check(client)
         note.write_bytes(b"changed")
         for mode in ("semantic", "hybrid"):
-            assert "No results" in await _search(client, mode)
+            assert (await _search(client, mode))["hits"] == []
 
 
 async def test_missing_or_changed_identity_requires_fresh_vectors(settings, monkeypatch):
@@ -183,8 +188,8 @@ async def test_missing_or_changed_identity_requires_fresh_vectors(settings, monk
             patch.setattr(provider, "embed_query", lambda *_: pytest.fail("incompatible vectors"))
             async with Client(build_server(config, provider)) as client:
                 for mode in ("semantic", "hybrid"):
-                    assert "compatible" in await _search(client, mode)
-                assert "live.md" in await _search(client, "exact")
+                    assert (await _search(client, mode))["code"] == "SEARCH_UNAVAILABLE"
+                assert (await _search(client, "exact"))["hits"][0]["path"] == "live.md"
         result = indexer.incremental_index(str(vault), db, provider, single_file="unrelated.md")
         assert result["files_indexed"] == 1
         assert indexer.has_compatible_index(db, provider)
@@ -240,11 +245,12 @@ async def test_minimum_budget_disabled_advice_and_line_cap(settings):
     indexer.full_index(str(vault), config.db_path, provider)
     async with Client(build_server(config, provider)) as client:
         for mode in ("exact", "semantic", "hybrid"):
-            text = await _search(client, mode, budget=512)
-            assert "Truncated: true" in text and "sample.md" in text
-            assert not _locators(text) and "find_in_note" not in text and "get_note" not in text
+            data = await _search(client, mode, budget=512)
+            assert data["truncated"] and data["hits"][0]["path"] == "sample.md"
+            assert not _locators(data) and "find_in_note" not in str(data) and "get_note" not in str(data)
             if mode == "exact":
-                assert "Line 2: needle" in text or "\\needle" in text
+                match = data["hits"][0]["matches"][0]
+                assert match["line"] == 2 and "needle" in match["content"]
         for invalid in (0, -1, 101):
             result = await client.call_tool_mcp("search", dict(query="needle", mode="exact", top_k=invalid))
             assert result.is_error and "top_k" in result.content[0].text
@@ -253,9 +259,9 @@ async def test_minimum_budget_disabled_advice_and_line_cap(settings):
     config.disabled_tools.clear()
     note.write_bytes(b"needle\n" * 21)
     async with Client(build_server(config, provider)) as client:
-        text = await _search(client, "exact")
-        assert len(_locators(text)) == 20
-        assert "Truncated: true" in text and "find_in_note" in text
+        data = await _search(client, "exact")
+        assert len(_locators(data)) == 20
+        assert data["truncated"] and data["hits"][0]["matching_lines"] == 21
 
 
 def test_embedding_configuration_does_not_copy_credentials(monkeypatch):
@@ -307,25 +313,25 @@ async def test_partial_exact_search_warns_without_disclosing_rejected_paths(sett
         for hit in (False, True):
             if hit:
                 (vault / "ok.md").write_text("needle")
-            text = await _search(client, "exact", budget=512)
-            assert "Partial search" in text and "No results found" not in text
-            assert "oversize.md" not in text and "invalid.md" not in text
-            assert ("ok.md" in text) == hit
+            data = await _search(client, "exact", budget=512)
+            assert data["partial"]
+            assert "oversize.md" not in str(data) and "invalid.md" not in str(data)
+            assert [row["path"] for row in data["hits"]] == (["ok.md"] if hit else [])
 
 
 @pytest.mark.parametrize(("mode", "budget"), [("legacy", 512), ("auto", 632)])
 async def test_small_budget_prioritizes_hit_and_omits_unusable_line_locator(settings, mode, budget):
     vault, config = settings
     config.max_read_response_bytes = budget
-    note = vault / "test.md"
+    note = vault / "long-line-navigation-test.md"
     async with Client(build_server(config, None, IndexGate()), mode=mode) as client:
         query = "😃" * 64
         note.write_text(query + "word", encoding="utf8")
-        text = await _search(client, "exact", query, budget)
-        assert "test.md" in text and "😃" in text
+        data = await _search(client, "exact", query, budget)
+        assert data["hits"][0]["path"] == "long-line-navigation-test.md" and "😃" in data["hits"][0]["matches"][0]["content"]
         note.write_bytes(b"x" * 400_000 + b"needle")
         loc, = _locators(await _search(client, "exact", budget=budget))
-        assert "page_start_byte" not in loc
+        assert loc.get("page_start_byte") is None
         assert await _open(client, loc, "match") == b"needle"
 
 
@@ -343,10 +349,11 @@ async def test_ranked_search_warns_when_stale_candidates_hide_live_results(setti
         (vault / row.file_path).unlink()
     async with Client(build_server(config, provider)) as client:
         for mode in ("semantic", "hybrid"):
-            text = await _search(client, mode, top_k=1, budget=512)
-            assert "Partial search" in text and "No results found" not in text
-            assert all(row.file_path not in text for row in ranked[:4])
-            assert ranked[-1].file_path in await _search(client, mode, top_k=2, budget=512)
+            data = await _search(client, mode, top_k=1, budget=512)
+            assert data["partial"]
+            assert all(row.file_path not in str(data) for row in ranked[:4])
+            data = await _search(client, mode, top_k=2, budget=512)
+            assert data["hits"][0]["path"] == ranked[-1].file_path
 
 
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])
@@ -364,4 +371,4 @@ async def test_index_identity_changes_during_query(settings, monkeypatch, mode):
 
     monkeypatch.setattr(provider, "embed_query", publish_during_query)
     async with Client(build_server(config, provider)) as client:
-        assert "No compatible search index" in await _search(client, mode)
+        assert (await _search(client, mode))["code"] == "SEARCH_UNAVAILABLE"

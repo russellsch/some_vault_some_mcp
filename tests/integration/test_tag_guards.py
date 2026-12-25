@@ -105,9 +105,9 @@ def test_filtered_index_uses_the_validated_location(tmp_path, monkeypatch):
     config = VaultMcpConfig(vault_path=str(root), db_path="~/index", excluded_tags=PRIVATE)
     mcp = server.build_server(config, None)
     try:
-        assert mcp._filtered_runtime.config.db_path == str(home.resolve() / "index")
+        assert mcp._local_runtime.config.db_path == str(home.resolve() / "index")
     finally:
-        mcp._filtered_runtime.close()
+        mcp._local_runtime.close()
     monkeypatch.setattr(embeddings, "get_provider", Provider)
     monkeypatch.setattr(watcher, "start_watcher", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "_run_legacy_transport", lambda *a: None)
@@ -205,7 +205,7 @@ async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch, final_r
 
 
 @pytest.mark.asyncio
-async def test_filtered_canvas_read_defaults_to_summary(tmp_path):
+async def test_filtered_canvas_read_returns_full_canvas(tmp_path):
     root = tmp_path / "vault"
     root.mkdir()
     detail = "a" * 100 + "tail"
@@ -214,8 +214,7 @@ async def test_filtered_canvas_read_defaults_to_summary(tmp_path):
     async with legacy(root) as client:
         result = await client.call_tool_mcp("read_canvas", {"path": "Board"})
         assert not result.is_error
-        summary = result.content[0].text
-        assert "Nodes: 1 | Edges: 0" in summary and "tail" not in summary
+        assert json.loads(result.content[0].text)["canvas"]["nodes"] == [node]
         assert (await call(client, "read_canvas", path="Board", node_id="n"))["node"]["text"] == detail
 
 

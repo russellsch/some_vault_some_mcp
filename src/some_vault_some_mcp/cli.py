@@ -272,7 +272,7 @@ def _run_legacy_transport(config, mcp):
     try:
         _run_transport(config, mcp)
     finally:
-        if runtime := getattr(mcp, "_filtered_runtime", None):
+        if runtime := getattr(mcp, "_local_runtime", None):
             runtime.close()
 
 

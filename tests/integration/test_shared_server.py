@@ -10,6 +10,7 @@ import yaml
 from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
+from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import RootLock, Service
 from some_vault_some_mcp.shared_server import build_shared_server
@@ -61,6 +62,67 @@ async def call(client, name, **args):
     result = await client.call_tool_mcp(name, args)
     assert not result.is_error, result.content
     return json.loads(result.content[0].text)
+
+
+@pytest.mark.asyncio
+async def test_same_tool_payloads_for_single_filtered_and_shared_vaults(setup):
+    work, _, data, start = setup
+    data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
+    local, filtered = work.parent / "local", work.parent / "filtered"
+    local.mkdir()
+    filtered.mkdir()
+    path = "Parity/Example.md"
+    with start() as service:
+        async with (
+            Client(build_server(VaultMcpConfig(vault_path=str(local)), None)) as single,
+            Client(build_server(VaultMcpConfig(vault_path=str(filtered), db_path=str(work.parent / "index"),
+                                                excluded_tags=frozenset({"private"})),
+                                None)) as private,
+            Client(build_shared_server(service, "user")) as shared,
+        ):
+            for name, args in [
+                ("create_note", dict(path=path, content='{"kind":"error","text":"parityneedle"}')),
+                ("get_note", dict(path=path)),
+                ("find_in_note", dict(path=path, query="parityneedle")),
+                ("list_notes", dict(folder="Parity")),
+                ("search", dict(query="parityneedle", mode="exact")),
+                ("append_to_note", dict(path=path, content="more")),
+                ("move_note", dict(old_path=path, new_path="Parity/Renamed.md")),
+                ("delete_note", dict(path="Parity/Renamed.md")),
+                ("create_canvas", dict(path="Parity/Board.canvas")),
+                ("read_canvas", dict(path="Parity/Board.canvas")),
+            ]:
+                payloads = []
+                for client, vault in ((single, "local"), (private, "local"), (shared, "work")):
+                    payload = await call(client, name, **args)
+                    assert payload.pop("vault") == vault
+                    if name == "search":
+                        hit, = payload["hits"]
+                        assert hit.pop("vault") == vault
+                    payloads.append(payload)
+                assert payloads[0] == payloads[1] == payloads[2], name
+
+
+@pytest.mark.asyncio
+async def test_single_vault_checks_blocked_suffix_before_adding_extension(tmp_path):
+    config = VaultMcpConfig(vault_path=str(tmp_path), blocked_path_suffixes=[".bak"],
+                            blocked_suffix_message="Choose another name.")
+    async with Client(build_server(config, None)) as client:
+        for name, args in [("create_note", {"content": "note"}), ("create_canvas", {})]:
+            result = await client.call_tool_mcp(name, dict(path="hidden.bak", **args))
+            assert result.is_error and json.loads(result.content[0].text)["message"] == "Choose another name."
+    assert not list(tmp_path.glob("hidden*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [b"invalid UTF-8 \xff", b"long" * 50])
+async def test_unfiltered_trash_does_not_require_a_readable_note(tmp_path, raw):
+    note = tmp_path / "broken.md"
+    note.write_bytes(raw)
+    config = VaultMcpConfig(vault_path=str(tmp_path), max_source_bytes=32)
+    async with Client(build_server(config, None)) as client:
+        assert (await call(client, "delete_note", path=note.name))["kind"] == "deleted"
+    assert not note.exists() and (tmp_path / ".trash" / note.name).read_bytes() == raw
 
 
 @pytest.mark.asyncio
@@ -765,6 +827,7 @@ async def test_native_crash_recovery(setup):
     child = """
 import asyncio, os, sys
 from some_vault_some_mcp.core.split_storage import Storage
+from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import Service
 from some_vault_some_mcp.shared_server import Gateway

@@ -10,13 +10,14 @@ import re
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from itertools import islice
 
 from .core.filters import escape_string, split_tokens
 from .core.frontmatter import extract_all_tags
 from .core.indexer import _scan_vault_complete, scoring_vector, shared_generation_reader, under_uncertain
-from .core.note_source import EditError, NoteLimits, Snapshot, body_offset, fits, json_text
+from .core.note_source import EditError, NoteLimits, Snapshot, body_offset, fits, json_text, response_overhead
 from .tools.search import _BOOST_FACTOR, _KW_WEIGHT, _SEMANTIC_WEIGHT, _locator, _original_span
 
 
@@ -71,6 +72,8 @@ async def _in_vault(ctx, cancelled, function, *args):
                 raise _Unavailable("offline")
         if not ctx.available:
             raise _Unavailable("offline")
+        # Locator checks must reserve the vault field added to get_note pages.
+        response_overhead.set(getattr(ctx, "overhead", 0))
         result = function(ctx, cancelled, *args)
         if not ctx.available:
             raise _Unavailable("offline")
@@ -82,7 +85,7 @@ async def _in_vault(ctx, cancelled, function, *args):
             raise _Unavailable("offline")
         if worker is None:
             worker = _workers[key] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault-search")
-        future = asyncio.get_running_loop().run_in_executor(worker, run)
+        future = asyncio.get_running_loop().run_in_executor(worker, copy_context().run, run)
 
     return await future
 
@@ -109,6 +112,11 @@ class _Filters:
         return self._inside(prefix, self.folder) and ctx.may_read_prefix(prefix)
 
     def inventory(self, ctx, cancelled):
+        if getattr(ctx, "unfiltered_local", False):
+            from .core.paths import walk_vault
+            # The local walker also admits safe file aliases and literal POSIX backslashes.
+            paths = [path for path in walk_vault(ctx.root) if ctx.listed(path) and self.file(ctx, path)]
+            return paths, set(), set()
         try:
             scan = _scan_vault_complete(
                 ctx.config.vault_path, excluded_dirs=ctx.config.excluded_dirs,
@@ -128,7 +136,7 @@ class _Filters:
 
     def live(self, ctx, path):
         try:
-            raw = ctx.read(path)
+            raw = ctx.snapshot(path).raw if getattr(ctx, "unfiltered_local", False) else ctx.read(path)
         except ValueError:
             return None
         text = raw.decode()
@@ -220,7 +228,7 @@ def _exact_vault(ctx, cancelled, filters, needle, sensitive, wildcard, top_k):
         _check_cancelled(cancelled)
         try:
             note = filters.live(ctx, path)
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError, EditError):
             skipped.add(path)
             continue
         if note is not None and (hit := _exact_hit(ctx, path, *note, needle, sensitive, cancelled)):
@@ -294,7 +302,8 @@ def _prepare(ctx, cancelled, ranked, folder, tags):
     if not reason and folder:
         from .shared_storage import canonical_relative
         try:
-            folder = canonical_relative(ctx.config.vault_path, folder, prospective=True)
+            folder = canonical_relative(ctx.config.vault_path, folder, prospective=True,
+                                        literal_backslash=getattr(ctx, "unfiltered_local", False))
         except (OSError, ValueError):
             return "unreadable", None
     return reason, None if reason else _Filters(folder, tags)
@@ -401,11 +410,13 @@ def _qualify_hits(ctx, cancelled, hits, exact):
         path, digest = hit["path"], hit.pop("_digest")
         if snapshot is None or path != snapshot.path:
             try:
-                raw = ctx.read(path)
-            except (OSError, ValueError) as exc:
+                if getattr(ctx, "unfiltered_local", False):
+                    snapshot = ctx.snapshot(path)
+                else:
+                    raw = ctx.read(path)
+                    snapshot = _snapshot(ctx, path, raw, hashlib.sha256(raw).hexdigest())
+            except (OSError, ValueError, EditError) as exc:
                 raise _Changed from exc
-            live_digest = hashlib.sha256(raw).hexdigest()
-            snapshot = _snapshot(ctx, path, raw, live_digest)
         if snapshot.revision != "sha256:" + digest:
             raise _Changed
         targets = hit["matches"] if exact else [hit]
@@ -509,8 +520,35 @@ async def _ranked(contexts, filters, cancelled, args, best, unavailable):
     return any(state.partial for state in first_passes.values())
 
 
-async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = False,
-                 legacy_text: bool = False) -> dict | str:
+async def _single_index(ctx, cancelled, args):
+    # Unfiltered VAULT_PATH indexes predate shared coverage and can serve older generations.
+    from .core.indexer import _read_manifest
+    from .tools.search import EmbeddingError, _ranked as rank_single
+
+    limit = args["top_k"]
+
+    def rank(ctx, cancelled):
+        if (ctx.provider is None or not ctx.config.db_path
+                or not ctx.gate.is_ready and _read_manifest(ctx.config.db_path) is None):
+            return None, False
+        return rank_single(
+            args["query"], ctx.config.db_path, ctx.provider, limit + 1, args.get("tags"),
+            args.get("folder"), ctx.root, ctx.limits, "get_note" in ctx.names, args["mode"] == "hybrid",
+        )
+
+    try:
+        results, skipped = await _in_vault(ctx, cancelled, rank)
+    except EmbeddingError:
+        return _error("EMBEDDING_ERROR", "Invalid or unavailable query embedding. Use mode='exact' or retry.")
+    if results is None:
+        return _error("SEARCH_UNAVAILABLE", "Ranked search is unavailable. Use mode='exact' or retry.")
+    hits = [{"vault": ctx.vault, "path": row.file_path, **row.model_dump(exclude={"file_path"}, exclude_unset=True)}
+            for row in results[:limit]]
+    coverage = {"vault": ctx.vault, "partial": skipped, "unavailable": []}
+    return _bounded(hits, coverage, ctx.budget, len(results) > limit or any(hit["clipped"] for hit in hits))
+
+
+async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = False) -> dict:
     if not contexts:
         return _error("PERMISSION_DENIED", "No searchable vault is readable.")
     args = {"mode": "hybrid", "top_k": 10, **args}
@@ -525,6 +563,8 @@ async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = 
     folder = (args.get("folder") or "").strip("/")
     tags = frozenset(tag.lower() for tag in args.get("tags") or ())
     try:
+        if not exact and getattr(contexts[0], "unfiltered_local", False):
+            return await _single_index(contexts[0], cancelled, args)
         for ctx in sorted(contexts, key=lambda item: item.vault):
             try:
                 reason, view_filters = await _in_vault(ctx, cancelled, _prepare, not exact, folder, tags)
@@ -570,15 +610,6 @@ async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = 
         if not wildcard:
             coverage["vault"] = contexts[0].vault
         truncated = best.count > args["top_k"] or any(hit.get("truncated", hit.get("clipped")) for hit in hits)
-        if legacy_text:
-            from .models import SearchResult, TextSearchResult
-            from .tools.search import _format_results
-
-            ctx = contexts[0]
-            results = ([TextSearchResult(relative_path=hit["path"], matches=hit["matches"]) for hit in hits] if exact
-                       else [SearchResult(file_path=hit["path"], **hit) for hit in hits])
-            return _format_results(results, args["mode"], args["top_k"], ctx.limits, ctx.names.get("find_in_note"),
-                                   coverage["partial"], truncated=truncated)
         return _bounded(hits, coverage, budget, truncated)
     except (_Changed, _Unavailable):
         return _error("INCOMPLETE_SEARCH", "Search inputs changed. Retry the search.")

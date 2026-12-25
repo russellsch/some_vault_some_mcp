@@ -168,7 +168,7 @@ async def test_hidden_child_revokes_status_and_mutations(tmp_path, legacy):
     id_args = {"split_id": receipt["split_id"]}
     status = await mutate(owner, "get_note_split_status", id_args)
     assert status["child_count"] == plan["child_count"] and "paths" not in status
-    child = tmp_path / plan["children"][0]["path" if legacy else "filename"]
+    child = tmp_path / plan["children"][0]["filename"]
     child.write_bytes(child.read_bytes() + b"\n#private\n")
     journal = tmp_path / ROOT / receipt["split_id"]
     before = {p.name: p.read_bytes() for p in journal.iterdir()}
