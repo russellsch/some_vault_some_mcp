@@ -10,17 +10,40 @@ permissions:
   pull-requests: read
 
 jobs:
+  # Tag promptly while the merge's workflow files still match main.
+  tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify the release merge and lockfile
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/verify_release.py >> "$GITHUB_OUTPUT"
+      - name: Tag the verified release merge
+        if: steps.release.outputs.tag != ''
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: bash scripts/release_tag.sh "$TAG" "$GITHUB_SHA"
+
   ci:
+    needs: tag
+    if: needs.tag.outputs.tag != ''
     uses: ./.github/workflows/ci.yml
 
-  tag:
+  preflight:
     needs: ci
     if: needs.ci.outputs.tag != ''
     runs-on: ubuntu-latest
     outputs:
       checked: ${{ steps.preflight.outputs.attempt }}
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -28,17 +51,17 @@ jobs:
           artifact-ids: ${{ needs.ci.outputs.artifact }}
           merge-multiple: true
           path: dist
-      - name: Verify distributions and tag the tested merge
+      - name: Verify the tested distributions and existing tag
         id: preflight
         env:
           TAG: ${{ needs.ci.outputs.tag }}
         run: |
           python3 scripts/verify_release.py "$TAG" partial
-          bash scripts/release_tag.sh "$TAG" "$GITHUB_SHA"
+          bash scripts/release_tag.sh "$TAG" "$GITHUB_SHA" verify
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   publish:
-    needs: [ci, tag]
+    needs: [ci, preflight]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -50,9 +73,9 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Require fresh tag and distribution checks on retries
-        if: needs.tag.outputs.checked != github.run_attempt
+        if: needs.preflight.outputs.checked != github.run_attempt
         run: |
-          echo "::error::Re-run the tag job and its dependents to recheck the release before upload."
+          echo "::error::Re-run the preflight job and its dependents to recheck the release before upload."
           exit 1
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:

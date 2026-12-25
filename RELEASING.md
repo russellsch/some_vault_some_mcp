@@ -24,18 +24,20 @@
 | Feature PR | Run the full cross-platform matrix and test the latest allowed LanceDB version. |
 | Ordinary merge to `main` | Skip CI. Changes to `pyproject.toml` still trigger a version check. |
 | Release PR | Validate the version bump, PyPI availability and lockfile, then build both distributions. |
-| Release merge to `main` | Verify the merged PR and build distributions. Run the full suite on Ubuntu with Python 3.13, including Docker tests. |
+| Release merge to `main` | Verify and tag the release merge, then build distributions. Run the full suite on Ubuntu with Python 3.13, including Docker tests. |
 
-Only a matching release PR in this repository can change the version. A later merge can advance `main` while the tested release commit stays fixed.
+Only a matching release PR in this repository can change the version. GitHub Actions verifies the merge and lockfile, then tags that exact commit before building. Wait for the `tag` job to finish before merging workflow changes. GitHub can reject the tag if the workflow files on `main` change first.
 
-On the release merge, CI builds a source archive and wheel once and tests the installed wheel on Ubuntu. After all required checks pass, the workflow tags that exact commit. A separate job publishes the tested files via PyPI Trusted Publishing. The last job verifies both PyPI hashes and publishes the GitHub release. GitHub generates final notes from merged PRs since the previous tag, so the preview can change.
+**A tag can exist without a published release.** Check PyPI and GitHub Releases to confirm publication.
+
+On the release merge, CI builds a source archive and wheel once and tests the installed wheel on Ubuntu. After tests pass, `preflight` verifies the remote tag and checks the distributions against any files already on PyPI. A separate job publishes the tested files via PyPI Trusted Publishing. The last job verifies both PyPI hashes and publishes the GitHub release. GitHub generates final notes from merged PRs since the previous tag. If that tag was never published, include its missing changes when reviewing the release notes.
 
 ## Recovery
 
 - If PR creation fails after pushing the branch, open the PR from that branch. Do not bump again.
-- If CI fails before tagging, inspect the failure and use **Re-run failed jobs** on the original run.
-- The workflow accepts an existing tag only at the same commit. Never move a conflicting tag. Investigate it before proceeding.
-- For a tag or PyPI failure, **re-run the `tag` job** on the original run. Its dependent jobs run again using the tested distributions. This rechecks the tag and any existing PyPI files even after a partial upload. Retrying only `publish` stops before uploading.
+- If tagging, the build or tests fail, inspect the failure and use **Re-run failed jobs** on the original run for transient errors. Leave the tag in place if tests fail. If a code fix is needed, merge it and release a new version.
+- If GitHub rejects tag creation after a workflow change, verify the original release merge SHA and version. Push the missing tag at that exact SHA and retry the `tag` job. Never move a conflicting tag.
+- For a preflight or PyPI upload failure, **re-run the `preflight` job** on the original run. Its dependent jobs run again using the tested distributions. This rechecks the tag and any existing PyPI files even after a partial upload. Retrying only `publish` stops before uploading.
 - If both files are present and only the GitHub release failed, retry the `release` job.
 - Stop on mismatched digests or missing original artifacts after a partial upload. Never replace published files. If the package needs a correction, prepare a new version.
 
