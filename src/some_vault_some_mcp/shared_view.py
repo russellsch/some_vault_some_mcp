@@ -61,7 +61,9 @@ class View:
         grants = ACTIONS if self.legacy else self.policy.actions(self.identity, self.vault, rel)
         if grants and self.excluded_tags and rel.lower().endswith(".md"):
             try:
-                self.path(rel, prospective=True, managed=True).lstat()
+                info = self.path(rel, prospective=True, managed=True).lstat()
+                if info.st_size > self.config.max_source_bytes:
+                    return frozenset()
                 raw = read_bytes(self.config, rel)
             except FileNotFoundError:
                 return grants  # A prospective leaf is governed by create and the proposed bytes.

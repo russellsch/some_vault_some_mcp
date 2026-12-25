@@ -261,8 +261,8 @@ async def test_restart_uses_recorded_renderer_after_handoff(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("undo", [False, True])
-async def test_smaller_read_limit_hides_oversized_retained_source(tmp_path, legacy, undo):
+@pytest.mark.parametrize("oversized", ["backup", "restored", "grown"])
+async def test_oversized_split_stays_hidden_without_blocking_other_splits(tmp_path, legacy, oversized):
     source = tmp_path / "A.md"
     original = "".join(f"# Part {i}\n\n{'x' * 1200}\n\n" for i in range(4)).encode()
     source.write_bytes(original)
@@ -271,12 +271,16 @@ async def test_smaller_read_limit_hides_oversized_retained_source(tmp_path, lega
     plan = await mutate(owner, "plan_note_split", args)
     receipt = await mutate(owner, "apply_note_split", apply_args(args, plan))
     key = {"split_id": receipt["split_id"]}
-    if undo:
+    if oversized == "restored":
         await mutate(owner, "undo_note_split", key)
     owner.config.max_source_bytes = 2048
-    if not undo:
+    if oversized == "grown":
+        owner.config.max_source_bytes = len(original) + 100
+        source.write_bytes(b"x" * (owner.config.max_source_bytes + 1))
+    if oversized == "backup":
         assert max(path.stat().st_size for path in tmp_path.glob("*.md")) < owner.config.max_source_bytes
-    assert (await mutate(owner, "get_note_split_status", {}))["splits"] == []
+    pending = await mutate(owner, "get_note_split_status", {})
+    assert not pending["splits"] and "warning" not in pending
     for tool in ("get_note_split_status", "undo_note_split", "finalize_note_split"):
         with pytest.raises(EditError) as caught:
             await mutate(owner, tool, key)
