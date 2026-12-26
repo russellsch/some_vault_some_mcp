@@ -257,7 +257,7 @@ async def test_single_vault_file_alias_read_only(tmp_path):
     target = tmp_path / "folder" / "target.md"
     target.parent.mkdir()
     body = "pad line\n" * 300 + "needle"
-    target.write_text(body)
+    target.write_bytes(body.encode())
     (tmp_path / "Aliases").mkdir()
     (tmp_path / "Aliases/alias.md").symlink_to(target)
     async with Client(server(tmp_path, enable_note_editing=True, max_read_response_bytes=1024)) as client:
@@ -273,7 +273,7 @@ async def test_single_vault_file_alias_read_only(tmp_path):
         assert "start_byte" not in hit["matches"][0] and "revision" not in hit
         edit = await client.call_tool_mcp("edit_note", dict(path="Aliases/alias", old_string="needle", new_string="bad"))
         assert edit.is_error
-        assert target.read_text() == body and (tmp_path / "Aliases/alias.md").is_symlink()
+        assert target.read_bytes() == body.encode() and (tmp_path / "Aliases/alias.md").is_symlink()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX filename characters")
