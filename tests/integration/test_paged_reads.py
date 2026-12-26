@@ -51,9 +51,10 @@ async def test_strict_errors_renames_and_literal_json(tmp_path, monkeypatch, str
         assert page["resolved_path"] == "a.md" and page["content"] == literal
         assert "kind" not in page and "vault" not in page and "revision" not in page and "next_cursor" not in page
         if mode == "auto":
-            # A paged note with the modern serverInfo stamp leaves too little room at 512 bytes.
-            (tmp_path / "big.md").write_text("x" * 600)
-            await call(client, "recall", 512, path="big", max_bytes=512, error="INVALID_PAGE_BUDGET")
+            # A paged note with a long path and modern serverInfo stamp leaves too little room at 512 bytes.
+            long_name = "b" * 100 + ".md"
+            (tmp_path / long_name).write_text("x" * 600)
+            await call(client, "recall", 512, path=long_name, max_bytes=512, error="INVALID_PAGE_BUDGET")
         await call(client, "recall", 512, path="missing", vault="*", error="NOT_FOUND")
         await call(client, "recall", 512, path="a", vault="other", typo=True, error="INVALID_ARGUMENT")
         invalid = await client.call_tool_mcp("recall", {"path": "a", "cursor": None})
@@ -83,7 +84,7 @@ async def test_paging_keeps_bytes_and_requires_same_path(tmp_path):
     async with Client(server(tmp_path, max_read_response_bytes=1024,
                              tool_overrides={"get_note": ToolOverride(name="recall")})) as client:
         first = await call(client, "recall", 1024, path="A//n")
-        assert "kind" not in first and "read_tools" not in first and first["revision"].startswith("sha256:")
+        assert "kind" not in first and "read_tools" not in first and first["revision"].startswith("r1.")
         page = first
         rebuilt = bytearray()
         while True:

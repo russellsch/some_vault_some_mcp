@@ -5,7 +5,8 @@ from pathlib import Path
 
 from ..core.atomic_write import atomic_replace_bytes, file_locks
 from ..core.note_source import (
-    MAX_ARGUMENT_BYTES, EditError, NoteLimits, Snapshot, body_offset, fits, read_snapshot, resolve_note, revision,
+    MAX_ARGUMENT_BYTES, EditError, NoteLimits, Snapshot, body_offset, fits, read_snapshot,
+    resolve_note, verify_revision, wire_revision,
 )
 
 
@@ -111,8 +112,8 @@ def _result(note, output, count, spans, dry_run):
         raise EditError("PROTECTED_FRONTMATTER", "The edit would change the metadata boundary.")
     kind = "unchanged" if output == raw else "preview"
     changes = []
-    result = dict(kind=kind, resolved_path=note.path, source_revision=note.revision,
-                  result_revision=revision(output), count=count, changes=changes,
+    result = dict(kind=kind, resolved_path=note.path, source_revision=wire_revision(note.revision),
+                  result_revision=wire_revision(output), count=count, changes=changes,
                   truncated=count > len(spans))
     if not fits(result, note.limits.response):
         raise EditError("LIMIT_EXCEEDED", "The result cannot fit the response budget.")
@@ -143,10 +144,7 @@ async def _apply(vault_path, path, expected_revision, dry_run, limits, plan, pro
         if Path(vault_path).resolve() / note.path != target:
             raise EditError("STALE_REVISION", "The note path changed.")
         if expected_revision is not None:
-            if not re.fullmatch(r"sha256:[a-f0-9]{64}", expected_revision):
-                raise EditError("INVALID_ARGUMENT", "Copy the complete sha256: revision token.")
-            if expected_revision != note.revision:
-                raise EditError("STALE_REVISION", "The note changed. Read it again.", current_revision=note.revision)
+            verify_revision(expected_revision, note.revision, stale_message="The note changed. Read it again.")
         newline = b"\r\n" if b"\r" in note.raw else b"\n"
         output, count, spans = plan(note, newline)
         if dry_run and protected_tags:
@@ -159,7 +157,8 @@ async def _apply(vault_path, path, expected_revision, dry_run, limits, plan, pro
         def verify():
             current = read_snapshot(vault_path, path, writing=True, limits=limits)
             if current.path != note.path or current.identity != note.identity or current.raw != note.raw:
-                raise EditError("STALE_REVISION", "The note changed before saving.", current_revision=current.revision)
+                raise EditError("STALE_REVISION", "The note changed before saving.",
+                                current_revision=wire_revision(current.revision))
 
         try:
             await atomic_replace_bytes(str(target), output, verify)

@@ -12,7 +12,9 @@ from typing import NamedTuple
 
 from markdown_it.rules_block.html_block import HTML_SEQUENCES
 
-from .note_source import MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, NoteLimits, Snapshot, fits, json_text, read_snapshot, resolve_read_path, wire_size
+from .note_source import (MAX_ARGUMENT_BYTES, MIN_RESPONSE, WIRE_REV_DIGEST_RE, EditError,
+                          NoteLimits, Snapshot, fits, json_text, read_snapshot, resolve_read_path,
+                          verify_revision, wire_digest, wire_revision, wire_size)
 
 
 class _Heading(NamedTuple):
@@ -110,8 +112,8 @@ def section_range(snapshot: Snapshot, section: str | None, section_id: str | Non
         raise EditError("INVALID_ARGUMENT", "Supply one nonempty section selector.")
     if section_id and expected_revision is None:
         raise EditError("INVALID_ARGUMENT", "A section ID requires expected_revision.")
-    if expected_revision is not None and expected_revision != snapshot.revision:
-        raise EditError("STALE_REVISION", "The note changed.", current_revision=snapshot.revision)
+    if expected_revision is not None:
+        verify_revision(expected_revision, snapshot.revision)
     found = None
     end = None
     candidates = []
@@ -147,7 +149,7 @@ def section_range(snapshot: Snapshot, section: str | None, section_id: str | Non
         raise EditError("NO_MATCH", "No such section. Check the current headings.")
     if len(candidates) > 1:
         raise EditError("AMBIGUOUS_MATCH", "Choose a section ID and revision.",
-                        current_revision=snapshot.revision, candidates=candidates)
+                        current_revision=wire_revision(snapshot.revision), candidates=candidates)
     return found.start, end if end is not None else len(snapshot.raw)
 
 
@@ -228,21 +230,22 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
         snapshot = read_snapshot(vault_path, path, limits=limits)
     raw = snapshot.raw
     key = base64.urlsafe_b64encode(snapshot.path.encode()).decode().rstrip("=")
+    rev_digest = wire_digest(snapshot.revision)
     prefix = f"v1.{key}.{digest}.{int(case_sensitive)}.{context_lines:x}.{budget}."
     start = 0
     invalid = EditError("INVALID_CURSOR", "Use the continuation from this lookup.")
     if cursor is not None:
         if not isinstance(cursor, str) or len(cursor) > budget or not cursor.startswith(prefix):
             raise invalid
-        parsed = re.fullmatch(r"([a-f0-9]{64})\.([1-9][0-9]{0,18})", cursor[len(prefix):])
+        parsed = re.fullmatch(rf"({WIRE_REV_DIGEST_RE})\.([1-9][0-9]{{0,18}})", cursor[len(prefix):], re.ASCII)
         if not parsed:
             raise invalid
-        if parsed[1] != snapshot.revision[7:]:
-            raise EditError("STALE_REVISION", "The note changed.", current_revision=snapshot.revision)
+        if parsed[1] != rev_digest:
+            raise EditError("STALE_REVISION", "The note changed.", current_revision=wire_revision(snapshot.revision))
         start = int(parsed[2])
         if start >= len(raw) or raw[start] & 0xC0 == 0x80:
             raise invalid
-    result = dict(kind="note_matches", resolved_path=snapshot.path, revision=snapshot.revision,
+    result = dict(kind="note_matches", resolved_path=snapshot.path, revision=wire_revision(snapshot.revision),
                   query=query, matches=[], next_cursor=None, truncated=False)
     used = wire_size(json_text(result))
     if used > budget:
@@ -276,7 +279,7 @@ def find_in_note(vault_path: str, path: str, query: str, *, context_lines: int =
                      and not (raw[a:a+1] == b"\n" and a and raw[a-1] == 13)
                      and raw[b-1:b+1] != b"\r\n")
         previous = result["next_cursor"]
-        result["next_cursor"] = (f"{prefix}{snapshot.revision[7:]}.{spans[i+1][0]}"
+        result["next_cursor"] = (f"{prefix}{rev_digest}.{spans[i+1][0]}"
                                  if i + 1 < len(spans) else None)
         result["matches"].append(match)
         if heading := hints.get(a):

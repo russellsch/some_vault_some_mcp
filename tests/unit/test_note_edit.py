@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from some_vault_some_mcp.core.note_source import EditError, MAX_SOURCE, fits, revision
+from some_vault_some_mcp.core.note_source import EditError, MAX_SOURCE, fits, revision, wire_revision
 from some_vault_some_mcp.tools import edit
 
 
@@ -31,8 +31,8 @@ async def test_edit_bytes(tmp_path, raw, old, new, options, expected):
     before = path.stat()
     preview = await edit.edit_note(*args, dry_run=True, **options)
     assert preview["kind"] == ("preview" if expected != raw else "unchanged")
-    assert preview["source_revision"] == revision(raw)
-    assert preview["result_revision"] == revision(expected)
+    assert preview["source_revision"] == wire_revision(raw)
+    assert preview["result_revision"] == wire_revision(expected)
     assert path.read_bytes() == raw and before.st_ino == path.stat().st_ino
     outcome = await edit.edit_note(*args, expected_revision=preview["source_revision"], **options)
     assert outcome == {**preview, "kind": "edited" if expected != raw else "unchanged"}
@@ -43,7 +43,7 @@ async def test_edit_bytes(tmp_path, raw, old, new, options, expected):
         with pytest.raises(EditError) as exc:
             await edit.edit_note(*args, expected_revision=preview["source_revision"], dry_run=True, **options)
         assert exc.value.code == "STALE_REVISION"
-        assert exc.value.extras["current_revision"] == revision(expected)
+        assert exc.value.extras["current_revision"] == wire_revision(expected)
 
 
 @pytest.mark.parametrize("raw,old,new,options,code", [

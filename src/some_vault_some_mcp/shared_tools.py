@@ -12,7 +12,7 @@ from .core.canvas import find_edge, find_node, parse_canvas
 from .core.frontmatter import extract_all_tags, parse_frontmatter
 from .core.note_navigation import find_in_note
 from .core.note_pages import page, parse_cursor
-from .core.note_source import EditError, json_text, revision, wire_size
+from .core.note_source import EditError, json_text, revision, verify_revision, wire_size
 from .core.paths import check_blocked_suffixes, ensure_canvas_extension, ensure_md_extension
 from .core.text_pages import text_page
 from .core.storage_identity import cursor_root
@@ -315,9 +315,14 @@ async def write_file(ctx, name, args, *, retry_from=None):
                 if args.get("section_id") is not None and args.get("expected_revision") is None:
                     raise ValueError("INVALID_ARGUMENT")
                 expected = revision(before)
-                if args.get("expected_revision") not in (None, expected):
-                    return {"kind": "error", "code": "STALE_REVISION", "message": "The note changed.",
-                            "current_revision": expected}
+                if args.get("expected_revision") is not None:
+                    try:
+                        verify_revision(args["expected_revision"], expected)
+                    except EditError as exc:
+                        if exc.code == "STALE_REVISION":
+                            return {"kind": "error", "code": "STALE_REVISION",
+                                    "message": str(exc), **exc.extras}
+                        raise
                 args["expected_revision"] = expected
             return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits,
                                              protected_tags=ctx.config.protected_tags)
