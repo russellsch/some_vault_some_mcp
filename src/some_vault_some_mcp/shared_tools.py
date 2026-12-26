@@ -18,6 +18,7 @@ from .core.text_pages import text_page
 from .core.storage_identity import cursor_root
 from .tools import canvas, daily, edit, links, write
 from .shared_runtime import logical_path
+from .shared_view import can_edit_path
 
 READERS = {"get_note": "note", "get_note_outline": "outline", "get_note_section": "section",
            "get_daily_note": "daily", "find_in_note": "lookup"}
@@ -71,7 +72,8 @@ def note_page(ctx, name, args, uri):
     reader = "get_daily_note" if mode == "daily" else "get_note"
     hints = [ctx.names[k] for k in (reader, "find_in_note") if k in ctx.names]
     result = page(note, mode=mode, parsed=parsed, clock=clock, date=date, read_tools=hints, uri=uri,
-                  descendants=args.pop("include_descendants", False), **args)
+                  descendants=args.pop("include_descendants", False),
+                  can_edit=can_edit_path(ctx, note.path), **args)
     if uri and reader not in ctx.names and result.get("next_cursor"):
         raise EditError("NAVIGATION_DISABLED", "No enabled tool can continue this resource.")
     return result

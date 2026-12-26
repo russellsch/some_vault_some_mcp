@@ -131,7 +131,7 @@ def _outline(note, pos, cursor_for, budget):
 
 def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_revision=None,
          max_bytes=None, section_id=None, descendants=False, clock=None, date=None,
-         read_tools=(), uri=None):
+         read_tools=(), uri=None, can_edit=True):
     budget = parsed[3] if parsed else note.limits.response if max_bytes is None else max_bytes
     binding, digest = _prefix(note, mode, section_id, descendants, clock, budget)
     pos = 0 if start_byte is None else start_byte
@@ -178,6 +178,102 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
     def within_line(i):
         return 0 < i < len(raw) and raw[i-1] != 10 and (raw[i-1] != 13 or raw[i] == 10)
 
+    def boundary(i):
+        while i > pos and i < len(raw) and raw[i] & 0xc0 == 0x80:
+            i -= 1
+        if i > pos and raw[i-1:i+1] == b"\r\n":
+            i -= 1
+        return i
+
+    compact_next = {"resolved_path": note.path}
+    if date is not None:
+        compact_next["date"] = date
+    compact_next.update(
+        source_bytes=len(raw),
+        range=dict(start_byte=end, end_byte=end),
+        content="\x01",
+        continued_line_start=True,
+        continued_line_end=True,
+        next_cursor=cursor_for(end),
+    )
+
+    compact = uri is None and mode in ("note", "daily")
+    if compact:
+        if parsed is None and start_byte is None and end - pos <= budget:
+            complete = {"resolved_path": note.path}
+            if date is not None:
+                complete["date"] = date
+            if can_edit:
+                complete["revision"] = note.revision
+            complete["content"] = raw.decode()
+            if wire_size(json_text(complete)) <= budget:
+                return complete
+
+        def build(stop, *, worst_end=False):
+            item = {"resolved_path": note.path}
+            if date is not None:
+                item["date"] = date
+            if parsed is None:
+                item["revision"] = note.revision
+            item["source_bytes"] = len(raw)
+            item["range"] = dict(start_byte=pos, end_byte=stop)
+            item["content"] = raw[pos:stop].decode()
+            if within_line(pos):
+                item["continued_line_start"] = True
+            if (worst_end and stop < end) or within_line(stop):
+                item["continued_line_end"] = True
+            if stop < end:
+                item["next_cursor"] = cursor_for(stop)
+            return item
+
+        if (parsed is not None or start_byte is not None) and end - pos <= budget:
+            terminal = build(end)
+            if wire_size(json_text(terminal)) <= budget:
+                return terminal
+
+        worst_current = {"resolved_path": note.path}
+        if date is not None:
+            worst_current["date"] = date
+        if parsed is None:
+            worst_current["revision"] = note.revision
+        worst_current.update(
+            source_bytes=len(raw),
+            range=dict(start_byte=end, end_byte=end),
+            content="\x01",
+            continued_line_end=True,
+            next_cursor=cursor_for(end),
+        )
+        if within_line(pos):
+            worst_current["continued_line_start"] = True
+        if max(wire_size(json_text(worst_current)), wire_size(json_text(compact_next))) > budget:
+            raise _budget_error()
+
+        left, right = pos, min(end, pos + budget)
+        while left < right:
+            mid = (left + right + 1) // 2
+            if wire_size(json_text(build(boundary(mid), worst_end=True))) <= budget:
+                left = mid
+            else:
+                right = mid - 1
+        stop = boundary(left)
+        advanced = False
+        while stop < end:
+            nl = raw.find(b"\n", stop, end)
+            if nl == -1 or wire_size(json_text(build(nl + 1))) > budget:
+                break
+            stop = nl + 1
+            advanced = True
+        if stop < end and not advanced:
+            newline = raw.rfind(b"\n", pos, stop)
+            if newline >= pos:
+                stop = newline + 1
+        if stop == pos:
+            raise _budget_error()
+        result = build(stop)
+        if wire_size(json_text(result)) > budget:
+            raise _budget_error()
+        return result
+
     kind = "note_section" if mode == "section" else "note_page"
     result = dict(kind=kind, resolved_path=note.path, revision=note.revision,
                   continued_line_start=within_line(pos))
@@ -205,23 +301,18 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
             result["read_tools"] = list(read_tools)
     # A resource can only continue via a named tool. Keep its name mandatory.
     minimum = 1 if uri else 0
+    if uri and wire_size(json_text(compact_next)) > budget:
+        raise _budget_error()
     while True:
         # Reserve wide offsets, the longest boolean and a fully escaped code point.
         # A cursor must also make progress in the tool on the next call.
         worst = dict(result, range=dict(start_byte=end, end_byte=end), content="\x01",
                      continued_line_start=False, continued_line_end=False, next_cursor=cursor_for(end))
-        if max(wire_size(json_text(worst), kind if target else None, target) for target in (uri, None)) <= budget:
+        if wire_size(json_text(worst), kind if uri else None, uri) <= budget:
             break
         if len(result.get("read_tools", [])) <= minimum:
             raise _budget_error()
         result["read_tools"].pop()
-
-    def boundary(i):
-        while i > pos and i < len(raw) and raw[i] & 0xc0 == 0x80:
-            i -= 1
-        if i > pos and raw[i-1:i+1] == b"\r\n":
-            i -= 1
-        return i
 
     left, right = pos, min(end, pos + budget)
     while left < right:
@@ -238,6 +329,41 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
     if stop == pos or not fill(stop):
         raise _budget_error()
     return result
+
+
+def first_page_end(snapshot: Snapshot, *, can_edit: bool = True) -> int | None:
+    try:
+        first = page(snapshot, can_edit=can_edit)
+    except EditError as exc:
+        if exc.code == "INVALID_PAGE_BUDGET":
+            return None
+        raise
+    if "range" in first:
+        return first["range"]["end_byte"]
+    return len(snapshot.raw)
+
+
+def jump_for(snapshot: Snapshot, path: str, start: int, end: int, first_end: int | None) -> tuple[int, str] | None:
+    raw = snapshot.raw
+    if (snapshot.path != path or not 0 <= start < end <= len(raw)
+            or (end < len(raw) and raw[end] & 0xc0 == 0x80)
+            or raw[start] & 0xc0 == 0x80):
+        return None
+    if first_end is not None and start < first_end:
+        return None
+    line = max(raw.rfind(b"\r", 0, start), raw.rfind(b"\n", 0, start)) + 1
+    if line < start and start - line < snapshot.limits.response:
+        try:
+            opened = page(snapshot, start_byte=line, expected_revision=snapshot.revision)
+        except EditError:
+            opened = None
+        if opened is not None and opened["range"]["end_byte"] > start:
+            return line, opened["revision"]
+    try:
+        opened = page(snapshot, start_byte=start, expected_revision=snapshot.revision)
+    except EditError:
+        return None
+    return start, opened["revision"]
 
 
 def can_open_page(snapshot: Snapshot, start_byte: int) -> bool:

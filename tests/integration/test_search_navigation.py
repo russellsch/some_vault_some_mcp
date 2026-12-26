@@ -31,29 +31,31 @@ async def _search(client, mode, query="needle", budget=12288, **kwargs):
     data = json.loads(result.content[0].text)
     assert result.is_error == (data.get("kind") == "error")
     if "hits" in data:
-        assert "vault" not in data and data["unavailable"] == []
+        assert "vault" not in data and "unavailable" not in data
         assert all("vault" not in hit for hit in data["hits"])
     return data
 
 
 def _locators(data):
-    return [dict(loc, path=hit["path"]) for hit in data["hits"]
-            for loc in hit.get("matches", [hit]) if "source_revision" in loc]
+    out = []
+    for hit in data["hits"]:
+        if "matches" in hit:
+            for match in hit["matches"]:
+                if "start_byte" in match:
+                    out.append({"path": hit["path"], "revision": hit["revision"], "start_byte": match["start_byte"]})
+        elif "start_byte" in hit:
+            out.append({"path": hit["path"], "revision": hit["revision"], "start_byte": hit["start_byte"]})
+    return out
 
 
-async def _open(client, loc, kind):
-    start, end = loc[f"{kind}_start_byte"], loc[f"{kind}_end_byte"]
+async def _open(client, loc):
+    start = loc["start_byte"]
     result = await client.call_tool_mcp("get_note", dict(
-        path=loc["path"], start_byte=start, expected_revision=loc["source_revision"]))
+        path=loc["path"], start_byte=start, expected_revision=loc["revision"]))
     page = json.loads(result.content[0].text)
-    assert page["revision"] == loc["source_revision"]
-    assert page["range"]["start_byte"] == start < min(page["range"]["end_byte"], end)
-    text = page["content"]
-    while page["range"]["end_byte"] < end:
-        result = await client.call_tool_mcp("get_note", dict(path=loc["path"], cursor=page["next_cursor"]))
-        page = json.loads(result.content[0].text)
-        text += page["content"]
-    return text.encode()[:end-start]
+    assert page["revision"] == loc["revision"]
+    assert page["range"]["start_byte"] == start
+    return page["content"].encode()
 
 
 async def test_exact_unicode_caps_and_long_line(settings):
@@ -63,21 +65,21 @@ async def test_exact_unicode_caps_and_long_line(settings):
     note.write_bytes("  Straße\r\nİHIT\r\n".encode())
     async with Client(build_server(config, None, IndexGate())) as client:
         data = await _search(client, "exact", "hit", 1024)
-        loc, = _locators(data)
-        assert loc["match_start_byte"] == 13
-        assert await _open(client, loc, "match") == b"HIT"
+        assert not _locators(data)
+        assert data["hits"][0]["matches"] == [{"line": 2, "preview": "İHIT"}]
         assert not _locators(await _search(client, "exact", "strasse", 1024))
         lookup = await client.call_tool_mcp("find_in_note", {"path": "note.md", "query": "strasse"})
         assert json.loads(lookup.content[0].text)["matches"]
         note.write_bytes(b"x" * 400_000 + b"needle")
         data = await _search(client, "exact", budget=1024)
-        assert "needle" in data["hits"][0]["matches"][0]["content"] and data["truncated"]
+        match = data["hits"][0]["matches"][0]
+        assert "needle" in match["preview"] and match["clipped"] and "truncated" not in data
         loc, = _locators(data)
-        assert loc["match_start_byte"] == 400_000 and loc["page_start_byte"] == 0
-        assert await _open(client, loc, "match") == b"needle"
+        assert loc["start_byte"] == 400_000
+        assert await _open(client, loc) == b"needle"
         note.write_bytes(b"needle\n" * 21)
         data = await _search(client, "exact", budget=1024)
-        assert data["truncated"] and data["hits"][0]["matching_lines"] == 21
+        assert "truncated" not in data and data["hits"][0]["matching_lines"] == 21
         (vault / "b.md").write_bytes(b"needle")
         note.write_bytes(b"needle")
         data = await _search(client, "exact", top_k=1, budget=1024)
@@ -98,20 +100,20 @@ async def test_live_ranked_anchors_and_reused_database(settings, tmp_path, mode)
     config.max_read_response_bytes = 4096
     async with Client(build_server(config, provider)) as client:
         data = await _search(client, mode, budget=4096)
+        assert len(data["hits"]) >= 3
         anchors = _locators(data)
-        assert len(anchors) >= 3
-        assert {loc["section_id"] for loc in anchors} == {"s-0001", "s-0002"}
+        assert anchors
         for loc in anchors:
-            assert await _open(client, loc, "source") == raw[loc["source_start_byte"]:loc["source_end_byte"]]
-        assert min(loc["source_start_byte"] for loc in anchors) == raw.index(b"needle")
+            opened = await _open(client, loc)
+            assert raw[loc["start_byte"]:].startswith(opened)
         configure_excluded_dirs(["notes"])
         assert (await _search(client, mode))["hits"] == []
         configure_excluded_dirs([])
         note.write_bytes(b"new needle")
         assert (await _search(client, mode))["hits"] == []
         indexer.incremental_index(str(vault), config.db_path, provider, single_file="notes/live.md")
-        updated, = _locators(await _search(client, mode))
-        assert await _open(client, updated, "source") == b"new needle"
+        short = await _search(client, mode)
+        assert short["hits"] and not _locators(short)
         note.write_bytes(b"needle\xff")
         indexer.incremental_index(str(vault), config.db_path, provider)
         assert not _locators(await _search(client, mode))
@@ -246,11 +248,11 @@ async def test_minimum_budget_disabled_advice_and_line_cap(settings):
     async with Client(build_server(config, provider)) as client:
         for mode in ("exact", "semantic", "hybrid"):
             data = await _search(client, mode, budget=512)
-            assert data["truncated"] and data["hits"][0]["path"] == "sample.md"
+            assert data["hits"][0]["path"] == "sample.md"
             assert not _locators(data) and "find_in_note" not in str(data) and "get_note" not in str(data)
             if mode == "exact":
                 match = data["hits"][0]["matches"][0]
-                assert match["line"] == 2 and "needle" in match["content"]
+                assert match["line"] == 2 and "needle" in match["preview"] and match["clipped"]
         for invalid in (0, -1, 101):
             result = await client.call_tool_mcp("search", dict(query="needle", mode="exact", top_k=invalid))
             assert result.is_error and "top_k" in result.content[0].text
@@ -260,8 +262,8 @@ async def test_minimum_budget_disabled_advice_and_line_cap(settings):
     note.write_bytes(b"needle\n" * 21)
     async with Client(build_server(config, provider)) as client:
         data = await _search(client, "exact")
-        assert len(_locators(data)) == 20
-        assert data["truncated"] and data["hits"][0]["matching_lines"] == 21
+        assert len(data["hits"][0]["matches"]) == 20 and not _locators(data)
+        assert "truncated" not in data and data["hits"][0]["matching_lines"] == 21
 
 
 def test_embedding_configuration_does_not_copy_credentials(monkeypatch):
@@ -328,11 +330,11 @@ async def test_small_budget_prioritizes_hit_and_omits_unusable_line_locator(sett
         query = "😃" * 64
         note.write_text(query + "word", encoding="utf8")
         data = await _search(client, "exact", query, budget)
-        assert data["hits"][0]["path"] == "long-line-navigation-test-with-a-long-filename.md" and "😃" in data["hits"][0]["matches"][0]["content"]
+        assert data["hits"][0]["path"] == "long-line-navigation-test-with-a-long-filename.md" and "😃" in data["hits"][0]["matches"][0]["preview"]
         note.write_bytes(b"x" * 400_000 + b"needle")
         loc, = _locators(await _search(client, "exact", budget=budget))
-        assert loc.get("page_start_byte") is None
-        assert await _open(client, loc, "match") == b"needle"
+        assert loc["start_byte"] == 400_000
+        assert await _open(client, loc) == b"needle"
 
 
 async def test_ranked_search_warns_when_stale_candidates_hide_live_results(settings):

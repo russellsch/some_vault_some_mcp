@@ -97,7 +97,8 @@ def tool_catalog(config, navigation_only):
         }
         catalog[default_name] = (name, desc, annotations, fn)
 
-    register_notes(_reg, config, limits, navigation_only)
+    get_note_name = None if "get_note" in disabled else apply_override("get_note", "", overrides)[0]
+    register_notes(_reg, config, limits, navigation_only, get_note_name=get_note_name)
     if navigation_only:
         return catalog
 
@@ -112,8 +113,15 @@ def tool_catalog(config, navigation_only):
     ):
         ...
 
-    _reg("search", "Search by meaning, hybrid ranking (default), or exact text. "
-                    "Narrow truncated results. Open live byte locators with their revision.", search)
+    search_desc = ("Search by meaning, hybrid ranking (default), or exact text. "
+                   "Ranked hits are best first (score is 0–100). "
+                   "Exact hits group matches by file, with previews in line order.")
+    if get_note_name:
+        search_desc += (f" Open a hit with {get_note_name}(path). "
+                        "If a hit or exact match includes start_byte, pass it with expected_revision "
+                        "from the hit's revision.")
+    search_desc += " Narrow truncated results."
+    _reg("search", search_desc, search)
 
     def list_notes(
         folder: str | None = None,

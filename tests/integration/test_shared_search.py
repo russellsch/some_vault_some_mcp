@@ -124,7 +124,7 @@ async def test_pooled_ranking_has_no_local_candidate_cap_or_hidden_rows(tmp_path
     b.index()
     baseline = await find([b, a], top_k=1)
     assert [(hit["vault"], hit["path"]) for hit in baseline["hits"]] == [("a", "winner.md")]
-    assert not baseline["partial"]
+    assert not baseline.get("partial")
     assert provider.queries == 1
 
     a.write("private/denied.md", "apple apple apple apple apple")
@@ -147,7 +147,7 @@ async def test_bm25_length_normalization_and_unclamped_order(tmp_path, long_size
     view.index()
     result = await find([view])
     assert [hit["path"] for hit in result["hits"]] == ["z-short.md", "a-long.md"]
-    assert [hit["score"] for hit in result["hits"]] == [1.0, 1.0]
+    assert [hit["score"] for hit in result["hits"]] == [100, 100]
     provider.query = [0, 0]
     assert (await find([view]))["code"] == "EMBEDDING_ERROR"
 
@@ -160,7 +160,7 @@ async def test_current_coverage_is_reader_scoped_and_records_empty_files(tmp_pat
     a.write("empty.md", "---\ntitle: empty\n---\n")
     a.index()
     a.write("private/unindexed.md", "apple apple apple")
-    assert not (await find([a]))["partial"]
+    assert not (await find([a])).get("partial")
     a.private = True
     assert (await find([a]))["partial"]
     a.write("private/unindexed.md", "apple underflows")
@@ -170,9 +170,9 @@ async def test_current_coverage_is_reader_scoped_and_records_empty_files(tmp_pat
         assert coverage["files"]["empty.md"][1] == 0
         assert coverage["pending"] == ["private/unindexed.md"]
     a.private = False
-    assert not (await find([a]))["partial"]
+    assert not (await find([a])).get("partial")
     a.write("search.md", "apple #new")
-    assert not (await find([a], tags=["old"]))["partial"]
+    assert not (await find([a], tags=["old"])).get("partial")
     pending = await find([a], tags=["new"])
     assert pending["partial"] and pending["hits"] == []
     assert [hit["path"] for hit in (await find([a], mode="exact", tags=["new"]))["hits"]] == ["search.md"]
@@ -221,12 +221,12 @@ async def test_failed_subtree_retains_rows_and_marks_only_eligible_readers(tmp_p
 
     monkeypatch.setattr(os, "scandir", scan)
     a.index()
-    assert not (await find([a]))["partial"]
+    assert not (await find([a])).get("partial")
     a.private = True
     assert (await find([a]))["partial"]
     locked = False
     a.index(incremental=True)
-    assert not (await find([a]))["partial"]
+    assert not (await find([a])).get("partial")
     locked = True
     a.write("public.md", "apple current")
     a.index(incremental=True)
@@ -238,7 +238,7 @@ async def test_failed_subtree_retains_rows_and_marks_only_eligible_readers(tmp_p
         visible = await find([a], mode=mode)
         assert visible["partial"] and [hit["path"] for hit in visible["hits"]] == ["public.md"]
         a.private = False
-        assert not (await find([a], mode=mode))["partial"]
+        assert not (await find([a], mode=mode)).get("partial")
         a.private = True
     a.write("public.md", "apple ahead of the index")
     assert indexer.get_shared_index_status(a.config, provider)["pending"] == 2
@@ -246,7 +246,7 @@ async def test_failed_subtree_retains_rows_and_marks_only_eligible_readers(tmp_p
     assert (await find([a]))["partial"]
     assert indexer.get_shared_index_status(a.config, provider)["pending"] == 2
     a.index(incremental=True)
-    assert not (await find([a]))["partial"]
+    assert not (await find([a])).get("partial")
     assert indexer.get_shared_index_status(a.config, provider)["pending"] == 0
 
 
@@ -261,7 +261,7 @@ async def test_exact_counts_all_lines_and_disabled_and_offline_coverage(tmp_path
     a.index()
     result = await find([a, b], mode="exact", folder="Notes", tags=["yes"], top_k=1)
     assert fits(result, 512)
-    assert result["truncated"] and not result["partial"]
+    assert result["truncated"] and not result.get("partial")
     assert [(hit["vault"], hit["path"], hit["matching_lines"]) for hit in result["hits"]] == [
         ("b", "Notes/winner.md", 25),
     ]
@@ -276,10 +276,11 @@ async def test_exact_counts_all_lines_and_disabled_and_offline_coverage(tmp_path
     assert (await find([a], mode="exact", query="absent"))["hits"] == []
     a.budget = 12000
     full = await find([a], mode="exact")
-    match = full["hits"][0]["matches"][0]
-    assert full["vault"] == "a"
-    assert match["match_start_byte"] == 0 and match["match_end_byte"] == 5
-    assert match["source_revision"].startswith("sha256:")
+    hit = full["hits"][0]
+    match = hit["matches"][0]
+    assert full["vault"] == "a" and "vault" not in hit
+    assert match == {"line": 1, "preview": "apple #yes"}
+    assert "revision" not in hit and "start_byte" not in match
 
 
 @pytest.mark.asyncio

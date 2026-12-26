@@ -74,9 +74,9 @@ async def test_same_tool_payloads_for_single_filtered_and_shared_vaults(setup):
     path = "Parity/Example.md"
     with start() as service:
         async with (
-            Client(build_server(VaultMcpConfig(vault_path=str(local)), None)) as single,
+            Client(build_server(VaultMcpConfig(vault_path=str(local), enable_note_editing=True), None)) as single,
             Client(build_server(VaultMcpConfig(vault_path=str(filtered), db_path=str(work.parent / "index"),
-                                                excluded_tags=frozenset({"private"})),
+                                                excluded_tags=frozenset({"private"}), enable_note_editing=True),
                                 None)) as private,
             Client(build_shared_server(service, "user")) as shared,
         ):
@@ -100,7 +100,7 @@ async def test_same_tool_payloads_for_single_filtered_and_shared_vaults(setup):
                 assert expected.pop("vault") == "work"
                 if name == "search":
                     hit, = expected["hits"]
-                    assert hit.pop("vault") == "work"
+                    assert "vault" not in hit
                 for client in (single, private):
                     assert await call(client, name, vault="*", **args) == expected, name
 
@@ -337,7 +337,7 @@ async def test_ranked_runtime_and_distinct_admin_grants(setup):
             status = await call(user, "vault_index_status")
             assert status["files"] and status["search"] == "ready"
             hits = await call(user, "search", query="hello", vault="*")
-            assert not hits["partial"] and provider.queries == 1
+            assert not hits.get("partial") and provider.queries == 1
             assert {hit["vault"] for hit in hits["hits"]} == {"work", "other"}
             assert "classified" not in str(hits)
             assert (await call(viewer, "vault_reindex", path="A")) == {"accepted": True, "vault": "other"}
@@ -396,7 +396,7 @@ async def test_restored_drive_restarts_watcher_and_reconciles(setup):
             assert "restored" in (await call(user, "get_note", path="Inbox"))["content"]
             runtime.worker.join(30)
             assert runtime.gate.is_ready and runtime.watcher is not old and old._stopped
-            assert not (await call(user, "search", query="restored"))["partial"]
+            assert not (await call(user, "search", query="restored")).get("partial")
 
 
 @pytest.mark.asyncio

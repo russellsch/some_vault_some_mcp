@@ -63,8 +63,8 @@ async def test_single_vault_short_pages_and_live_tag_changes(tmp_path, navigatio
             spellings.append("Folder/short")
         for spelling in spellings:
             result = await user.call_tool_mcp("get_note", {"path": spelling})
-            assert json.loads(result.content[0].text)["kind"] == "note_page"
             fallback_page = json.loads(result.content[0].text)
+            assert "kind" not in fallback_page
             assert fallback_page["resolved_path"] == "Folder/Short.md" and fallback_page["content"] == "short"
         hidden = await user.call_tool_mcp("get_note", {"path": "Hidden"})
         assert hidden.is_error and json.loads(hidden.content[0].text)["kind"] == "error"
@@ -77,10 +77,9 @@ async def test_single_vault_short_pages_and_live_tag_changes(tmp_path, navigatio
         assert resource_page.meta[FORMAT] == "note_page"
         assert json.loads(resource_page.text)["next_cursor"]
         result = await user.call_tool_mcp("get_note", {"path": "Long", "max_bytes": 1024})
-        assert json.loads(result.content[0].text)["kind"] == "note_page"
         assert len(result.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 1024
         page = json.loads(result.content[0].text)
-        assert "vault" not in page and page["next_cursor"]
+        assert "kind" not in page and "vault" not in page and page["next_cursor"]
         long.write_text("#private\n" + long.read_text())
         blocked = await refuse(user, "get_note", path="Long.md", cursor=page["next_cursor"])
         assert json.loads(blocked)["code"] == "NOT_FOUND"
@@ -149,12 +148,9 @@ async def test_single_vault_read_write_and_ranked_search(tmp_path):
         for mode in ("exact", "semantic", "hybrid"):
             result = await _search(user, mode, query="apple", budget=1024, top_k=1, vault="*")
             assert len(result["hits"]) == 1 and "apple public" in str(result)
-            assert not result["truncated"] and not result["partial"]
+            assert "truncated" not in result and "partial" not in result
             assert all(value not in str(result) for value in ("Private.md", "Malformed.md"))
-            locator, = _locators(result)
-            assert locator["path"] == "Open.md"
-            kind = "match" if mode == "exact" else "source"
-            assert (await _open(user, locator, kind)).startswith(b"apple")
+            assert not _locators(result)
         assert await call(user, "vault_index_status") == {"search": "ready"}
         await refuse(user, "vault_reindex", path="Private.md")
         await refuse(user, "create_note", path="New", content="new #private")
@@ -165,7 +161,7 @@ async def test_single_vault_read_write_and_ranked_search(tmp_path):
         assert (root / "New.md").read_text() == "revised"
         (root / "Open.md").write_text("apple\n" * 21)
         result = await _search(user, "exact", query="apple", budget=1024)
-        assert result["truncated"] and result["hits"][0]["matching_lines"] == 21
+        assert "truncated" not in result and result["hits"][0]["matching_lines"] == 21
         assert all(m["line"] <= 20 for m in result["hits"][0]["matches"])
 
 
@@ -193,7 +189,7 @@ async def test_shared_index_and_diagnostics_follow_live_classifications(setup):
             for mode in ("exact", "hybrid", "semantic"):
                 result = await call(user, "search", query="hello", mode=mode, vault="*")
                 assert "Private.md" not in str(result) and "Broken.md" not in str(result)
-                assert not result["partial"]
+                assert "partial" not in result
                 actual = await call(trusted, "search", query="hello", mode=mode)
                 assert "Private.md" in str(actual) and actual["partial"]
             previous = await call(user, "search", query="hello", vault="*")
@@ -202,7 +198,7 @@ async def test_shared_index_and_diagnostics_follow_live_classifications(setup):
             assert previous == await call(user, "search", query="hello", vault="*")
             (work / "Folder" / "A.md").write_text("hello #private")
             fresh = await call(user, "search", query="hello", vault="*")
-            assert "Folder/A.md" not in str(fresh) and not fresh["partial"]
+            assert "Folder/A.md" not in str(fresh) and "partial" not in fresh
 
 
 @pytest.mark.asyncio

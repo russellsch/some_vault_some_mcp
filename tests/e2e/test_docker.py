@@ -161,7 +161,8 @@ class TestVaultTools:
 
     async def test_read_note_content(self, mcp_url):
         data = await _mcp_call(mcp_url, "get_note", {"path": "simple.md"})
-        assert data["kind"] == "note_page"
+        assert data["resolved_path"] == "simple.md"
+        assert "kind" not in data
         assert "Simple Note" in data["content"]
         assert "[[linked-note]]" in data["content"]
 
@@ -647,12 +648,13 @@ async def test_paged_read_and_lookup_on_writable_mount(mcp_rw_url):
     first = await _mcp_result(mcp_rw_url, "get_note", {"path": "Paged"})
     assert not first.is_error and first.structured_content is None and len(first.content) == 1
     page = json.loads(first.content[0].text)
-    assert page["kind"] == "note_page"
+    assert page["resolved_path"] == "Paged.md" and "kind" not in page
     parts = [page["content"]]
-    while page["next_cursor"]:
+    while page.get("next_cursor"):
         page = await _mcp_call(mcp_rw_url, "get_note", {
             "path": page["resolved_path"], "cursor": page["next_cursor"],
         })
+        assert "revision" not in page
         parts.append(page["content"])
     assert "".join(parts) == raw
     result = await _mcp_call(mcp_rw_url, "find_in_note", {"path": "Paged", "query": "needle"})
