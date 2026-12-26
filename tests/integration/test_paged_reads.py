@@ -47,17 +47,13 @@ async def test_strict_errors_renames_and_literal_json(tmp_path, monkeypatch, str
     async with Client(app, mode=mode) as client:
         resource, = await client.read_resource("obsidian://note/a.md")
         assert not resource.meta and resource.text == literal
+        page = await call(client, "recall", 512, path="./a", vault="other")
+        assert page["resolved_path"] == "a.md" and page["content"] == literal
+        assert "kind" not in page and "vault" not in page and "revision" not in page and "next_cursor" not in page
         if mode == "auto":
-            # The modern serverInfo stamp leaves too little room for this page.
-            await call(client, "recall", 512, path="a", max_bytes=512, error="INVALID_PAGE_BUDGET")
-        else:
-            page = await call(client, "recall", 512, path="./a", vault="other")
-            assert page["kind"] == "note_page" and "vault" not in page
-            pieces = [page["content"]]
-            while page["next_cursor"]:
-                page = await call(client, "recall", 512, path="a.md", cursor=page["next_cursor"])
-                pieces.append(page["content"])
-            assert "".join(pieces) == literal
+            # A paged note with the modern serverInfo stamp leaves too little room at 512 bytes.
+            (tmp_path / "big.md").write_text("x" * 600)
+            await call(client, "recall", 512, path="big", max_bytes=512, error="INVALID_PAGE_BUDGET")
         await call(client, "recall", 512, path="missing", vault="*", error="NOT_FOUND")
         await call(client, "recall", 512, path="a", vault="other", typo=True, error="INVALID_ARGUMENT")
         invalid = await client.call_tool_mcp("recall", {"path": "a", "cursor": None})
@@ -87,16 +83,17 @@ async def test_paging_keeps_bytes_and_requires_same_path(tmp_path):
     async with Client(server(tmp_path, max_read_response_bytes=1024,
                              tool_overrides={"get_note": ToolOverride(name="recall")})) as client:
         first = await call(client, "recall", 1024, path="A//n")
-        assert first["read_tools"] == ["recall", "find_in_note"]
+        assert "kind" not in first and "read_tools" not in first and first["revision"].startswith("sha256:")
         page = first
         rebuilt = bytearray()
         while True:
             assert page["range"]["start_byte"] == len(rebuilt)
             rebuilt.extend(page["content"].encode())
             assert page["range"]["end_byte"] == len(rebuilt)
-            if not page["next_cursor"]:
+            if "next_cursor" not in page:
                 break
             page = await call(client, "recall", 1024, path=page["resolved_path"], cursor=page["next_cursor"])
+            assert "revision" not in page and "kind" not in page
         assert rebuilt == raw
         cur = first["next_cursor"]
         for opts in [dict(path="B/n.md"), dict(path="A/n.md", max_bytes=768),
@@ -105,7 +102,7 @@ async def test_paging_keeps_bytes_and_requires_same_path(tmp_path):
         await call(client, "recall", path="A/n.md", start_byte=1,
                    expected_revision=first["revision"], error="INVALID_ARGUMENT")
         last = await call(client, "recall", path="A/n.md", start_byte=len(raw), expected_revision=first["revision"])
-        assert not last["content"] and last["next_cursor"] is None
+        assert not last["content"] and "next_cursor" not in last
         for method in (client.read_resource, client.read_resource_mcp):
             r = await method("obsidian://note/A%2Fn.md")
             if hasattr(r, "contents"):
@@ -113,6 +110,7 @@ async def test_paging_keeps_bytes_and_requires_same_path(tmp_path):
                 r = r.contents
             assert r[0].meta[FORMAT] == "note_page"
             data = json.loads(r[0].text)
+            assert data["read_tools"] == ["recall", "find_in_note"]
             following = await call(client, "recall", path="A/n.md", cursor=data["next_cursor"])
             assert following["range"]["start_byte"] == data["range"]["end_byte"]
         note.write_text("changed")
@@ -215,8 +213,10 @@ async def test_fitting_single_vault_and_disabled_reader(tmp_path):
         note = await call(client, "get_note", path=path.name)
         daily = await call(client, "get_daily_note", date="2026-01-02")
         assert note["content"] == daily["content"] == path.read_bytes().decode()
-        assert note["kind"] == daily["kind"] == "note_page"
+        assert "kind" not in note and "kind" not in daily
         assert "vault" not in note and "vault" not in daily
+        assert "revision" not in note and "revision" not in daily
+        assert "next_cursor" not in note and "next_cursor" not in daily
         assert daily["date"] == "2026-01-02"
         note_res, = await client.read_resource("obsidian://note/" + path.name)
         assert note_res.text == "body\n" and not note_res.meta
@@ -256,20 +256,24 @@ async def test_nullable_inputs_and_single_vault_tags_resource(tmp_path):
 async def test_single_vault_file_alias_read_only(tmp_path):
     target = tmp_path / "folder" / "target.md"
     target.parent.mkdir()
-    target.write_text("needle")
+    body = "pad line\n" * 300 + "needle"
+    target.write_text(body)
     (tmp_path / "Aliases").mkdir()
     (tmp_path / "Aliases/alias.md").symlink_to(target)
-    async with Client(server(tmp_path, enable_note_editing=True)) as client:
+    async with Client(server(tmp_path, enable_note_editing=True, max_read_response_bytes=1024)) as client:
         page = await call(client, "get_note", path="Aliases/alias")
-        assert page["resolved_path"] == "folder/target.md" and page["content"] == "needle"
+        assert page["resolved_path"] == "folder/target.md" and page["content"].startswith("pad line\n")
         lookup = await call(client, "find_in_note", path="Aliases/alias", query="needle")
         assert not lookup["matches"][0]["editable"]
+        direct = await call(client, "search", mode="exact", query="needle", folder="folder")
+        assert "start_byte" in direct["hits"][0]["matches"][0] and "revision" in direct["hits"][0]
         search = await call(client, "search", mode="exact", query="needle", folder="Aliases")
         hit, = search["hits"]
-        assert hit["path"] == "Aliases/alias.md" and "match_start_byte" not in hit["matches"][0]
+        assert hit["path"] == "Aliases/alias.md"
+        assert "start_byte" not in hit["matches"][0] and "revision" not in hit
         edit = await client.call_tool_mcp("edit_note", dict(path="Aliases/alias", old_string="needle", new_string="bad"))
         assert edit.is_error
-        assert target.read_text() == "needle" and (tmp_path / "Aliases/alias.md").is_symlink()
+        assert target.read_text() == body and (tmp_path / "Aliases/alias.md").is_symlink()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX filename characters")

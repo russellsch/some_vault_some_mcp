@@ -14,11 +14,14 @@ from contextvars import copy_context
 from dataclasses import dataclass, field
 from itertools import islice
 
-from .core.filters import escape_string, split_tokens
+from .core.filters import escape_string
 from .core.frontmatter import extract_all_tags
 from .core.indexer import _scan_vault_complete, scoring_vector, shared_generation_reader, under_uncertain
+from .core.note_pages import first_page_end, jump_for
 from .core.note_source import EditError, NoteLimits, Snapshot, body_offset, fits, json_text, response_overhead
-from .tools.search import _BOOST_FACTOR, _KW_WEIGHT, _SEMANTIC_WEIGHT, _locator, _original_span
+from .shared_view import can_edit_path
+from .tools.search import (_BOOST_FACTOR, _KW_WEIGHT, _SEMANTIC_WEIGHT, _distinct_title,
+                           _original_span, _score_int)
 
 
 _WORDS = re.compile(r"\w+")
@@ -206,17 +209,21 @@ def _exact_hit(ctx, path, raw, text, needle, sensitive, cancelled):
                 right = min(len(line), left + width)
                 snippet = line[left:right]
                 leading = min(first - left, len(snippet) - len(snippet.lstrip()))
-                previews.append({"line": number, "content": snippet[leading:].rstrip(),
-                                 "match_start_byte": start, "match_end_byte": end,
-                                 "hit_offset": first - left - leading,
-                                 "clipped": bool(left or right < len(line))})
+                entry = {"line": number, "preview": snippet[leading:].rstrip(),
+                         "_match_start_byte": start, "_match_end_byte": end,
+                         "_hit_offset": first - left - leading}
+                if left or right < len(line):
+                    entry["clipped"] = True
+                previews.append(entry)
         if count < 20:
             offset += len(match[0].encode())
     if not count:
         return None
-    return {"vault": ctx.vault, "path": path, "matching_lines": count, "matches": previews,
-            "_digest": hashlib.sha256(raw).hexdigest(),
-            "truncated": count > len(previews) or any(preview["clipped"] for preview in previews)}
+    hit = {"vault": ctx.vault, "path": path, "matches": previews,
+           "_matching_lines": count, "_digest": hashlib.sha256(raw).hexdigest()}
+    if count > len(previews):
+        hit["matching_lines"] = count
+    return hit
 
 
 def _exact_vault(ctx, cancelled, filters, needle, sensitive, wildcard, top_k):
@@ -232,8 +239,8 @@ def _exact_vault(ctx, cancelled, filters, needle, sensitive, wildcard, top_k):
             skipped.add(path)
             continue
         if note is not None and (hit := _exact_hit(ctx, path, *note, needle, sensitive, cancelled)):
-            rank = -hit["matching_lines"] if wildcard else 0
-            best.add((rank, ctx.vault, path, hit["matches"][0]["match_start_byte"]), hit)
+            rank = -hit["_matching_lines"] if wildcard else 0
+            best.add((rank, ctx.vault, path, hit["matches"][0]["_match_start_byte"]), hit)
     if not ctx.available:
         raise _Unavailable("offline")
     return best, bool(uncertain or skipped)
@@ -391,13 +398,21 @@ def _rank_candidate(best, vector, bm25, vault, row):
         if cosine and keyword:
             score *= _BOOST_FACTOR
     path, content = row["file_path"], row["content"]
-    best.add((-score, vault, path, row["source_start_byte"], row["chunk_index"]), {
-        "vault": vault, "path": path, "title": row["title"], "heading": row["heading"] or None,
-        "snippet": content[:300], "clipped": len(content) > 300, "score": round(min(1.0, score), 4),
-        "tags": split_tokens(row["tags"]), "projects": split_tokens(row["projects"]), "area": row["area"] or None,
-        "_digest": row["content_hash"], "source_start_byte": row["source_start_byte"],
-        "source_end_byte": row["source_end_byte"], "section_id": row["section_id"],
-    })
+    hit = {"vault": vault, "path": path}
+    if title := _distinct_title(path, row["title"]):
+        hit["title"] = title
+    if heading := row["heading"]:
+        hit["heading"] = heading
+    hit["score"] = _score_int(score)
+    hit["snippet"] = content[:300]
+    if len(content) > 300:
+        hit["clipped"] = True
+    hit.update(
+        _digest=row["content_hash"],
+        _source_start_byte=row["source_start_byte"],
+        _source_end_byte=row["source_end_byte"],
+    )
+    best.add((-score, vault, path, row["source_start_byte"], row["chunk_index"]), hit)
 
 
 def _qualify_hits(ctx, cancelled, hits, exact):
@@ -405,6 +420,8 @@ def _qualify_hits(ctx, cancelled, hits, exact):
         raise _Changed
     # Process winners for the same note together without retaining every snapshot.
     snapshot = None
+    first_end = None
+    first_checked = False
     for hit in sorted(hits, key=lambda candidate: candidate["path"]):
         _check_cancelled(cancelled)
         path, digest = hit["path"], hit.pop("_digest")
@@ -417,18 +434,34 @@ def _qualify_hits(ctx, cancelled, hits, exact):
                     snapshot = _snapshot(ctx, path, raw, hashlib.sha256(raw).hexdigest())
             except (OSError, ValueError, EditError) as exc:
                 raise _Changed from exc
+            first_end = None
+            first_checked = False
         if snapshot.revision != "sha256:" + digest:
             raise _Changed
         targets = hit["matches"] if exact else [hit]
         kind = "match" if exact else "source"
+        note_rev = None
         for target in targets:
-            start, end = target.pop(f"{kind}_start_byte"), target.pop(f"{kind}_end_byte")
-            section = target.pop("section_id", None)
-            if "get_note" in ctx.names and isinstance(start, int) and isinstance(end, int):
-                locator = _locator(snapshot, path, start, end, kind)
-                if locator and section:
-                    locator["section_id"] = section
-                target.update(locator)
+            start, end = target.pop(f"_{kind}_start_byte"), target.pop(f"_{kind}_end_byte")
+            if ("get_note" in ctx.names and isinstance(start, int) and isinstance(end, int)
+                    and not isinstance(start, bool) and not isinstance(end, bool)):
+                if not first_checked:
+                    first_end = first_page_end(snapshot, can_edit=can_edit_path(ctx, path))
+                    first_checked = True
+                jump = jump_for(snapshot, path, start, end, first_end)
+                if jump is not None:
+                    target["start_byte"], note_rev = jump
+        if note_rev is not None:
+            if exact:
+                reordered = {k: hit[k] for k in ("vault", "path") if k in hit}
+                reordered["revision"] = note_rev
+                for k, v in hit.items():
+                    if k not in reordered:
+                        reordered[k] = v
+                hit.clear()
+                hit.update(reordered)
+            else:
+                hit["revision"] = note_rev
     if not ctx.available:
         raise _Changed
 
@@ -437,40 +470,156 @@ def _error(code, message):
     return {"kind": "error", "code": code, "message": message}
 
 
-def _compact(hit, *, locators):
-    compact = {key: hit[key] for key in ("vault", "path") if key in hit}
-    if "score" in hit:
-        compact.update(score=hit["score"], snippet=hit["snippet"][:32], clipped=True)
-        if locators:
-            compact.update({key: hit[key] for key in ("source_revision", "page_start_byte", "source_start_byte",
-                                                       "source_end_byte", "section_id") if key in hit})
-    else:
-        match = hit["matches"][0]
-        offset = match["hit_offset"]
-        preview = {"line": match["line"], "content": match["content"][offset:offset + 32]}
-        if locators:
-            preview.update({key: match[key] for key in ("source_revision", "page_start_byte",
-                                                        "match_start_byte", "match_end_byte") if key in match})
-        compact.update(matching_lines=hit["matching_lines"], truncated=True, matches=[preview])
-    return compact
+def _strip_internal(hit):
+    out = {k: v for k, v in hit.items() if not k.startswith("_")}
+    if "matches" in out:
+        out["matches"] = [{k: v for k, v in m.items() if not k.startswith("_")} for m in out["matches"]]
+    return out
+
+
+def _result_payload(accepted, coverage, truncated):
+    out = {}
+    if "vault" in coverage:
+        out["vault"] = coverage["vault"]
+    out["hits"] = accepted
+    if truncated:
+        out["truncated"] = True
+    if coverage.get("partial"):
+        out["partial"] = True
+    if coverage.get("unavailable"):
+        out["unavailable"] = coverage["unavailable"]
+    return out
+
+
+def _slice_text(text: str, length: int, offset: int | None) -> str:
+    if offset is None:
+        return text[:length]
+    left = min(max(0, len(text) - length), max(0, offset - length // 3))
+    return text[left:left + length]
+
+
+def _shrink_field(base, orig_text, offset, min_len, setter, trial_fits):
+    if len(orig_text) <= min_len:
+        return None
+    if not trial_fits(setter(base, _slice_text(orig_text, min_len, offset), True)):
+        return None
+    lo, hi = min_len, len(orig_text) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if trial_fits(setter(base, _slice_text(orig_text, mid, offset), True)):
+            lo = mid
+        else:
+            hi = mid - 1
+    return setter(base, _slice_text(orig_text, lo, offset), True)
+
+
+def _fit_hit(raw_hit, trial_fits):
+    public = _strip_internal(raw_hit)
+    if trial_fits(public):
+        return public
+    for key in ("title", "heading"):
+        if key in public:
+            public = {k: v for k, v in public.items() if k != key}
+            if trial_fits(public):
+                return public
+
+    if "matches" in raw_hit:
+        total = raw_hit.get("_matching_lines", len(raw_hit["matches"]))
+        matches = public["matches"]
+
+        def with_matches(k):
+            kept = [dict(m) for m in matches[:k]]
+            cand = {k2: v for k2, v in public.items() if k2 not in ("matches", "matching_lines", "revision")}
+            if "revision" in public and any("start_byte" in m for m in kept):
+                cand["revision"] = public["revision"]
+            if k < total:
+                cand["matching_lines"] = total
+            cand["matches"] = kept
+            return cand
+
+        if len(matches) > 1:
+            if trial_fits(with_matches(1)):
+                lo, hi = 1, len(matches) - 1
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if trial_fits(with_matches(mid)):
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                return with_matches(lo)
+            public = with_matches(1)
+
+        first_raw = raw_hit["matches"][0]
+        orig_text = first_raw["preview"]
+        offset = first_raw.get("_hit_offset", 0)
+        orig_clipped = bool(first_raw.get("clipped"))
+
+        def set_match(base, text, clipped):
+            cand = dict(base)
+            m0 = dict(base["matches"][0])
+            m0["preview"] = text
+            if clipped:
+                m0["clipped"] = True
+            else:
+                m0.pop("clipped", None)
+            cand["matches"] = [m0]
+            return cand
+
+        if fitted := _shrink_field(public, orig_text, offset, 1, set_match, trial_fits):
+            return fitted
+
+        if "revision" in public or "start_byte" in public["matches"][0]:
+            no_jump = {k: v for k, v in public.items() if k != "revision"}
+            m0 = {k: v for k, v in public["matches"][0].items() if k != "start_byte"}
+            no_jump["matches"] = [m0]
+            no_jump = set_match(no_jump, orig_text, orig_clipped)
+            if trial_fits(no_jump):
+                return no_jump
+            if fitted := _shrink_field(no_jump, orig_text, offset, 1, set_match, trial_fits):
+                return fitted
+        return None
+
+    orig_text = raw_hit["snippet"]
+    orig_clipped = bool(raw_hit.get("clipped"))
+
+    def set_snippet(base, text, clipped):
+        cand = dict(base)
+        cand["snippet"] = text
+        if clipped:
+            cand["clipped"] = True
+        else:
+            cand.pop("clipped", None)
+        return cand
+
+    if fitted := _shrink_field(public, orig_text, None, 1, set_snippet, trial_fits):
+        return fitted
+
+    if "start_byte" in public or "revision" in public:
+        no_jump = {k: v for k, v in public.items() if k not in ("start_byte", "revision")}
+        no_jump = set_snippet(no_jump, orig_text, orig_clipped)
+        if trial_fits(no_jump):
+            return no_jump
+        if fitted := _shrink_field(no_jump, orig_text, None, 1, set_snippet, trial_fits):
+            return fitted
+    return None
 
 
 def _bounded(hits, coverage, budget, truncated):
-    result = {"hits": [], "truncated": truncated, **coverage}
-    if not fits(result, budget):
+    if not fits(_result_payload([], coverage, truncated or bool(hits)), budget):
         return _error("LIMIT_EXCEEDED", "Search coverage exceeds the response budget.")
-    for hit in hits:
-        result["hits"].append(hit)
-        if fits(result, budget):
-            continue
-        result["truncated"] = True
-        result["hits"][-1] = _compact(hit, locators=True)
-        if not fits(result, budget):
-            result["hits"][-1] = _compact(hit, locators=False)
-        if not fits(result, budget):
-            result["hits"].pop()
+    accepted = []
+    for i, raw_hit in enumerate(hits):
+        reserve_trunc = truncated or i < len(hits) - 1
+
+        def trial_fits(cand):
+            return fits(_result_payload(accepted + [cand], coverage, reserve_trunc), budget)
+
+        fitted = _fit_hit(raw_hit, trial_fits)
+        if fitted is None:
+            truncated = True
             break
-    return result
+        accepted.append(fitted)
+    return _result_payload(accepted, coverage, truncated)
 
 
 async def _ranked(contexts, filters, cancelled, args, best, unavailable):
@@ -523,7 +672,7 @@ async def _ranked(contexts, filters, cancelled, args, best, unavailable):
 async def _single_index(ctx, cancelled, args):
     # Unfiltered VAULT_PATH indexes predate shared coverage and can serve older generations.
     from .core.indexer import _read_manifest
-    from .tools.search import EmbeddingError, _ranked as rank_single
+    from .tools.search import EmbeddingError, _ranked_compact
 
     limit = args["top_k"]
 
@@ -531,9 +680,10 @@ async def _single_index(ctx, cancelled, args):
         if (ctx.provider is None or not ctx.config.db_path
                 or not ctx.gate.is_ready and _read_manifest(ctx.config.db_path) is None):
             return None, False
-        return rank_single(
+        return _ranked_compact(
             args["query"], ctx.config.db_path, ctx.provider, limit + 1, args.get("tags"),
             args.get("folder"), ctx.root, ctx.limits, "get_note" in ctx.names, args["mode"] == "hybrid",
+            can_edit=can_edit_path(ctx, ""),
         )
 
     try:
@@ -542,10 +692,8 @@ async def _single_index(ctx, cancelled, args):
         return _error("EMBEDDING_ERROR", "Invalid or unavailable query embedding. Use mode='exact' or retry.")
     if results is None:
         return _error("SEARCH_UNAVAILABLE", "Ranked search is unavailable. Use mode='exact' or retry.")
-    hits = [{"path": row.file_path, **row.model_dump(exclude={"file_path"}, exclude_unset=True)}
-            for row in results[:limit]]
-    coverage = {"partial": skipped, "unavailable": []}
-    return _bounded(hits, coverage, ctx.budget, len(results) > limit or any(hit["clipped"] for hit in hits))
+    coverage = {"partial": True} if skipped else {}
+    return _bounded(results[:limit], coverage, ctx.budget, len(results) > limit)
 
 
 async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = False) -> dict:
@@ -605,14 +753,18 @@ async def search(contexts: list, args: dict, *, wildcard: bool, partial: bool = 
         if any(not ctx.available for ctx in ready if not any(
                 item["vault"] == ctx.vault for item in unavailable)):
             raise _Changed
-        coverage = {"partial": bool(partial or unavailable),
-                    "unavailable": sorted(unavailable, key=lambda entry: entry["vault"])}
-        if getattr(contexts[0], "single_vault", False):
+        coverage = {}
+        if partial or unavailable:
+            coverage["partial"] = True
+        if unavailable:
+            coverage["unavailable"] = sorted(unavailable, key=lambda entry: entry["vault"])
+        single_vault = getattr(contexts[0], "single_vault", False)
+        if single_vault or not wildcard:
             for hit in hits:
-                del hit["vault"]
-        elif not wildcard:
+                hit.pop("vault", None)
+        if not single_vault and not wildcard:
             coverage["vault"] = contexts[0].vault
-        truncated = best.count > args["top_k"] or any(hit.get("truncated", hit.get("clipped")) for hit in hits)
+        truncated = best.count > args["top_k"]
         return _bounded(hits, coverage, budget, truncated)
     except (_Changed, _Unavailable):
         return _error("INCOMPLETE_SEARCH", "Search inputs changed. Retry the search.")

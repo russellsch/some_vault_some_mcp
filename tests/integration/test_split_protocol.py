@@ -72,7 +72,7 @@ async def test_gate_covers_all_writer_classes(tmp_path, monkeypatch):
         assert not any(t.done() for t in tasks)
         proceed.set()
         await asyncio.gather(pending, *tasks)
-        assert json.loads((await reader).content[0].text)["kind"] == "note_page"
+        assert json.loads((await reader).content[0].text)["resolved_path"] == "note.md"
         assert (tmp_path / "2026-12-20.md").exists()
 
 

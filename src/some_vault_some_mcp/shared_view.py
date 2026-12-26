@@ -10,6 +10,16 @@ from .core.paths import ensure_md_extension, is_index_excluded, resolve_note_pat
 from .shared_runtime import checked_path, logical_path, read_bytes
 
 
+def can_edit_path(ctx, path: str) -> bool:
+    """Policy/tools-only editability check shared by get_note and search."""
+    if not ({"edit_note", "patch_note"} & ctx.names.keys()):
+        return False
+    policy = getattr(ctx, "policy", None)
+    if policy is None:
+        return True
+    return "edit" in policy.actions(ctx.identity, ctx.vault, path)
+
+
 class View:
     def __init__(self, runtime, identity, names):
         self.runtime = runtime

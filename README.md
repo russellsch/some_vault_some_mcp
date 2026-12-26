@@ -351,9 +351,9 @@ Find notes by text, meaning, or exact string.
 | `folder` | string | `null` | Pre-filter by folder path prefix |
 | `case_sensitive` | bool | `false` | Exact mode only - match case |
 
-Search returns `hits`, `partial`, `unavailable` and `truncated`. Every hit includes `path`. Shared mode also includes `vault` on each hit. Ranked hits include `score` and `snippet`, plus fields such as `title` and `heading` when space permits. Exact hits include `matching_lines` and up to 20 previews in `matches`. Narrow a truncated search or use `find_in_note` for more matches in one note.
+Search returns `hits` (always an array) and omits default flags: `truncated: true` appears only when hits are omitted, `partial: true` only for known coverage gaps, and `unavailable` only when non-empty. In shared mode, a single-vault search returns `vault` once at the top level; a `vault="*"` search identifies `vault` on each hit. Ranked hits are ordered best first with an integer `score` (`0`–`100`) and `snippet`, plus `title` (when distinct from the filename stem) and `heading` when space permits. Exact hits group matches by file (sorted by path for one vault, or by matching line count descending for `vault="*"`), with flat `{"line", "preview"}` match objects in ascending line order (up to 20 per file) and `matching_lines` only when additional lines were omitted. Narrow a truncated search or use `find_in_note` for more matches in one note.
 
-Byte locators appear on ranked hits and on individual exact matches when available. Call `get_note` with the hit’s `path`, `expected_revision` set to `source_revision` and `start_byte` set to `match_start_byte` for exact matches or `source_start_byte` for ranked passages. End offsets are exclusive. For line context, use `page_start_byte` when present. A normalized snippet can differ from the original text. If indexed matches could not be verified, retry after reindexing or use exact search.
+Direct jumps (`start_byte` plus the enclosing hit's `revision`) appear only when a default first `get_note` page would miss the passage. Open a distant hit with `get_note(path=..., start_byte=..., expected_revision=...)`. A normalized snippet can differ from the original text. If indexed matches could not be verified, retry after reindexing or use exact search.
 
 In shared mode, a wildcard exact search orders notes by total matching lines. A wildcard ranked search omits exact-only vaults from ranking and reports them with reason `disabled`.
 
@@ -361,13 +361,13 @@ In shared mode, a wildcard exact search orders notes by total matching lines. A 
 
 #### `get_note`
 
-Read exact Markdown, including any frontmatter, as a `note_page`.
+Read exact Markdown, including any frontmatter.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
 | `path` | string | (required) | Vault-relative path to the note. Extension-agnostic — `todo` and `todo.md` both resolve to `todo.md`. A literal path wins. A bare name can also match a unique basename anywhere in the vault. A supplied folder must match. |
 
-Every page includes the exact `resolved_path`. To reduce the response budget, pass `max_bytes` between 512 and the server limit. The budget applies to the whole reply. If it cannot hold a character and the required fields, increase it. No request bypasses the source ceiling.
+Every response includes `resolved_path` and `content`. Complete reads omit `range`, `source_bytes`, `next_cursor`, and false line-continuation flags, and emit `revision` only when caller tools and policy permit editing that path. Partial page-1 reads and explicit seeks include `revision`, `source_bytes`, and `range`, and omit `next_cursor` once the end is reached; `cursor` continuation pages omit `revision`. To reduce the response budget, pass `max_bytes` between 512 and the server limit. The budget applies to the whole reply. If it cannot hold a character and the required fields, increase it. No request bypasses the source ceiling.
 
 ```json
 {"path":"Projects/Website.md","max_bytes":4096}
@@ -379,9 +379,9 @@ For the next page, copy the returned `resolved_path` and `next_cursor`.
 {"path":"Projects/Website.md","cursor":"<next_cursor>"}
 ```
 
-- Concatenate `content` in order until `next_cursor` is null. Pages preserve the BOM, frontmatter, line endings and UTF-8 text. `range` is a half-open byte interval. `continued_line_start` and `continued_line_end` identify partial lines.
+- Concatenate `content` in order until `next_cursor` is absent. Pages preserve the BOM, frontmatter, line endings and UTF-8 text. `range` is a half-open byte interval. `continued_line_start` and `continued_line_end` appear only when true.
 - For a direct seek, supply `start_byte` and `expected_revision` on the exact resolved path. A lookup hit gives you `match_range.start_byte` and `revision`. Keep cursors separate from seeks. On `STALE_REVISION` start again.
-- `read_tools` lists available continuations or lookup helpers after overrides, as space permits. `source_bytes` gives the total raw length. An error includes `code` and `message`.
+- `source_bytes` gives the total raw length on partial reads, continuations, and seeks. An error includes `kind: "error"`, `code`, and `message`. MCP resources (`obsidian://note/{path}`, `obsidian://daily`) retain `kind` and `read_tools` for resource-to-tool continuation.
 
 #### `get_note_outline` and `get_note_section`
 
@@ -580,7 +580,7 @@ Delete a note. By default the server moves it to `.trash` and uses a unique name
 
 #### `get_daily_note`
 
-Read today's or a specific date's daily note using Obsidian's folder and date format. Each read returns a `note_page` with the resolved date and path. Repeat with `cursor` for the next page. Use `get_note` on the resolved path for direct seeks.
+Read today's or a specific date's daily note using Obsidian's folder and date format. Returns the resolved `date`, `resolved_path`, and `content` (plus `revision`, `source_bytes`, `range`, and `next_cursor` as needed). Repeat with `cursor` for the next page. Use `get_note` on the resolved path for direct seeks.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|

@@ -195,7 +195,7 @@ async def test_manual_reindex_leaves_reads_available_and_drains_on_close(vault, 
     try:
         assert await asyncio.to_thread(entered.wait, 3)
         async with asyncio.timeout(3):
-            assert (await call("get_note", path="simple"))["kind"] == "note_page"
+            assert (await call("get_note", path="simple"))["resolved_path"] == "simple.md"
             assert (await call("search", query="simple", mode="exact"))["hits"]
             assert (await call("vault_reindex", path=None))["code"] == "INDEX_BUSY"
             rebuild.cancel()

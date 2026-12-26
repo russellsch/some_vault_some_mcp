@@ -3,6 +3,7 @@
 import logging
 import re
 from collections import defaultdict
+from pathlib import Path
 
 from some_vault_some_mcp.core.note_source import EditError, NoteLimits, read_snapshot
 from some_vault_some_mcp.core.paths import walk_vault
@@ -31,6 +32,31 @@ def semantic_search(query, db_path, provider, top_k=10, tags=None, folder=None, 
 def hybrid_search(query, db_path, provider, top_k=10, tags=None, folder=None, *,
                   vault_path, limits=NoteLimits(), locators=True):
     return _ranked(query, db_path, provider, top_k, tags, folder, vault_path, limits, locators, True)[0] or []
+
+
+def _distinct_title(path: str, title) -> str | None:
+    if not isinstance(title, str):
+        return None
+    clean = title.strip()
+    if not clean or clean.casefold() == Path(path).stem.strip().casefold():
+        return None
+    return title
+
+
+def _score_int(score: float) -> int:
+    return int(round(min(1.0, max(0.0, float(score))) * 100))
+
+
+def _sort_int(row, key: str) -> int:
+    value = row.get(key) if hasattr(row, "get") else None
+    if value is None or isinstance(value, bool):
+        return -1
+    try:
+        if value != value:  # NaN
+            return -1
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return -1
 
 
 def _locator(snapshot, path, start, end, kind):
@@ -93,10 +119,75 @@ def _ranked(query, db_path, provider, top_k, tags, folder, vault_path, limits, l
             verified[rank] = SearchResult(
                 title=row.get("title", ""), file_path=path, heading=row.get("heading") or None,
                 snippet=row["content"][:300], clipped=len(row["content"]) > 300,
-                score=round(score, 4), tags=split_tokens(row.get("tags", "")),
+                score=round(min(1.0, max(0.0, score)), 4), tags=split_tokens(row.get("tags", "")),
                 projects=split_tokens(row.get("projects", "")), area=row.get("area") or None,
                 **locator,
             )
+    return [verified[i] for i in sorted(verified)][:top_k], len(verified) < len(ranked)
+
+
+def _ranked_compact(query, db_path, provider, top_k, tags, folder, vault_path, limits, locators,
+                    hybrid, *, can_edit: bool):
+    from some_vault_some_mcp.core.indexer import ranked_table_reader
+    from some_vault_some_mcp.core.note_pages import first_page_end, jump_for
+
+    with ranked_table_reader(db_path, provider) as table:
+        if table is None:
+            return None, False
+        if not table.count_rows():
+            return [], False
+    try:
+        query_vector = provider.embed_query(query)
+    except Exception as exc:
+        raise EmbeddingError from exc
+
+    with ranked_table_reader(db_path, provider) as table:
+        if table is None:
+            return None, False
+        ranked = _rank_table(table, query, query_vector, top_k, tags, folder, hybrid)
+
+    current = set(walk_vault(vault_path))
+    candidates = defaultdict(list)
+    for rank, (score, row) in enumerate(ranked):
+        path = row["file_path"]
+        if isinstance(path, str) and path in current:
+            candidates[path].append((rank, score, row))
+    verified = {}
+    for path, rows in candidates.items():
+        try:
+            snapshot = read_snapshot(vault_path, path, limits=limits)
+        except (EditError, OSError, UnicodeError):
+            continue
+        first_end = None
+        first_checked = False
+        for rank, score, row in rows:
+            if snapshot.revision != "sha256:" + str(row.get("content_hash")):
+                continue
+            hit = {"path": path}
+            if title := _distinct_title(path, row.get("title")):
+                hit["title"] = title
+            if heading := row.get("heading"):
+                hit["heading"] = heading
+            hit["score"] = _score_int(score)
+            content = row["content"]
+            hit["snippet"] = content[:300]
+            if len(content) > 300:
+                hit["clipped"] = True
+            if locators and "source_start_byte" in row and "source_end_byte" in row:
+                start_val, end_val = row["source_start_byte"], row["source_end_byte"]
+                if not isinstance(start_val, bool) and not isinstance(end_val, bool):
+                    try:
+                        start_i, end_i = int(start_val), int(end_val)
+                    except (TypeError, ValueError, OverflowError):
+                        start_i = end_i = None
+                    if start_i is not None and end_i is not None:
+                        if not first_checked:
+                            first_end = first_page_end(snapshot, can_edit=can_edit)
+                            first_checked = True
+                        jump = jump_for(snapshot, path, start_i, end_i, first_end)
+                        if jump is not None:
+                            hit["start_byte"], hit["revision"] = jump
+            verified[rank] = hit
     return [verified[i] for i in sorted(verified)][:top_k], len(verified) < len(ranked)
 
 
@@ -121,7 +212,11 @@ def _rank_table(table, query, query_vector, top_k, tags, folder, hybrid):
     sem_results = sem_q.to_pandas()
 
     if not hybrid:
-        return [(max(0.0, 1 - float(row["_distance"])), row) for _, row in sem_results.iterrows()]
+        ranked = [(max(0.0, 1 - float(row["_distance"])), row) for _, row in sem_results.iterrows()]
+        ranked.sort(key=lambda item: (-item[0], str(item[1]["file_path"]),
+                                      _sort_int(item[1], "source_start_byte"),
+                                      _sort_int(item[1], "chunk_index")))
+        return ranked
 
     # FTS pass
     try:
@@ -160,10 +255,11 @@ def _rank_table(table, query, query_vector, top_k, tags, folder, hybrid):
         combined = data["sem_score"] * _SEMANTIC_WEIGHT + data["kw_score"] * _KW_WEIGHT
         if data["sem_score"] > 0 and data["kw_score"] > 0:
             combined *= _BOOST_FACTOR
-        combined = min(combined, 1.0)
         ranked.append((combined, data["row"]))
 
-    ranked.sort(key=lambda x: x[0], reverse=True)
+    ranked.sort(key=lambda item: (-item[0], str(item[1]["file_path"]),
+                                  _sort_int(item[1], "source_start_byte"),
+                                  _sort_int(item[1], "chunk_index")))
 
     return ranked
 

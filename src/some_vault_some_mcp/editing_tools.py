@@ -79,7 +79,7 @@ class NoteArguments(Middleware):
         return await call_next(context)
 
 
-def register_notes(register, config, limits, navigation_only):
+def register_notes(register, config, limits, navigation_only, *, get_note_name: str | None = "get_note"):
     writing = config.enable_note_editing and not navigation_only
 
     def expose(fn, description):
@@ -115,11 +115,12 @@ def register_notes(register, config, limits, navigation_only):
                                max_bytes: _OptionalInt = None):
         ...
 
-    expose(get_note, "Read a note_page by vault-relative path or unique basename. Returns exact Markdown, range and revision. "
-           "If next_cursor is set, continue with path=resolved_path and cursor=next_cursor. "
-           "To seek, supply start_byte and expected_revision. The read_tools field lists available readers.")
-    expose(get_daily_note, "Read today's note or YYYY-MM-DD. Returns a note_page with date, "
-           "resolved_path, revision, content and next_cursor. Repeat with cursor to continue.")
+    expose(get_note, "Read Markdown. If next_cursor is present, continue with path=resolved_path and cursor=next_cursor. "
+           "For a jump, supply start_byte and expected_revision together.")
+    daily_desc = "Read today's note or YYYY-MM-DD. Continue with the returned cursor."
+    if get_note_name:
+        daily_desc += f" For a direct jump, use {get_note_name} on the resolved path."
+    expose(get_daily_note, daily_desc)
     expose(get_note_outline, "Page through note_outline sections, IDs and raw ranges. Use resolved_path, "
            "revision and section_id to read a section. Continue with cursor.")
     expose(get_note_section, "Read note_section content using the outline's resolved_path, section_id and "
