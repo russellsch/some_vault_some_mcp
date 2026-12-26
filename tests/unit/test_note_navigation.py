@@ -117,7 +117,7 @@ def test_ambiguous_structure_never_broadens_scope(tmp_path, structure):
 
 def test_lookup_limits(tmp_path):
     (tmp_path / "one.md").write_bytes(b"a" * 100)
-    for opts in (dict(max_bytes=512), dict(max_bytes=12289), dict(context_lines=-1),
+    for opts in (dict(max_bytes=511), dict(max_bytes=12289), dict(context_lines=-1),
                  dict(context_lines=True), dict(case_sensitive=1), dict(query="")):
         with pytest.raises(EditError):
             find_in_note(str(tmp_path), "one", **{"query": "a", **opts})
@@ -144,18 +144,22 @@ def test_long_parent_prefix_and_nested_siblings(tmp_path):
 
 
 def test_cursor_reserves_space_for_wider_offsets(tmp_path):
-    (tmp_path / "a.md").write_bytes(b"a" * 12)
+    name = "a" * 35 + ".md"
+    (tmp_path / name).write_bytes(b"a" * 12)
     with pytest.raises(EditError) as exc:
-        find_in_note(str(tmp_path), "a", "a", max_bytes=581)
+        find_in_note(str(tmp_path), name, "a", max_bytes=555)
     assert exc.value.code == "INVALID_PAGE_BUDGET"
 
     cursor = None
-    for offset in range(12):
-        result = find_in_note(str(tmp_path), "a", "a", max_bytes=600, cursor=cursor)
+    seen = []
+    while True:
+        result = find_in_note(str(tmp_path), name, "a", max_bytes=600, cursor=cursor)
         assert fits(result, 600)
-        assert result["matches"][0]["match_range"]["start_byte"] == offset
+        seen.extend(m["match_range"]["start_byte"] for m in result["matches"])
         cursor = result["next_cursor"]
-    assert cursor is None
+        if cursor is None:
+            break
+    assert seen == list(range(12))
 
 
 @pytest.mark.parametrize("budget", [4000, 12288])

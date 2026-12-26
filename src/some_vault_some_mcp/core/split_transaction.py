@@ -11,7 +11,7 @@ from contextlib import suppress
 from copy import copy
 
 from . import note_split
-from .note_source import EditError, json_text, revision
+from .note_source import EditError, json_text, revision, verify_revision
 from .privacy import normalize_tag
 from .split_storage import ROOT, Storage, confined, identity, require, unsupported
 from .storage_identity import root_witness
@@ -690,7 +690,8 @@ def apply(store, config, path, plan_id, expected_revision, target, owner=None, a
     plan = note_split.build_plan(config, path, target, shared=owner is not None, excluded=excluded)
     tx = Transaction(store, config, secrets.token_hex(16))
     reviewed_id = authorize(plan, tx.id) if authorize is not None else plan.plan_id
-    if reviewed_id != plan_id or plan.revision != expected_revision:
+    verify_revision(expected_revision, plan.revision, stale_code="STALE_PLAN")
+    if reviewed_id != plan_id:
         raise EditError("STALE_PLAN", "Recompute the split plan before applying.")
     plan.require_safe()
     try:

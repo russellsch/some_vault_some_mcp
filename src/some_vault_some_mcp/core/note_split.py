@@ -13,7 +13,7 @@ from pathlib import Path
 import yaml
 
 from .frontmatter import frontmatter_boundary
-from .note_source import EditError, NoteLimits, fits, read_snapshot, revision
+from .note_source import EditError, NoteLimits, fits, read_snapshot, revision, wire_revision
 from .paths import EXCLUDED_DIRS, check_blocked_suffixes, ensure_md_extension, is_index_excluded
 from .privacy import classify, hidden
 from .split_references import TRANSACTIONS, hub_target, key, linked, metadata, parse_note, scan
@@ -408,9 +408,9 @@ def plan_page(plan, cursor, budget, *, handle=None, undo_available=None, shared=
     if cursor is not None and index >= total:
         raise EditError("INVALID_CURSOR", "The split position is outside this plan.")
     page = {"kind": "note_split_plan", "version": 1, "plan_id": plan_id,
-            "resolved_path": plan.path, "revision": plan.revision, "max_bytes": manifest["max_bytes"],
+            "resolved_path": plan.path, "revision": wire_revision(plan.revision), "max_bytes": manifest["max_bytes"],
             "applicable": not plan.blockers, "blockers": plan.blockers, "hub_bytes": len(plan.hub),
-            "hub_revision": manifest["hub_revision"], "copied_fields": manifest["copied_fields"],
+            "hub_revision": wire_revision(manifest["hub_revision"]), "copied_fields": manifest["copied_fields"],
             "child_count": len(entries), "finding_count": len(plan.findings),
             "children": [], "findings": [], "next_cursor": None}
     if handle is not None and shared:
@@ -418,6 +418,8 @@ def plan_page(plan, cursor, budget, *, handle=None, undo_available=None, shared=
         page = {key: value for key, value in page.items()
                 if key not in {"version", "hub_bytes", "hub_revision", "copied_fields", "finding_count"}}
         page["undo_available"] = undo_available
+    else:
+        entries = [{**item, "revision": wire_revision(item["revision"])} for item in entries]
     if not index:
         # A later finding can be much larger than a child descriptor.
         for i in range(1, total):

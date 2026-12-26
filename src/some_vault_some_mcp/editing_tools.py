@@ -56,7 +56,7 @@ class NoteArguments(Middleware):
                 context = context.copy(message=context.message.model_copy(update={"arguments": args}))
             self.validate(context.message.name, args)
             # A preview must be replayable with the returned source revision.
-            size = 71 if args.get("dry_run") and "expected_revision" not in args else 0
+            size = 25 if args.get("dry_run") and "expected_revision" not in args else 0
             for value in args.values():
                 if isinstance(value, str):
                     if "\0" in value:

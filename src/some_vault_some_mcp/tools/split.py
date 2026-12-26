@@ -6,7 +6,7 @@ import os
 import anyio
 
 from ..core.atomic_write import file_locks
-from ..core.note_source import EditError, fits
+from ..core.note_source import EditError, verify_revision, fits
 from ..core.note_split import build_plan, plan_note_split, public_plan_id
 from ..core.split_storage import ROOT, confined
 from ..core.split_transaction import (
@@ -105,6 +105,7 @@ async def apply_note_split(config, path, plan_id, expected_revision, max_bytes=N
     if "get_note_split_status" in config.disabled_tools:
         raise EditError("DISABLED", "Split status must be enabled before applying a split.")
     plan = await anyio.to_thread.run_sync(build_plan, config, path, max_bytes)
+    verify_revision(expected_revision, plan.revision, stale_code="STALE_PLAN")
     if config.activation:
         if plan_id != public_plan_id(config, plan):
             raise EditError("STALE_PLAN", "Request a fresh plan for this vault.")

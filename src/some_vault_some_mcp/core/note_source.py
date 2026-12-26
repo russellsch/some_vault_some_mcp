@@ -1,5 +1,6 @@
 """Live Markdown snapshots shared by targeted edits and lookup."""
 
+import base64
 import codecs
 import hashlib
 import json
@@ -74,8 +75,40 @@ def fits(payload: dict, budget: int = MAX_RESPONSE) -> bool:
     return wire_size(json_text(payload)) <= budget
 
 
+WIRE_REV_DIGEST_RE = r"[A-Za-z0-9_-]{21}[AQgw]"
+_WIRE_REV_RE = re.compile(rf"r1\.{WIRE_REV_DIGEST_RE}", re.ASCII)
+_LEGACY_REV_RE = re.compile(r"sha256:[a-f0-9]{64}", re.ASCII)
+
+
 def revision(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def wire_digest(raw_or_full: bytes | str) -> str:
+    digest = (hashlib.sha256(raw_or_full).digest()
+              if isinstance(raw_or_full, bytes) else bytes.fromhex(raw_or_full[7:]))
+    return base64.urlsafe_b64encode(digest[:16]).decode().rstrip("=")
+
+
+def wire_revision(raw_or_full: bytes | str) -> str:
+    return "r1." + wire_digest(raw_or_full)
+
+
+def verify_revision(supplied: str, full_rev: str, *, stale_code: str = "STALE_REVISION",
+                    stale_message: str | None = None) -> None:
+    if not isinstance(supplied, str):
+        raise EditError("INVALID_ARGUMENT", "Copy the complete revision token.")
+    if _WIRE_REV_RE.fullmatch(supplied):
+        matched = supplied == wire_revision(full_rev)
+    elif _LEGACY_REV_RE.fullmatch(supplied):
+        matched = supplied == full_rev
+    else:
+        raise EditError("INVALID_ARGUMENT", "Copy the complete revision token.")
+    if not matched:
+        extras = {} if stale_code == "STALE_PLAN" else {"current_revision": wire_revision(full_rev)}
+        default_msg = ("Recompute the split plan before applying."
+                       if stale_code == "STALE_PLAN" else "The note changed.")
+        raise EditError(stale_code, stale_message or default_msg, **extras)
 
 
 def body_offset(raw: bytes) -> int:

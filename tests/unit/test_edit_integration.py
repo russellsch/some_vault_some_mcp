@@ -26,7 +26,7 @@ async def test_preview_replay_reserves_revision_once(tmp_path, monkeypatch, writ
         args.update(old_string="a", new_string="é")
     else:
         args.update(patch="@@\n-a\n+é")
-    size = sum(len(v.encode()) for v in args.values()) + 71
+    size = sum(len(v.encode()) for v in args.values()) + 25
     monkeypatch.setattr(editing_tools, "MAX_ARGUMENT_BYTES", size - 1)
     rejected = await server.call_tool(writer, {**args, "dry_run": True})
     assert json.loads(rejected.content[0].text)["code"] == "LIMIT_EXCEEDED"
@@ -41,7 +41,9 @@ async def test_preview_replay_reserves_revision_once(tmp_path, monkeypatch, writ
 
 
 async def test_same_excerpt_and_refusal_at_budget_boundary(tmp_path):
-    path = "x"*171 + ".md"
+    folder = "d" * 130
+    (tmp_path / folder).mkdir()
+    path = f"{folder}/{'x' * 135}.md"
     (tmp_path / path).write_bytes(b"x")
     for dry_run in (False, True):
         with pytest.raises(EditError) as exc:

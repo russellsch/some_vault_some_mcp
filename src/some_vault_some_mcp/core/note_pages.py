@@ -8,7 +8,8 @@ import re
 from datetime import datetime
 
 from .note_navigation import _headings, _unsupported
-from .note_source import MIN_RESPONSE, EditError, Snapshot, body_offset, fits, json_text, wire_size
+from .note_source import (MIN_RESPONSE, WIRE_REV_DIGEST_RE, EditError, Snapshot, body_offset,
+                          fits, json_text, verify_revision, wire_digest, wire_revision, wire_size)
 
 
 def invalid_cursor():
@@ -23,8 +24,10 @@ def parse_cursor(cursor):
     if cursor is None:
         return None
     # Cursor fields are positioning hints. Every field is checked against live data.
-    match = re.fullmatch(r"p1\.([\w-]{22})\.([\w-]{43})\.([0-9]{1,19})\.([0-9]{1,19})\.([0-9]{14})?",
-                         cursor, re.ASCII)
+    match = re.fullmatch(
+        rf"p1\.([\w-]{{22}})\.({WIRE_REV_DIGEST_RE})\.([0-9]{{1,19}})\.([0-9]{{1,19}})\.([0-9]{{14}})?",
+        cursor, re.ASCII,
+    )
     if not match:
         raise invalid_cursor()
     binding, revision, pos, budget, clock = match.groups()
@@ -39,7 +42,7 @@ def parse_cursor(cursor):
 def _prefix(note, mode, section_id, descendants, clock, budget):
     scope = json_text([cursor_root.get(), mode, note.path, section_id, descendants, clock, budget]).encode()
     binding = _token(hashlib.sha256(scope).digest()[:16])
-    digest = _token(bytes.fromhex(note.revision[7:]))
+    digest = wire_digest(note.revision)
     return binding, digest
 
 
@@ -96,7 +99,7 @@ def _outline(note, pos, cursor_for, budget):
     sections, total = _sections(note, pos, budget // 100 + 1)
     if pos and pos >= total:
         raise invalid_cursor()
-    result = dict(kind="note_outline", resolved_path=note.path, revision=note.revision,
+    result = dict(kind="note_outline", resolved_path=note.path, revision=wire_revision(note.revision),
                   sections=[], next_cursor=None)
     if not fits(result, budget):
         raise _budget_error()
@@ -142,10 +145,9 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
                 or not MIN_RESPONSE <= budget <= note.limits.response):
             raise invalid_cursor()
         if saved != digest:
-            raise EditError("STALE_REVISION", "The note changed.", current_revision=note.revision)
+            raise EditError("STALE_REVISION", "The note changed.", current_revision=wire_revision(note.revision))
     elif expected_revision is not None:
-        if expected_revision != note.revision:
-            raise EditError("STALE_REVISION", "The note changed.", current_revision=note.revision)
+        verify_revision(expected_revision, note.revision)
     elif start_byte is not None or mode == "section":
         raise EditError("INVALID_ARGUMENT", "Supply expected_revision from a read or outline.")
     if not MIN_RESPONSE <= budget <= note.limits.response:
@@ -197,6 +199,7 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
         next_cursor=cursor_for(end),
     )
 
+    wire_rev = wire_revision(note.revision)
     compact = uri is None and mode in ("note", "daily")
     if compact:
         if parsed is None and start_byte is None and end - pos <= budget:
@@ -204,7 +207,7 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
             if date is not None:
                 complete["date"] = date
             if can_edit:
-                complete["revision"] = note.revision
+                complete["revision"] = wire_rev
             complete["content"] = raw.decode()
             if wire_size(json_text(complete)) <= budget:
                 return complete
@@ -214,7 +217,7 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
             if date is not None:
                 item["date"] = date
             if parsed is None:
-                item["revision"] = note.revision
+                item["revision"] = wire_rev
             item["source_bytes"] = len(raw)
             item["range"] = dict(start_byte=pos, end_byte=stop)
             item["content"] = raw[pos:stop].decode()
@@ -235,7 +238,7 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
         if date is not None:
             worst_current["date"] = date
         if parsed is None:
-            worst_current["revision"] = note.revision
+            worst_current["revision"] = wire_rev
         worst_current.update(
             source_bytes=len(raw),
             range=dict(start_byte=end, end_byte=end),
@@ -275,7 +278,7 @@ def page(note: Snapshot, *, mode="note", parsed=None, start_byte=None, expected_
         return result
 
     kind = "note_section" if mode == "section" else "note_page"
-    result = dict(kind=kind, resolved_path=note.path, revision=note.revision,
+    result = dict(kind=kind, resolved_path=note.path, revision=wire_rev,
                   continued_line_start=within_line(pos))
     if section_id is not None:
         result["section_id"] = section_id

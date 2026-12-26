@@ -170,6 +170,6 @@ async def test_small_errors_keep_recovery_coordinates(tmp_path):
             if name == "patch_note":
                 assert data["hunk"] == 1 and data["candidates"] == [{"line": 2}, {"line": 4}]
             else:
-                assert data["current_revision"].startswith("sha256:")
+                assert data["current_revision"].startswith("r1.")
                 assert data["candidates"] == [{"line": 1, "section_id": "s-0001"},
                                                {"line": 3, "section_id": "s-0002"}]

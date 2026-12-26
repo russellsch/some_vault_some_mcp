@@ -13,7 +13,7 @@ from anyio import to_thread
 
 from .core.atomic_write import ensure_parents, write_root
 from .core.exclusive_move import _has_exact_leaf
-from .core.note_source import EditError, fits, json_text, revision
+from .core.note_source import EditError, fits, json_text, revision, verify_revision
 from .core.note_split import build_plan, check_split_path, plan_page
 from .core.paths import EXCLUDED_DIRS, check_blocked_suffixes, ensure_md_extension
 from .core.privacy import classify, hidden, require_unchanged
@@ -142,8 +142,9 @@ async def _split(ctx, name, args):
             public, private_blocker = _review(ctx, plan)
             if excluded and private_blocker:
                 public.require_safe()
+            verify_revision(args["expected_revision"], plan.revision, stale_code="STALE_PLAN")
             handle = _plan_handle(ctx, public)
-            if handle == args["plan_id"] and plan.revision == args["expected_revision"]:
+            if handle == args["plan_id"]:
                 public.require_safe()
                 inspection = _owned_journals(ctx, owner)
                 preflight_status(plan, split_id, ctx.budget, inspection, shared=True)

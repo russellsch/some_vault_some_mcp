@@ -211,7 +211,7 @@ def test_cr06_long_line_continuation_progress_and_section_worst(tmp_path):
     assert jump_for(msnap, "n.md", 137, 138, mend) is not None  # at first_end: missed by page 1
 
     # 3) INVALID_PAGE_BUDGET on page 1 treated as distant -> short final-page seek still fits.
-    tiny = vault / ("x" * 160 + ".md")
+    tiny = vault / ("x" * 210 + ".md")
     tiny.write_bytes(b"a" * 500 + b"\nend\n")
     tsnap = read_snapshot(str(vault), tiny.name, limits=NoteLimits(512, 8 * 1024 * 1024))
     assert first_page_end(tsnap, can_edit=True) is None
@@ -219,14 +219,15 @@ def test_cr06_long_line_continuation_progress_and_section_worst(tmp_path):
     assert final_jump is not None and final_jump[0] == 501
 
     # 4) mode="section" preserves PR #55 schema (kind, revision, always-emitted booleans).
+    from some_vault_some_mcp.core.note_source import wire_revision
     sec = vault / "sec.md"
     sec.write_bytes(b"# Intro\n" + b"body\r\n" * 60)
     ssnap = read_snapshot(str(vault), "sec.md", limits=NoteLimits(512, 8 * 1024 * 1024))
-    sp1 = page(ssnap, mode="section", section_id="s-0001", expected_revision=ssnap.revision)
-    assert sp1["kind"] == "note_section" and sp1["revision"] == ssnap.revision
+    sp1 = page(ssnap, mode="section", section_id="s-0001", expected_revision=wire_revision(ssnap.revision))
+    assert sp1["kind"] == "note_section" and sp1["revision"] == wire_revision(ssnap.revision)
     assert sp1["continued_line_start"] is False and "continued_line_end" in sp1
     sp2 = page(ssnap, mode="section", section_id="s-0001", parsed=parse_cursor(sp1["next_cursor"]))
-    assert sp2["kind"] == "note_section" and sp2["revision"] == ssnap.revision
+    assert sp2["kind"] == "note_section" and sp2["revision"] == wire_revision(ssnap.revision)
 
 
 @pytest.mark.asyncio
@@ -304,3 +305,156 @@ async def test_cr02_unfiltered_single_vault_pre_v4_and_deterministic_ties(tmp_pa
             res = await _call(client, "search", mode=mode, query="alpha needle")
             assert [h["path"] for h in res["hits"]] == ["a.md", "b.md"]
             assert all(isinstance(h["score"], int) and 0 <= h["score"] <= 100 for h in res["hits"])
+
+
+@pytest.mark.asyncio
+async def test_cr05_r1_wire_revisions_validation_legacy_compat_and_journals(tmp_path):
+    """PR 2: canonical r1.<22 b64url>, [AQgw] + newline rejection, legacy sha256: across all 6 gates, journals."""
+    import re
+    from some_vault_some_mcp.core import split_transaction
+    from some_vault_some_mcp.core.note_navigation import find_in_note, section_range
+    from some_vault_some_mcp.core.note_pages import parse_cursor
+    from some_vault_some_mcp.core.note_source import (
+        EditError, revision, verify_revision, wire_revision,
+    )
+    from some_vault_some_mcp.tools import edit, split as split_tool
+
+    raw = b"# Travel\nThe train leaves at noon.\n"
+    full_rev = revision(raw)
+    r1_rev = wire_revision(raw)
+    assert r1_rev == "r1.5smu3b458bbBTd6wcG0gpQ"
+    assert re.fullmatch(r"r1\.[A-Za-z0-9_-]{21}[AQgw]", r1_rev, re.ASCII)
+
+    # 1) Canonical r1. and legacy sha256: pass; non-canonical pad bit (...R) and trailing newline fail INVALID_ARGUMENT.
+    verify_revision(r1_rev, full_rev)
+    verify_revision(full_rev, full_rev)
+    bad_pad = r1_rev[:-1] + "R"
+    for malformed in (bad_pad, r1_rev + "\n", full_rev + "\n", "r1.short", "sha256:deadbeef", ""):
+        with pytest.raises(EditError) as exc:
+            verify_revision(malformed, full_rev)
+        assert exc.value.code == "INVALID_ARGUMENT"
+
+    # Legacy 256-bit mismatch on trailing 128 bits must fail STALE_REVISION (never weaken legacy checks).
+    fake_legacy = full_rev[:-1] + ("0" if full_rev[-1] != "0" else "1")
+    with pytest.raises(EditError) as exc:
+        verify_revision(fake_legacy, full_rev)
+    assert exc.value.code == "STALE_REVISION" and exc.value.extras["current_revision"] == r1_rev
+
+    # 2) Exercise all 6 expected_revision gates + AMBIGUOUS_MATCH + stale p1/v1 cursor errors.
+    vault = tmp_path / "v"
+    vault.mkdir()
+    note = vault / "Doc.md"
+    doc_raw = b"# Dup\nalpha\n# Dup\nbeta\n" + b"pad\n" * 200
+    note.write_bytes(doc_raw)
+    doc_full = revision(doc_raw)
+    doc_r1 = wire_revision(doc_raw)
+
+    # Gate 1 & 2: edit_note + section_range (accepts both r1. and legacy sha256:, rejects bad_pad).
+    for token in (doc_r1, doc_full):
+        prev = await edit.edit_note(str(vault), "Doc.md", "alpha", "ALPHA",
+                                    section_id="s-0001", expected_revision=token, dry_run=True)
+        assert prev["source_revision"] == doc_r1 and prev["result_revision"].startswith("r1.")
+    with pytest.raises(EditError) as exc:
+        await edit.edit_note(str(vault), "Doc.md", "alpha", "ALPHA", expected_revision=bad_pad)
+    assert exc.value.code == "INVALID_ARGUMENT"
+
+    # AMBIGUOUS_MATCH emits r1. current_revision.
+    snap = read_snapshot(str(vault), "Doc.md")
+    with pytest.raises(EditError) as exc:
+        section_range(snap, "Dup", None, None)
+    assert exc.value.code == "AMBIGUOUS_MATCH" and exc.value.extras["current_revision"] == doc_r1
+
+    # Gate 3: note_pages seek + get_note_section accept both r1. and legacy sha256:; stale p1 cursor emits r1.
+    for token in (doc_r1, doc_full):
+        p = page(snap, start_byte=0, expected_revision=token)
+        assert p["revision"] == doc_r1
+        s = page(snap, mode="section", section_id="s-0001", expected_revision=token)
+        assert s["revision"] == doc_r1
+    with pytest.raises(EditError) as exc:
+        page(snap, start_byte=0, expected_revision=bad_pad)
+    assert exc.value.code == "INVALID_ARGUMENT"
+    cur_p1 = page(snap, max_bytes=512)["next_cursor"]
+    cur_v1 = find_in_note(str(vault), "Doc.md", "pad", max_bytes=600)["next_cursor"]
+    changed_raw = doc_raw + b"extra\n"
+    note.write_bytes(changed_raw)
+    changed_snap = read_snapshot(str(vault), "Doc.md")
+    with pytest.raises(EditError) as exc:
+        page(changed_snap, parsed=parse_cursor(cur_p1))
+    assert exc.value.code == "STALE_REVISION" and exc.value.extras["current_revision"] == wire_revision(changed_raw)
+    with pytest.raises(EditError) as exc:
+        find_in_note(str(vault), "Doc.md", "pad", max_bytes=600, cursor=cur_v1)
+    assert exc.value.code == "STALE_REVISION" and exc.value.extras["current_revision"] == wire_revision(changed_raw)
+
+    # Gate 4: tag-filtered edit_note preserves r1. current_revision on STALE_REVISION (both r1. & legacy sha256:),
+    # accepts matching legacy sha256:, and raises INVALID_ARGUMENT on bad_pad.
+    tf_cfg = VaultMcpConfig(vault_path=str(vault), db_path=str(tmp_path / "idx"),
+                            excluded_tags=frozenset({"private"}), enable_note_editing=True)
+    async with Client(build_server(tf_cfg, None)) as client:
+        for stale_tok in (doc_r1, doc_full):
+            stale_res = await client.call_tool_mcp("edit_note", dict(
+                path="Doc.md", old_string="alpha", new_string="ALPHA", expected_revision=stale_tok,
+            ))
+            assert stale_res.is_error
+            stale_data = json.loads(stale_res.content[0].text)
+            assert stale_data["code"] == "STALE_REVISION" and stale_data["current_revision"] == wire_revision(changed_raw)
+        ok_legacy = await client.call_tool_mcp("edit_note", dict(
+            path="Doc.md", old_string="alpha", new_string="ALPHA",
+            expected_revision=revision(changed_raw), dry_run=True,
+        ))
+        assert not ok_legacy.is_error and json.loads(ok_legacy.content[0].text)["source_revision"] == wire_revision(changed_raw)
+        bad_res = await client.call_tool_mcp("edit_note", dict(
+            path="Doc.md", old_string="alpha", new_string="ALPHA", expected_revision=bad_pad,
+        ))
+        assert bad_res.is_error and json.loads(bad_res.content[0].text)["code"] == "INVALID_ARGUMENT"
+
+    # Non-canonical [AQgw] pad-bit mutation in p1 / v1 cursors raises INVALID_CURSOR (not STALE_REVISION).
+    p1_parts = cur_p1.split(".")
+    p1_parts[2] = p1_parts[2][:-1] + "R"
+    with pytest.raises(EditError) as exc:
+        parse_cursor(".".join(p1_parts))
+    assert exc.value.code == "INVALID_CURSOR"
+    v1_prefix, v1_tail = cur_v1.rsplit(".", 1)
+    v1_head, v1_dig = v1_prefix.rsplit(".", 1)
+    bad_v1 = f"{v1_head}.{v1_dig[:-1]}R.{v1_tail}"
+    with pytest.raises(EditError) as exc:
+        find_in_note(str(vault), "Doc.md", "pad", max_bytes=600, cursor=bad_v1)
+    assert exc.value.code == "INVALID_CURSOR"
+
+    # Gate 5 & 6 (via MCP shared_mutations._split AND direct split_tool):
+    # plan_page emits r1. without mutating 256-bit manifest; MCP apply rejects bad_pad even with stale plan_id,
+    # accepts legacy sha256:, preserves 256-bit child frontmatter source_revision and journal, and recovers cleanly.
+    from some_vault_some_mcp.core import note_split
+
+    split_vault = tmp_path / "sv"
+    split_vault.mkdir()
+    big_raw = b"# One\n\nBody one.\n\n# Two\n\nBody two.\n"
+    (split_vault / "Big.md").write_bytes(big_raw)
+    scfg = VaultMcpConfig(vault_path=str(split_vault), enable_note_editing=True,
+                          enable_note_split_apply=True, note_split_grammar="basic-v1")
+    built = note_split.build_plan(scfg, "Big.md", max_bytes=20)
+    paged = note_split.plan_page(built, None, scfg.max_read_response_bytes, shared=False)
+    assert paged["revision"].startswith("r1.") and paged["hub_revision"].startswith("r1.")
+    assert all(child["revision"].startswith("r1.") for child in paged["children"])
+    assert built.manifest["revision"].startswith("sha256:")
+    assert all(child["revision"].startswith("sha256:") for child in built.manifest["children"])
+    assert all("source_revision: sha256:" in raw_child.decode() for raw_child in built.children.values())
+
+    async with Client(build_server(scfg, None)) as client:
+        plan_mcp = await _call(client, "plan_note_split", path="Big.md", max_bytes=20)
+        assert plan_mcp["revision"] == wire_revision(big_raw)
+        bad_apply = await client.call_tool_mcp("apply_note_split", dict(
+            path="Big.md", plan_id="stale-plan-id", expected_revision=bad_pad, max_bytes=20,
+        ))
+        assert bad_apply.is_error and json.loads(bad_apply.content[0].text)["code"] == "INVALID_ARGUMENT"
+        # Apply via MCP using legacy 256-bit sha256: succeeds through shared_mutations.py:145.
+        applied = await _call(client, "apply_note_split", path="Big.md",
+                              plan_id=plan_mcp["plan_id"], expected_revision=revision(big_raw), max_bytes=20)
+        assert applied["state"] == "HUB_COMMITTED"
+
+    journal_path = split_vault / split_transaction.ROOT / applied["split_id"] / "journal.json"
+    journal_text = journal_path.read_text()
+    assert "sha256:" in journal_text and "r1." not in journal_text
+    assert split_transaction.recover_note_splits(scfg) is None
+    entries, warning = split_transaction.inspect_journals(scfg)
+    assert not warning and entries[applied["split_id"]][0] == "HUB_COMMITTED"
+

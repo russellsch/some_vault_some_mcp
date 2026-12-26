@@ -12,7 +12,7 @@ from fastmcp import Client
 from some_vault_some_mcp import cli, server
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import embeddings, indexer, watcher
-from some_vault_some_mcp.core.note_source import revision
+from some_vault_some_mcp.core.note_source import wire_revision
 from some_vault_some_mcp.shared_server import build_shared_server
 from tests.integration.test_shared_search import Provider
 from tests.integration.test_shared_server import call, setup
@@ -29,9 +29,9 @@ async def check_edits(client, note):
     assert json.loads(await refuse(client, "edit_note", **args))["code"] == "INVALID_ARGUMENT"
     stale = await refuse(client, "edit_note", **args, expected_revision=outline["revision"])
     assert json.loads(stale)["code"] == "STALE_REVISION"
-    assert json.loads(stale)["current_revision"] == revision(reordered)
+    assert json.loads(stale)["current_revision"] == wire_revision(reordered)
     assert note.read_bytes() == reordered
-    await call(client, "edit_note", **args, expected_revision=revision(reordered))
+    await call(client, "edit_note", **args, expected_revision=wire_revision(reordered))
     assert note.read_bytes() == b"# B\nx\n# A\ny\n"
     await refuse(client, "edit_note", path=note.name, old_string="y", new_string="#private", dry_run=True)
 
