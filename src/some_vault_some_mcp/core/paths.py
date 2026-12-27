@@ -192,7 +192,7 @@ def resolve_internal(vault_path: str, relative_path: str) -> str:
     return str(candidate)
 
 
-def _walk_files(vault_path: str, suffix: str) -> list[str]:
+def _walk_files(vault_path: str, suffix: str, *, allow_file_symlink: bool = True) -> list[str]:
     from ..shared_storage import canonical_relative, physical_root
 
     try:
@@ -220,7 +220,8 @@ def _walk_files(vault_path: str, suffix: str) -> list[str]:
             if is_index_excluded(rel):
                 continue
             try:
-                actual = canonical_relative(root, rel, allow_hardlinks=True, allow_file_symlink=True,
+                actual = canonical_relative(root, rel, allow_hardlinks=True,
+                                            allow_file_symlink=allow_file_symlink,
                                             literal_backslash=True)
                 if (root / actual).is_file() and _single_vault_link(root, actual, (root / actual).stat()):
                     results.append(rel)
@@ -306,6 +307,6 @@ def ensure_canvas_extension(path: str) -> str:
 
 def walk_canvas(vault_path: str) -> list[str]:
     """Return vault-relative paths of all .canvas files, excluding
-    index-excluded folders (see is_index_excluded) and any file whose real path
-    escapes the vault (symlink boundary)."""
-    return _walk_files(vault_path, ".canvas")
+    index-excluded folders (see is_index_excluded) and symlinked .canvas files
+    (matching MCP list_canvases)."""
+    return _walk_files(vault_path, ".canvas", allow_file_symlink=False)

@@ -232,7 +232,7 @@ def tool_catalog(config, navigation_only):
     def find_broken_links(folder: str | None = None, max_results: _PositiveLimit = 200):
         ...
 
-    _reg("find_broken_links", "Find wikilinks pointing at notes that don't exist.", find_broken_links)
+    _reg("find_broken_links", "Find wikilinks pointing at notes or canvases that don't exist.", find_broken_links)
 
     def get_graph_neighbors(path: str, depth: Annotated[StrictInt, Field(ge=1, le=5)] = 1,
                             direction: Literal["inbound", "outbound", "both"] = "both"):

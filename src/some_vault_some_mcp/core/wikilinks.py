@@ -11,6 +11,8 @@ Returns None if no match found.
 
 import re
 from array import array
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from markdown_it import MarkdownIt
@@ -68,8 +70,8 @@ def iter_wikilinks(content: str):
 
 def _shared_depth(a: str, b: str) -> int:
     """Count leading path segments shared between two paths."""
-    parts_a = a.lower().split("/")
-    parts_b = b.lower().split("/")
+    parts_a = a.casefold().split("/")
+    parts_b = b.casefold().split("/")
     depth = 0
     for x, y in zip(parts_a, parts_b):
         if x == y:
@@ -79,11 +81,106 @@ def _shared_depth(a: str, b: str) -> int:
     return depth
 
 
+@dataclass(frozen=True)
+class CanvasIndex:
+    exact: frozenset[str]
+    by_fold: dict[str, str]
+    by_name: dict[str, tuple[str, ...]]
+    canvas_md: tuple[str, ...] | None = None
+
+    def __bool__(self) -> bool:
+        return bool(self.exact)
+
+
+def build_canvas_index(
+    canvas_paths: Sequence[str],
+    note_paths: Sequence[str] | None = None,
+) -> CanvasIndex:
+    """Pre-index canvas paths for O(1) exact and basename wikilink resolution."""
+    exact = frozenset(canvas_paths)
+    by_fold: dict[str, str] = {}
+    buckets: dict[str, list[str]] = {}
+    for p in exact:
+        folded = p.casefold()
+        prev = by_fold.get(folded)
+        if prev is None or p < prev:
+            by_fold[folded] = p
+        buckets.setdefault(p.rsplit("/", 1)[-1].casefold(), []).append(p)
+    canvas_md = (
+        tuple(p for p in note_paths if p.lower().endswith(".canvas.md"))
+        if note_paths is not None
+        else None
+    )
+    return CanvasIndex(
+        exact=exact,
+        by_fold=by_fold,
+        by_name={k: tuple(v) for k, v in buckets.items()},
+        canvas_md=canvas_md,
+    )
+
+
+def _parent_dir(path: str) -> str:
+    return path.rpartition("/")[0] or "."
+
+
+def _resolve_canvas_wikilink(
+    clean: str,
+    current_note_path: str,
+    index: CanvasIndex,
+) -> str | None:
+    """Resolve an explicit-extension wikilink target against a CanvasIndex."""
+    rooted = clean.startswith("/")
+    target = clean[1:] if rooted else clean
+    if target in index.exact:
+        return target
+    if (hit := index.by_fold.get(target.casefold())) is not None:
+        return hit
+    if rooted:
+        return None
+
+    src_dir = _parent_dir(current_note_path)
+    if "/" in target:
+        target_name = target.rsplit("/", 1)[-1]
+        target_fold = "/" + target.casefold()
+        matches = [
+            c for c in index.by_name.get(target_name.casefold(), ())
+            if c.casefold().endswith(target_fold)
+        ]
+        if not matches:
+            return None
+        return min(
+            matches,
+            key=lambda c: (
+                -_shared_depth(src_dir, _parent_dir(c)),
+                not c.endswith("/" + target),
+                c.rsplit("/", 1)[-1] != target_name,
+                len(c),
+                c,
+            ),
+        )
+
+    candidates = index.by_name.get(target.casefold(), ())
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    return min(
+        candidates,
+        key=lambda c: (
+            -_shared_depth(src_dir, _parent_dir(c)),
+            c.rsplit("/", 1)[-1] != target,
+            len(c),
+            c,
+        ),
+    )
+
+
 def resolve_wikilink(
     link: str,
     current_note_path: str,
     all_note_paths: list[str],
     alias_map: dict[str, str] | None = None,
+    all_canvas_paths: Sequence[str] | CanvasIndex | None = None,
 ) -> str | None:
     """Resolve a wikilink target to an actual vault-relative file path.
 
@@ -92,11 +189,32 @@ def resolve_wikilink(
     current_note_path: vault-relative path of the note containing the link.
     all_note_paths: list of all vault-relative .md paths.
     alias_map: optional {alias_lower: note_path} dict for alias resolution.
+    all_canvas_paths: optional discoverable .canvas paths or pre-built CanvasIndex.
     """
     # Strip heading anchors and block refs
     clean = link.split("#")[0].split("^")[0].strip()
     if not clean:
         return None
+
+    if all_canvas_paths is not None and clean.lower().endswith(".canvas"):
+        if all_canvas_paths:
+            index = (
+                all_canvas_paths
+                if isinstance(all_canvas_paths, CanvasIndex)
+                else build_canvas_index(all_canvas_paths)
+            )
+            if (hit := _resolve_canvas_wikilink(clean, current_note_path, index)) is not None:
+                return hit
+        if clean.startswith("/"):
+            return None
+        if isinstance(all_canvas_paths, CanvasIndex) and all_canvas_paths.canvas_md is not None:
+            canvas_md = all_canvas_paths.canvas_md
+        else:
+            canvas_md = [p for p in all_note_paths if p.lower().endswith(".canvas.md")]
+        if canvas_md:
+            if (hit := _resolve_canvas_wikilink(clean + ".md", current_note_path, build_canvas_index(canvas_md))) is not None:
+                return hit
+        return alias_map.get(clean.lower()) if alias_map else None
 
     literal = clean if clean.lower().endswith(".md") else clean + ".md"
     if literal in all_note_paths:

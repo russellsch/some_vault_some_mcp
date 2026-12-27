@@ -997,3 +997,80 @@ async def test_single_vault_scan_allows_atomic_edits_and_retries_after_transacti
             assert index.call_args.kwargs["only_files"] == {"Inbox.md"}
         finally:
             handler.stop()
+
+
+@pytest.mark.asyncio
+async def test_shared_canvas_links_policy_privacy_symlinks_and_features(setup, tmp_path, monkeypatch):
+    work, _, data, start = setup
+    (work / "Public").mkdir()
+    (work / "Private").mkdir()
+    # Oversized canvas (> max_source_bytes=256) and uppercase .CANVAS with fake wikilink
+    (work / "Public" / "Board.canvas").write_text('{"text":"' + "x" * 300 + '"}')
+    (work / "Public" / "Upper.CANVAS").write_text('{"text":"[[not-a-note]]"}')
+    (work / "Private" / "Board.canvas").write_text("{}")
+    (work / "Private" / "Secret.canvas").write_text("{}")
+    # Closer denied Private/Board.canvas vs allowed Public/Board.canvas
+    (work / "Private" / "PublicRef.md").write_text(
+        "[[Board.canvas]] [[Private/Secret.canvas]] [[Upper.CANVAS]] "
+        "[[SymIn.canvas]] [[SymOut.canvas]] [[Hard.canvas]] [[Hidden.canvas]] [[AliasHidden.canvas]]\n"
+    )
+    # Hidden tagged .canvas.md and aliased note must not leak via .md fallthrough
+    (work / "Public" / "Hidden.canvas.md").write_text("#private\nsecret")
+    (work / "Public" / "TaggedAlias.md").write_text("---\naliases: [AliasHidden.canvas]\n---\n#private\nsecret")
+    outside = work.parent / "outside.canvas"
+    outside.write_text("{}")
+    os.symlink(work / "Public" / "Board.canvas", work / "Public" / "SymIn.canvas")
+    os.symlink(outside, work / "Public" / "SymOut.canvas")
+    os.link(work / "Private" / "Secret.canvas", work / "Public" / "Hard.canvas")
+
+    # discover-only on Public/ (no read on .canvas), read on Private/PublicRef.md and Public/TaggedAlias.md
+    # (so TaggedAlias.md would resolve as an alias if excluded_tags failed), denied on Private/*.canvas
+    data["vaults"]["work"]["privacy"] = {"excluded_tags": ["private"]}
+    data["identities"]["user"]["access"]["work"] = [
+        {"folder": "Public/", "allow": ["discover"]},
+        {"note": "Public/TaggedAlias.md", "allow": ["read"]},
+        {"note": "Private/PublicRef.md", "allow": ["read"]},
+    ]
+    with start() as service:
+        service.runtimes["work"].config.max_source_bytes = 256
+        async with Client(build_shared_server(service, "user")) as user:
+            broken = await call(user, "find_broken_links", vault="work")
+            assert "partial" not in broken
+            broken_targets = [r["target_link"] for r in broken["results"]]
+            assert broken_targets == [
+                "Private/Secret.canvas", "SymIn.canvas", "SymOut.canvas",
+                "Hard.canvas", "Hidden.canvas", "AliasHidden.canvas",
+            ]
+            out = await call(user, "get_outlinks", vault="work", path="Private/PublicRef.md")
+            assert "partial" not in out
+            assert [e["resolved_path"] for e in out["valid"]] == ["Public/Board.canvas", "Public/Upper.CANVAS"]
+            assert [e["target"] for e in out["broken"]] == broken_targets
+
+    # Renamed list_canvases preserves canvas resolution
+    overrides = tmp_path / "overrides.yaml"
+    overrides.write_text("tools:\n  list_canvases:\n    name: canvases\n")
+    monkeypatch.setenv("VAULT_MCP_OVERRIDES", str(overrides))
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            out = await call(user, "get_outlinks", vault="work", path="Private/PublicRef.md")
+            assert [e["resolved_path"] for e in out["valid"]] == ["Public/Board.canvas", "Public/Upper.CANVAS"]
+
+    # Disabled list_canvases blocks canvas resolution in both tools
+    overrides.write_text("disabled:\n  - list_canvases\n")
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            broken = await call(user, "find_broken_links", vault="work")
+            assert "Board.canvas" in [r["target_link"] for r in broken["results"]]
+            out = await call(user, "get_outlinks", vault="work", path="Private/PublicRef.md")
+            assert out["valid"] == []
+
+    # features.canvas: false blocks canvas resolution in both tools even with full "/" access
+    monkeypatch.delenv("VAULT_MCP_OVERRIDES")
+    data["vaults"]["work"]["features"] = {"canvas": False}
+    data["identities"]["user"]["access"]["work"] = [{"folder": "/", "allow": ["read", "discover"]}]
+    with start() as service:
+        async with Client(build_shared_server(service, "user")) as user:
+            broken = await call(user, "find_broken_links", vault="work")
+            assert "Board.canvas" in [r["target_link"] for r in broken["results"]]
+            out = await call(user, "get_outlinks", vault="work", path="Private/PublicRef.md")
+            assert out["valid"] == []
