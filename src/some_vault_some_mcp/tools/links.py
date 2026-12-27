@@ -2,11 +2,18 @@
 
 import logging
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 
 from some_vault_some_mcp.core.frontmatter import extract_aliases
-from some_vault_some_mcp.core.paths import resolve_note_path, walk_vault
-from some_vault_some_mcp.core.wikilinks import extract_wikilinks, iter_wikilinks, resolve_wikilink
+from some_vault_some_mcp.core.paths import resolve_note_path, walk_canvas
+from some_vault_some_mcp.core.wikilinks import (
+    CanvasIndex,
+    build_canvas_index,
+    extract_wikilinks,
+    iter_wikilinks,
+    resolve_wikilink,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +70,28 @@ def get_backlinks(vault_path: str, path: str) -> list[dict]:
     return results
 
 
-def get_outlinks(vault_path: str, path: str) -> dict:
+def _is_canvas_target(target_base: str) -> bool:
+    return target_base.split("^", 1)[0].strip().lower().endswith(".canvas")
+
+
+def _canvas_loader(vault_path, all_notes: Sequence[str], canvases: Sequence[str] | None):
+    if canvases is None and isinstance(vault_path, tuple):
+        return lambda _target_base: None
+    index: CanvasIndex | None = None
+
+    def get(target_base: str) -> CanvasIndex | None:
+        nonlocal index
+        if not _is_canvas_target(target_base):
+            return None
+        if index is None:
+            raw = canvases if canvases is not None else walk_canvas(vault_path)
+            index = build_canvas_index(raw, all_notes)
+        return index
+
+    return get
+
+
+def get_outlinks(vault_path: str, path: str, *, canvases: Sequence[str] | None = None) -> dict:
     """Return {valid, broken, embeds} lists for outgoing links from a note."""
     all_notes, contents = _load_vault(vault_path)
     alias_map = _build_alias_map(all_notes, contents)
@@ -74,6 +102,7 @@ def get_outlinks(vault_path: str, path: str) -> dict:
 
     content = contents.get(target, "")
     links = extract_wikilinks(content)
+    canvas_for = _canvas_loader(vault_path, all_notes, canvases)
 
     valid = []
     broken = []
@@ -83,7 +112,7 @@ def get_outlinks(vault_path: str, path: str) -> dict:
         target_base = link["target"].split("#")[0].strip()
         if not target_base:
             continue
-        resolved = resolve_wikilink(target_base, target, all_notes, alias_map)
+        resolved = resolve_wikilink(target_base, target, all_notes, alias_map, canvas_for(target_base))
         entry = {
             "target": link["target"],
             "resolved_path": resolved,
@@ -161,8 +190,10 @@ def find_broken_links(
     vault_path: str,
     folder: str | None = None,
     max_results: int = 200,
+    *,
+    canvases: Sequence[str] | None = None,
 ) -> list[dict]:
-    """Find wikilinks pointing at non-existent notes."""
+    """Find wikilinks pointing at non-existent notes or canvases."""
     all_notes, contents = _load_vault(vault_path)
     alias_map = _build_alias_map(all_notes, contents)
 
@@ -172,6 +203,7 @@ def find_broken_links(
 
     if max_results <= 0:
         return []
+    canvas_for = _canvas_loader(vault_path, all_notes, canvases)
     broken: list[dict] = []
     for note in scan_notes:
         content = contents.get(note, "")
@@ -179,7 +211,7 @@ def find_broken_links(
             target_base = link["target"].split("#")[0].strip()
             if not target_base:
                 continue
-            resolved = resolve_wikilink(target_base, note, all_notes, alias_map)
+            resolved = resolve_wikilink(target_base, note, all_notes, alias_map, canvas_for(target_base))
             if not resolved:
                 broken.append({
                     "source_path": note,

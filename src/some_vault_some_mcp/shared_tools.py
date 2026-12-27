@@ -197,14 +197,25 @@ def browse(ctx, name, args, uri):
         report = json_text({key: item.model_dump(mode="json", by_alias=True, exclude_unset=True)})
         return json.loads(text_page(report, args.get("cursor"), ctx.budget, scope))
     if name in GRAPH:
-        candidates = set(ctx.paths(action="discover"))
+        supports_canvases = name in {"find_broken_links", "get_outlinks"}
+        include_canvases = supports_canvases and "list_canvases" in ctx.names
+        canvases = []
+        if include_canvases:
+            md_candidates = set()
+            for rel in ctx.paths((".md", ".canvas"), action="discover"):
+                if rel.lower().endswith(".canvas"):
+                    canvases.append(rel)
+                else:
+                    md_candidates.add(rel)
+        else:
+            md_candidates = set(ctx.paths(action="discover"))
         if "path" in args:
             rel = ctx.resolve(args["path"])
             args["path"] = rel
-            candidates.add(rel)
+            md_candidates.add(rel)
         paths = []
         contents = {}
-        for rel in sorted(candidates):
+        for rel in sorted(md_candidates):
             actions = ctx.actions(rel)
             if "discover" not in actions:
                 if rel == args.get("path"):
@@ -225,7 +236,8 @@ def browse(ctx, name, args, uri):
         if name == "find_broken_links":
             limit = args.get("max_results", 200)
             args["max_results"] = limit + 1
-        result = getattr(links, name)((paths, contents), **args)
+        call_args = {**args, "canvases": canvases} if supports_canvases else args
+        result = getattr(links, name)((paths, contents), **call_args)
         if isinstance(result, list):
             report = _bounded(ctx, "results", result, limit, partial=partial)
             if limit and len(result) > limit:

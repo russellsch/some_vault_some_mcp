@@ -244,3 +244,74 @@ def test_get_graph_neighbors_entries_have_depth_and_direction(linked_vault):
         assert "depth" in n
         assert "direction" in n
         assert n["depth"] == 1
+
+
+def test_canvas_links_outlinks_broken_folder_path_and_orphans(tmp_path):
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "diagrams").mkdir()
+    (tmp_path / "diagrams" / "Board.canvas").write_text("{}", encoding="utf-8")
+    (tmp_path / "notes" / "Index.md").write_text(
+        "Link [[Board.canvas]], embed ![[diagrams/Board.canvas|Arch]], missing [[Missing.canvas]].\n",
+        encoding="utf-8",
+    )
+
+    out = get_outlinks(tmp_path, "notes/Index")
+    assert out["valid"] == [{
+        "target": "Board.canvas",
+        "resolved_path": "diagrams/Board.canvas",
+        "is_valid": True,
+        "is_embed": False,
+    }]
+    assert out["embeds"] == [{
+        "target": "diagrams/Board.canvas",
+        "resolved_path": "diagrams/Board.canvas",
+        "is_valid": True,
+        "is_embed": True,
+    }]
+    assert [b["target"] for b in out["broken"]] == ["Missing.canvas"]
+
+    # pathlib.Path and folder-scoped scan both keep canvas targets vault-wide
+    broken = find_broken_links(tmp_path, folder="notes")
+    assert [b["target_link"] for b in broken] == ["Missing.canvas"]
+
+    # find_orphans stays strictly Markdown-only
+    orphans = find_orphans(str(tmp_path))
+    assert orphans["total_notes"] == 1
+    assert all(not p.endswith(".canvas") for key in ("fully_isolated", "no_backlinks", "no_outlinks") for p in orphans[key])
+
+
+def test_canvas_lazy_loader_behavior(tmp_path, monkeypatch):
+    from some_vault_some_mcp.tools import links as links_mod
+
+    calls = 0
+    real_walk = links_mod.walk_canvas
+
+    def spy(vault_path):
+        nonlocal calls
+        calls += 1
+        return real_walk(vault_path)
+
+    monkeypatch.setattr(links_mod, "walk_canvas", spy)
+
+    # 1) No .canvas links (including .canvas.md): never calls walk_canvas
+    (tmp_path / "Board.canvas.md").write_text("note", encoding="utf-8")
+    (tmp_path / "a.md").write_text("See [[Board.canvas.md]] and [[^ref.canvas]].\n", encoding="utf-8")
+    assert find_broken_links(str(tmp_path)) == [{"source_path": "a.md", "target_link": "^ref.canvas", "line": 1}]
+    assert calls == 0
+
+    # 2) Zero-canvas vault with multiple broken .canvas links: calls walk_canvas once
+    (tmp_path / "b.md").write_text("[[One.canvas]] [[Two.canvas]] [[Three.canvas]]\n", encoding="utf-8")
+    assert len(find_broken_links(str(tmp_path), folder=None)) == 4
+    assert calls == 1
+
+    # 3) [[Board.canvas^block]] as sole canvas link triggers walk_canvas
+    calls = 0
+    (tmp_path / "Board.canvas").write_text("{}", encoding="utf-8")
+    (tmp_path / "c.md").write_text("[[Board.canvas^blk]]\n", encoding="utf-8")
+    out = get_outlinks(str(tmp_path), "c")
+    assert calls == 1 and out["valid"][0]["resolved_path"] == "Board.canvas"
+
+    # 4) Tuple caller with canvases=None never walks disk
+    calls = 0
+    broken = find_broken_links((["c.md"], {"c.md": "[[Board.canvas]]\n"}))
+    assert calls == 0 and len(broken) == 1

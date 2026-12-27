@@ -240,7 +240,7 @@ All six features default to enabled in shared mode. A vault's `features` value t
 
 | Feature | Effect when disabled |
 |---|---|
-| `canvas` | Hides Canvas tools. |
+| `canvas` | Hides Canvas tools and skips `.canvas` target resolution in graph links. |
 | `daily_notes` | Hides daily tools and the daily resource. Ordinary note access still follows policy. |
 | `graph` | Hides graph tools. Vault-wide link maintenance on moves continues. |
 | `editing` | Hides `edit_note` and `patch_note`. Literal lookup remains available. |
@@ -637,7 +637,7 @@ Find disconnected notes - no inbound links, no outbound links, or both.
 
 #### `find_broken_links`
 
-Find wikilinks pointing at notes that don't exist.
+Find wikilinks pointing at notes or canvases that don't exist.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
