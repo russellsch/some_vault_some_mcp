@@ -8,6 +8,7 @@ and mount "rw".  EMBEDDING_PROVIDER=mock so no Ollama needed.
 import json
 import os
 import shutil
+import subprocess
 import time
 import urllib.request
 from pathlib import Path
@@ -659,3 +660,44 @@ async def test_paged_read_and_lookup_on_writable_mount(mcp_rw_url):
     assert "".join(parts) == raw
     result = await _mcp_call(mcp_rw_url, "find_in_note", {"path": "Paged", "query": "needle"})
     assert result["matches"][0]["line"] == 3001
+
+
+def test_git_autosave_preserves_working_branch(docker_image, tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+    def git(*args, check=True):
+        return subprocess.run(["git", "-C", str(vault), *args], env=env, check=check,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+
+    git("init", "-q")
+    git("config", "user.name", "Autosave Test")
+    git("config", "user.email", "autosave@example.invalid")
+    note = vault / "Note.md"
+    note.write_bytes(b"original\n")
+    git("add", "Note.md")
+    git("commit", "-qm", "Initial note")
+    head = git("rev-parse", "HEAD").stdout
+    index = (vault / ".git" / "index").read_bytes()
+    note.write_bytes(b"saved outside MCP\n")
+
+    container = (_start_container(docker_image, str(vault), "rw")
+                 .with_env("VAULT_GIT_AUTO_COMMIT", "true")
+                 .with_env("VAULT_GIT_AUTO_COMMIT_INTERVAL_SECONDS", "1")
+                 .with_env("HOME", "/tmp")
+                 .with_env("LANCE_DB_PATH", "/tmp/vault.lance"))
+    if hasattr(os, "getuid"):
+        container.with_kwargs(user=f"{os.getuid()}:{os.getgid()}")
+    with container:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            snapshot = git("show", "refs/vault-mcp/autosave:Note.md", check=False)
+            if snapshot.returncode == 0:
+                break
+            time.sleep(1)
+        assert snapshot.returncode == 0, container.get_logs()
+        assert snapshot.stdout == b"saved outside MCP\n"
+        assert git("rev-parse", "HEAD").stdout == head
+        assert (vault / ".git" / "index").read_bytes() == index

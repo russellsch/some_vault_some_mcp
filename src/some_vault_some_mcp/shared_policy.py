@@ -13,7 +13,7 @@ from pathlib import Path
 import yaml
 
 from . import shared_storage
-from .config import ToolOverride
+from .config import ToolOverride, validate_auto_commit
 from .core.paths import EXCLUDED_DIRS, valid_component
 from .core.privacy import normalize_tag
 
@@ -63,6 +63,8 @@ class Vault:
     path: str
     features: dict[str, bool]
     excluded_tags: frozenset[str] = frozenset()
+    git_auto_commit_enabled: bool = False
+    git_auto_commit_interval_seconds: int = 300
 
 
 @dataclass(frozen=True)
@@ -675,6 +677,7 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
     if not path:
         raise ValueError("Set VAULT_CONFIG to the shared policy file")
     conflicting = {"VAULT_PATH", "LANCE_DB_PATH", "VAULT_API_KEY", "VAULT_ALLOW_UNAUTH_SSE", "VAULT_EXCLUDED_TAGS",
+                   "VAULT_GIT_AUTO_COMMIT", "VAULT_GIT_AUTO_COMMIT_INTERVAL_SECONDS",
                    "VAULT_ENABLE_NOTE_EDITING", "VAULT_ENABLE_NOTE_SPLIT_APPLY", "VAULT_NOTE_SPLIT_GRAMMAR"}
     conflicts = conflicting & os.environ.keys()
     if conflicts:
@@ -690,9 +693,12 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
         _id(vault_id, "Vault ID")
         if not valid_component(vault_id) or vault_id.lower() in {key.lower() for key in vaults}:
             raise ValueError("Vault IDs must have distinct storage names")
-        raw = _mapping(spec, "Vault", {"path", "features", "privacy"})
+        raw = _mapping(spec, "Vault", {"path", "features", "privacy", "git_auto_commit"})
+        auto_commit = _mapping(raw.get("git_auto_commit", {}), "git_auto_commit", {"enabled", "interval_seconds"})
+        enabled, interval = auto_commit.get("enabled", False), auto_commit.get("interval_seconds", 300)
+        validate_auto_commit(enabled, interval)
         vaults[vault_id] = Vault(_absolute(raw.get("path"), "Vault path"),
-                                 feature_defaults | _features(raw.get("features", {})), _privacy(raw))
+                                 feature_defaults | _features(raw.get("features", {})), _privacy(raw), enabled, interval)
     if not vaults:
         raise ValueError("Configure at least one vault")
 

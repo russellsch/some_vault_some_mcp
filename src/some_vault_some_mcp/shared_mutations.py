@@ -190,12 +190,14 @@ async def _split(ctx, name, args):
         raise
 
 
-def managed_link(config, rel):
+def managed_link(config, rel, *, opened=None):
     """Verify that a live hard link is paired with the recorded private output."""
     with suppress(OSError, EditError, ValueError, KeyError, TypeError, IndexError):
         with Storage(config.vault_path, config.root_identity) as store:
             live = store.stat(rel)
             if not live or live.st_nlink != 2 or not store.stat(ROOT):
+                return False
+            if opened is not None and (opened.st_nlink != 2 or not os.path.samestat(opened, live)):
                 return False
             for split_id in store.entries(ROOT):
                 if not ID.fullmatch(split_id):

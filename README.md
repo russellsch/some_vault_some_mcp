@@ -28,6 +28,7 @@ Warning: This is a hot vibe coded mess, user beware
 
 - Python 3.11+
 - [uv](https://docs.astral.sh/uv/) (for `uvx`)
+- Git, only when optional Git autosave is enabled (included in the Docker image)
 
 ## Quick start
 
@@ -271,6 +272,69 @@ With tag exclusions, index status shows readiness only. The first indexed launch
 
 **The index and embedding provider can receive private note contents.** Choose a provider trusted with the whole vault. Keep the index outside the vault and restrict direct access to files, backups, credentials and other servers. Before changing protection, finish recovery with clients disconnected and check earlier split outputs individually. New exclusions do not retroactively propagate tags to siblings. Stop affected clients before rolling back to a server without tag filtering.
 
+## Optional Git autosave
+
+Git autosave records local snapshots while the server runs. It is disabled by default.
+The vault must be the root of an ordinary Git repository with at least one commit.
+Linked worktrees, submodules, nested repositories, shallow clones and partial clones are unsupported.
+
+For one vault, set these environment variables and restart the server:
+
+```sh
+VAULT_GIT_AUTO_COMMIT=true
+VAULT_GIT_AUTO_COMMIT_INTERVAL_SECONDS=300
+```
+
+In shared mode, configure each vault separately in `VAULT_CONFIG`:
+
+```yaml
+vaults:
+  work:
+    path: /home/alex/Notes/Work
+    git_auto_commit:
+      enabled: true
+      interval_seconds: 300
+```
+
+The interval must be a positive integer within the platform timer range.
+The first interval creates a baseline snapshot. Later intervals create snapshots only when eligible content changes.
+Autosave includes notes, canvases and attachments from all editing sources.
+It runs independently of semantic indexing and stays inactive in navigation-only mode.
+
+Snapshots use `refs/vault-mcp/autosave`. Autosave leaves the working branch, index and manual staging unchanged.
+Inspect the local history with:
+
+```sh
+git log refs/vault-mcp/autosave
+git show refs/vault-mcp/autosave:Notes/Example.md
+```
+
+Before enabling autosave, consider what the repository retains:
+
+- Snapshots include private-tag notes and `.obsidian` settings unless Git ignores them. MCP access rules do not limit snapshot contents.
+- Ignore rules apply to untracked files. Already tracked files remain eligible, except for mandatory private-state exclusions.
+- Server state, transaction files, private staging files and trash are excluded, even if tracked. Symlinks are not followed.
+- Deleting a live file does not erase earlier snapshots. Disabling autosave also retains existing snapshots.
+- Autosaves are unsigned and use raw file bytes. They bypass Git hooks and filters, including Git LFS filters.
+- This feature supports trusted repositories owned by the operator. It does not authenticate history against malicious changes by that operator.
+
+Configure `user.name` and `user.email` for the service account or repository.
+Autosave pauses for manual staging, detached HEAD, active Git operations, recovery problems or unsupported repository state.
+Each attempt has a five-second budget. Foreground operations can report the normal busy error during capture.
+Large vaults that exceed this budget need a different backup method.
+External editors do not obey server locks, so a snapshot is not an atomic filesystem backup.
+
+Local server logs report status, the last check, the last successful snapshot and a reason for any pause.
+MCP responses do not expose snapshot contents or Git diagnostics.
+A lost acknowledgment after publication produces an uncertain outcome until the worker can inspect the ref.
+Autosave never removes a stranded Git lock. Inspect such locks locally before removing them.
+
+To disable autosave, set `enabled: false` or `VAULT_GIT_AUTO_COMMIT=false`, then restart the server.
+Autosave never initializes repositories, pushes, pulls, restores files or rewrites history.
+Ordinary clone and push operations can omit its custom ref. Keep a separate off-device backup.
+
+See the [Git autosave design](docs/git-autosave-design.md) for the capture rules and acceptance checks.
+
 ## Environment variables
 
 | Variable | Default | Notes |
@@ -293,6 +357,8 @@ With tag exclusions, index status shows readiness only. The first indexed launch
 | `VAULT_API_KEY` | | Enables single-vault Bearer token auth on SSE transport (constant-time compare; covers `/sse` and websocket connections) |
 | `VAULT_ALLOW_UNAUTH_SSE` | `false` | In single-vault mode, `true` exempts the `/sse` GET from auth — only for clients that cannot send an `Authorization` header on the SSE stream (Cursor/Claude Code/Claude Desktop all can, so leave `false`) |
 | `VAULT_ENABLE_NOTE_EDITING` | `false` | In single-vault mode, enable `edit_note` and `patch_note`. Lookup is enabled independently. |
+| `VAULT_GIT_AUTO_COMMIT` | `false` | Single-vault opt-in for local Git snapshots. Shared mode uses per-vault `git_auto_commit` settings. |
+| `VAULT_GIT_AUTO_COMMIT_INTERVAL_SECONDS` | `300` | Positive integer seconds between checks, within the platform timer range. Unset both autosave variables in shared mode. |
 | `VAULT_MAX_READ_RESPONSE_BYTES` | `12288` | UTF-8 byte limit for vault lists, note pages and resources, lookup, search, targeted edits and split replies. Minimum 512. |
 | `VAULT_MAX_SOURCE_BYTES` | `8388608` | Maximum raw input and output note size. Minimum 1 byte. |
 | `VAULT_ENABLE_NOTE_SPLIT_APPLY` | `false` | In single-vault mode, enable split publication only with the grammar setting below. |

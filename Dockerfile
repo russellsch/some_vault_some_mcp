@@ -2,6 +2,9 @@ FROM python:3.12-slim@sha256:ec948fa5f90f4f8907e89f4800cfd2d2e91e391a4bce4a6afa7
 
 COPY --from=ghcr.io/astral-sh/uv:0.11.13 /uv /uvx /bin/
 
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN groupadd -g 1000 vault && useradd -u 1000 -g vault -m -s /bin/bash vault
 
 WORKDIR /app
