@@ -311,3 +311,35 @@ async def test_sigterm_drains_write_before_releasing_vault(network_policy):
     with Service(load_shared(str(path)), VaultMcpConfig()) as restarted:
         assert all(runtime.ready for runtime in restarted.runtimes.values())
     assert (path.parent / "a" / "Plan.md").read_bytes() == b"private marker for a\nsaved"
+
+
+async def test_upload_helper_and_native_image_over_http(network_policy, tmp_path, monkeypatch, capsys):
+    import base64
+    from argparse import Namespace
+    from io import BytesIO
+    from fastmcp import Client
+    from PIL import Image
+    from some_vault_some_mcp.image_upload import upload_image
+
+    path, tokens = network_policy
+    config = yaml.safe_load(path.read_text())
+    config["vaults"]["a"]["features"] = {"images": True}
+    config["identities"]["a"]["access"]["a"][0]["allow"].append("create")
+    config["identities"]["b"]["access"]["a"] = [{"note": "chart.png", "allow": ["read"]}]
+    path.write_text(yaml.safe_dump(config))
+    source = tmp_path / "local.png"
+    Image.new("RGB", (23, 11), color=(31, 17, 99)).save(source)
+    policy = load_shared(str(path), require_tokens=True)
+    with Service(policy, VaultMcpConfig(), provider=None) as shared:
+        async with listening(shared) as http:
+            endpoint = str(http.base_url).rstrip("/") + "/mcp"
+            monkeypatch.setenv("VAULT_UPLOAD_URL", endpoint)
+            monkeypatch.setenv("VAULT_UPLOAD_TOKEN", tokens["a"].removeprefix("Bearer "))
+            args = Namespace(source=str(source), path="chart.png", target_note=None, vault="a", tool="create_image")
+            assert await upload_image(args) == 0
+            assert json.loads(capsys.readouterr().out)["path"] == "chart.png"
+            async with Client(endpoint, auth=tokens["b"].removeprefix("Bearer ")) as reader:
+                result = await reader.call_tool("view_image", {"vault": "a", "path": "chart.png"})
+                image = next(block for block in result.content if block.type == "image")
+                with Image.open(BytesIO(base64.b64decode(image.data))) as received:
+                    assert received.size == (23, 11) and received.getpixel((5, 5)) == (31, 17, 99)

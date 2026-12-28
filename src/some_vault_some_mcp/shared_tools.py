@@ -1,7 +1,9 @@
 """Authorized adapters for the existing tool schemas."""
 import asyncio
+import hashlib
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -136,6 +138,91 @@ def _bounded(ctx, key, items, limit=None, uri=None, partial=False, total=None):
     return result
 
 
+def list_files(ctx, args):
+    prop, value = args.get("frontmatter_property"), args.get("frontmatter_value")
+    if (prop is None) != (value is None) or prop is not None and not prop.strip():
+        raise ValueError("INVALID_ARGUMENT")
+    index_filters = {key: args.get(key) for key in ("tags", "projects", "status", "area")}
+    filtered = prop is not None or any(index_filters.values())
+    requested = args.get("kinds")
+    if requested == [] or filtered and requested is not None and set(requested) != {"markdown"}:
+        raise ValueError("INVALID_ARGUMENT")
+
+    kinds = ctx.discovery_kinds()
+    subset = {"markdown"} if filtered else requested
+    suffixes = tuple(suffix for kind, exts in kinds.items() if subset is None or kind in subset for suffix in exts)
+    folder = (args.get("folder") or "").rstrip("/")
+    if folder:
+        logical_path(folder, local=ctx.unfiltered_local)
+    paths = sorted(path for path in ctx.paths(suffixes, action="discover") if _folder(path, folder)) if suffixes else []
+
+    entry_filters = args
+    if "markdown" in kinds and ctx.unfiltered_local and any(index_filters.values()):
+        from .tools.read import _list_from_index
+
+        if not ctx.gate.is_ready:
+            raise ValueError("INDEX_UNAVAILABLE" if ctx.gate.error else "INDEX_BUSY")
+        if not ctx.config.db_path:
+            raise EditError("INDEX_UNAVAILABLE",
+                            "Filtering by tags, projects, status or area requires a configured index path.")
+        try:
+            candidates = {path for path in _list_from_index(ctx.config.db_path, **index_filters)
+                          if isinstance(path, str)}
+        except RuntimeError as exc:
+            raise EditError("INDEX_UNAVAILABLE", str(exc)) from None
+        paths = [path for path in paths if path in candidates]
+        entry_filters = {key: value for key, value in args.items() if key not in index_filters}
+
+    query = sorted((key, value) for key, value in args.items() if key != "cursor")
+    digest = hashlib.sha256(json_text([cursor_root.get(), query, paths]).encode()).hexdigest()[:32]
+    start = 0
+    cursor = args.get("cursor")
+    if cursor is not None:
+        match = re.fullmatch(r"([0-9a-f]{32})\.([1-9][0-9]{0,18})", cursor)
+        if not match or match[1] != digest or int(match[2]) >= len(paths):
+            raise ValueError("INVALID_CURSOR")
+        start = int(match[2])
+
+    type_by_suffix = {suffix: kind for kind, exts in kinds.items() for suffix in exts}
+    rows = []
+    partial = False
+    next_cursor = None
+    for index in range(start, len(paths)):
+        rel = paths[index]
+        kind = type_by_suffix["." + rel.lower().rsplit(".", 1)[-1]]
+        minimal = {"path": rel, "type": kind}
+        row = minimal
+        if kind == "markdown":
+            try:
+                row = _entry(ctx, rel, entry_filters)
+            except (OSError, UnicodeError):
+                partial = True
+                row = None if filtered else minimal
+            if row is None:
+                continue
+        if len(rows) == args.get("limit", 50):
+            next_cursor = f"{digest}.{index}"
+            break
+        # Reserve the continuation and optional partial flag while fitting entries.
+        candidate_cursor = f"{digest}.{index + 1}" if index + 1 < len(paths) else None
+        candidate = {"files": rows + [row], "next_cursor": candidate_cursor, "partial": True}
+        if wire_size(json_text(candidate)) > ctx.budget:
+            if rows:
+                next_cursor = f"{digest}.{index}"
+                break
+            if row != minimal:
+                row = dict(minimal, metadata_omitted=True)
+            candidate["files"] = [row]
+            if wire_size(json_text(candidate)) > ctx.budget:
+                raise EditError("LIMIT_EXCEEDED", "Response budget too small to return a file entry.")
+        rows.append(row)
+
+    result = {"files": rows, "next_cursor": next_cursor}
+    if partial:
+        result["partial"] = True
+    return result
+
+
 def browse(ctx, name, args, uri):
     partial = False
     if name == "get_tags":
@@ -152,37 +239,8 @@ def browse(ctx, name, args, uri):
         if uri and ctx.unfiltered_local:
             return json_text(items)
         return _bounded(ctx, "tags", items, uri=uri, partial=partial)
-    if name == "list_notes" and ctx.unfiltered_local:
-        # Preserve indexed filtering and avoid reading every file for a short listing.
-        from .tools.read import list_notes
-        if any(args.get(k) for k in ("tags", "projects", "status", "area")) and not ctx.gate.is_ready:
-            raise ValueError("INDEX_UNAVAILABLE" if ctx.gate.error else "INDEX_BUSY")
-        try:
-            notes, total = list_notes(ctx.root, ctx.config.db_path, **args)
-        except RuntimeError as exc:
-            raise EditError("INDEX_UNAVAILABLE", str(exc)) from None
-        items = [{"path": n.file_path, "type": "markdown", "tags": n.tags, "title": n.title,
-                  "status": n.status or "", "area": n.area or ""} for n in notes]
-        return _bounded(ctx, "notes", items, total=total)
-    if name in ("list_notes", "list_canvases"):
-        prop, value = args.get("frontmatter_property"), args.get("frontmatter_value")
-        if (prop is None) != (value is None) or prop is not None and not prop.strip():
-            raise ValueError("INVALID_ARGUMENT")
-        md = name == "list_notes"
-        items = []
-        for rel in ctx.paths(".md" if md else ".canvas", action="discover"):
-            if _folder(rel, args.get("folder")):
-                try:
-                    entry = _entry(ctx, rel, args) if md else {"path": rel, "type": "canvas"}
-                except (OSError, UnicodeError):
-                    partial = True
-                    if prop is not None or any(args.get(k) for k in ("tags", "projects", "status", "area")):
-                        continue
-                    entry = {"path": rel, "type": "markdown"}
-                if entry:
-                    items.append(entry)
-        return _bounded(ctx, "notes" if md else "canvases", items, args.get("limit", 50 if md else None),
-                        partial=partial)
+    if name == "list_files":
+        return list_files(ctx, args)
     if name == "read_canvas":
         rel = ensure_canvas_extension(logical_path(args["path"], local=ctx.unfiltered_local))
         data = parse_canvas(ctx.read(rel).decode())
@@ -198,17 +256,20 @@ def browse(ctx, name, args, uri):
         return json.loads(text_page(report, args.get("cursor"), ctx.budget, scope))
     if name in GRAPH:
         supports_canvases = name in {"find_broken_links", "get_outlinks"}
-        include_canvases = supports_canvases and "list_canvases" in ctx.names
+        kinds = ctx.discovery_kinds() if supports_canvases else {}
         canvases = []
-        if include_canvases:
-            md_candidates = set()
-            for rel in ctx.paths((".md", ".canvas"), action="discover"):
-                if rel.lower().endswith(".canvas"):
-                    canvases.append(rel)
-                else:
-                    md_candidates.add(rel)
-        else:
-            md_candidates = set(ctx.paths(action="discover"))
+        images = [] if "image" in kinds else None
+        md_candidates = set()
+        media_suffixes = kinds.get("image", ())
+        suffixes = (".md",) + kinds.get("canvas", ()) + media_suffixes
+        for rel in ctx.paths(suffixes, action="discover"):
+            lowered = rel.lower()
+            if lowered.endswith(".md"):
+                md_candidates.add(rel)
+            elif lowered.endswith(".canvas"):
+                canvases.append(rel)
+            elif images is not None:
+                images.append(rel)
         if "path" in args:
             rel = ctx.resolve(args["path"])
             args["path"] = rel
@@ -236,7 +297,7 @@ def browse(ctx, name, args, uri):
         if name == "find_broken_links":
             limit = args.get("max_results", 200)
             args["max_results"] = limit + 1
-        call_args = {**args, "canvases": canvases} if supports_canvases else args
+        call_args = {**args, "canvases": canvases, "images": images} if supports_canvases else args
         result = getattr(links, name)((paths, contents), **call_args)
         if isinstance(result, list):
             report = _bounded(ctx, "results", result, limit, partial=partial)
@@ -448,11 +509,16 @@ async def execute(ctx, name, args, uri=None):
     # Keep reads and exact search available while the local index rebuilds.
     if name == "vault_reindex" and ctx.unfiltered_local:
         return await index_tool(ctx, name, args)
-    if name in READERS or name in GRAPH or name in {"get_tags", "list_notes", "read_canvas", "list_canvases"}:
+    if name in READERS or name in GRAPH or name in {"get_tags", "list_files", "read_canvas", "view_image"}:
         def read():
             with ctx.guard():
                 ctx.ensure_available()
-                result = (note_page if name in READERS else browse)(ctx, name, args, uri)
+                if name == "view_image":
+                    from .shared_images import view_image
+
+                    result = view_image(ctx, **args)
+                else:
+                    result = (note_page if name in READERS else browse)(ctx, name, args, uri)
                 ctx.ensure_available()
                 return result
         token = cursor_root.set(ctx.binding if ctx.unfiltered_local else "")
@@ -474,6 +540,10 @@ async def execute(ctx, name, args, uri=None):
 
 async def _change(ctx, name, args):
     runtime = ctx.runtime
+    if name == "create_image":
+        from .shared_images import create_image
+
+        return await create_image(ctx, **args)
     if name in {"vault_reindex", "vault_index_status"}:
         return await index_tool(ctx, name, args)
     if name in SPLITS or name == "move_note":

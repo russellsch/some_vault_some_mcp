@@ -56,19 +56,19 @@ async def test_single_vault_mcp_canvas_links_exclusions_symlinks_and_tool_gating
     assert [e["resolved_path"] for e in out["valid"]] == ["Board.CANVAS"]
     assert [e["target"] for e in out["broken"]] == ["Tpl.canvas", "Alias.canvas"]
 
-    # Disabling list_canvases disables canvas resolution in both tools
-    disabled = build_server(VaultMcpConfig(vault_path=str(tmp_path), disabled_tools={"list_canvases"}), None)
+    # Disabling list_files disables canvas resolution in both tools
+    disabled = build_server(VaultMcpConfig(vault_path=str(tmp_path), disabled_tools={"list_files"}), None)
     broken_dis = json.loads((await disabled.call_tool("find_broken_links", {})).content[0].text)
     assert "Board.CANVAS" in [r["target_link"] for r in broken_dis["results"]]
     out_dis = json.loads((await disabled.call_tool("get_outlinks", {"path": "Note"})).content[0].text)
     assert out_dis["valid"] == []
 
-    # Renaming list_canvases preserves canvas resolution
+    # Renaming list_files preserves canvas resolution
     renamed = build_server(
         VaultMcpConfig(
             vault_path=str(tmp_path),
             excluded_dirs=["_templates"],
-            tool_overrides={"list_canvases": ToolOverride(name="canvases")},
+            tool_overrides={"list_files": ToolOverride(name="canvases")},
         ),
         None,
     )

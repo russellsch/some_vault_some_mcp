@@ -130,6 +130,16 @@ class View:
     def listed(self, rel):
         return not is_index_excluded(rel, self.config.excluded_dirs)
 
+    def discovery_kinds(self):
+        from .shared_policy import FILE_FEATURES, FILE_SUFFIXES
+
+        if "list_files" not in self.names:
+            return {}
+        kinds = self.policy.discovery_kinds(self.identity, self.vault) if not self.single_vault else {
+            kind for kind in FILE_SUFFIXES if self.features.get(FILE_FEATURES.get(kind), True)
+        }
+        return {kind: FILE_SUFFIXES[kind] for kind in kinds}
+
     def paths(self, suffix=".md", *, action="read"):
         """Never traverse an alias, even if its target happens to be in the vault."""
         root = Path(self.root)

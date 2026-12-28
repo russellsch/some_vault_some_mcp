@@ -47,7 +47,7 @@ def test_full_override():
     data = {
         "tools": {
             "get_note": {"name": "recall", "description": "Custom desc"},
-            "list_notes": {"name": "scan"},
+            "list_files": {"name": "scan"},
         },
         "disabled": ["vault_reindex"],
     }
@@ -55,8 +55,8 @@ def test_full_override():
     overrides, disabled, _ = load_overrides(path)
     assert overrides["get_note"].name == "recall"
     assert overrides["get_note"].description == "Custom desc"
-    assert overrides["list_notes"].name == "scan"
-    assert overrides["list_notes"].description is None
+    assert overrides["list_files"].name == "scan"
+    assert overrides["list_files"].description is None
     assert "vault_reindex" in disabled
 
 

@@ -88,7 +88,7 @@ async def test_same_tool_payloads_for_single_filtered_and_shared_vaults(setup):
                 ("create_note", dict(path=path, content='{"kind":"error","text":"parityneedle"}')),
                 ("get_note", dict(path=path)),
                 ("find_in_note", dict(path=path, query="parityneedle")),
-                ("list_notes", dict(folder="Parity")),
+                ("list_files", dict(folder="Parity")),
                 ("search", dict(query="parityneedle", mode="exact")),
                 ("append_to_note", dict(path=path, content="more")),
                 ("move_note", dict(old_path=path, new_path="Parity/Renamed.md")),
@@ -221,12 +221,12 @@ async def test_discover_and_resources(setup):
     (work / "linked.md").hardlink_to(work / "Hidden.md")
     with start() as service:
         async with Client(build_shared_server(service, "user")) as user:
-            paths = {item["path"]: item for item in (await call(user, "list_notes"))["notes"]}
+            paths = {item["path"]: item for item in (await call(user, "list_files"))["files"]}
             assert set(paths) == {"Folder/A.md", "Name.md", "Inbox.md"}
             assert paths["Name.md"] == {"path": "Name.md", "type": "markdown"}
             for name in ("Name", "Hidden", "symlink", "linked", "../other/A"):
                 assert (await user.call_tool_mcp("get_note", {"path": name})).is_error
-            assert (await call(user, "list_notes", tags=["confidential"]))["notes"] == []
+            assert (await call(user, "list_files", tags=["confidential"]))["files"] == []
             tags = str(await call(user, "get_tags"))
             assert "allowed" in tags and "secret" not in tags and "confidential" not in tags
             for prefix in ("obsidian://note/", "obsidian://vault/work/note/"):
@@ -435,9 +435,9 @@ async def test_browse_keeps_readable_neighbors_when_a_note_exceeds_the_limit(set
     with start() as service:
         service.runtimes["work"].config.max_source_bytes = 80
         async with Client(build_shared_server(service, "user")) as user:
-            listing = await call(user, "list_notes", include_content=True)
-            assert listing["partial"] and all("content" not in entry for entry in listing["notes"])
-            assert {"path": "Oversized.md", "type": "markdown"} in listing["notes"]
+            listing = await call(user, "list_files", include_content=True)
+            assert listing["partial"] and all("content" not in entry for entry in listing["files"])
+            assert {"path": "Oversized.md", "type": "markdown"} in listing["files"]
             tags = await call(user, "get_tags")
             assert tags["partial"] and "allowed" in str(tags)
             edges = await call(user, "get_outlinks", path="Folder/A.md")
@@ -1046,17 +1046,17 @@ async def test_shared_canvas_links_policy_privacy_symlinks_and_features(setup, t
             assert [e["resolved_path"] for e in out["valid"]] == ["Public/Board.canvas", "Public/Upper.CANVAS"]
             assert [e["target"] for e in out["broken"]] == broken_targets
 
-    # Renamed list_canvases preserves canvas resolution
+    # Renamed list_files preserves canvas resolution
     overrides = tmp_path / "overrides.yaml"
-    overrides.write_text("tools:\n  list_canvases:\n    name: canvases\n")
+    overrides.write_text("tools:\n  list_files:\n    name: canvases\n")
     monkeypatch.setenv("VAULT_MCP_OVERRIDES", str(overrides))
     with start() as service:
         async with Client(build_shared_server(service, "user")) as user:
             out = await call(user, "get_outlinks", vault="work", path="Private/PublicRef.md")
             assert [e["resolved_path"] for e in out["valid"]] == ["Public/Board.canvas", "Public/Upper.CANVAS"]
 
-    # Disabled list_canvases blocks canvas resolution in both tools
-    overrides.write_text("disabled:\n  - list_canvases\n")
+    # Disabled list_files blocks canvas resolution in both tools
+    overrides.write_text("disabled:\n  - list_files\n")
     with start() as service:
         async with Client(build_shared_server(service, "user")) as user:
             broken = await call(user, "find_broken_links", vault="work")

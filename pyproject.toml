@@ -20,6 +20,7 @@ dependencies = [
     "markdown-it-py==4.4.0",
     "mcp>=2.4.0,<3",
     "pandas>=2.0.0",
+    "pillow>=13",
     "watchdog>=4.0.0",
     "pydantic>=2.0.0",
     "pyyaml>=6.0",

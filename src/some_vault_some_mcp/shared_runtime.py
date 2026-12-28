@@ -89,7 +89,7 @@ class Runtime:
         self.activation = None
         if policy is None:
             from .shared_policy import FEATURES
-            self.features = dict.fromkeys(FEATURES, True)
+            self.features = dict.fromkeys(FEATURES, True) | {"images": base.enable_images}
             import secrets
             self.activation = base.root_lock.activation if base.root_lock else secrets.token_hex(16)
             self.config = replace(base, root_identity=base.root_identity or os.stat(base.vault_path),

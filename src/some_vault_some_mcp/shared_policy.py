@@ -16,12 +16,15 @@ from . import shared_storage
 from .config import ToolOverride, validate_auto_commit
 from .core.paths import EXCLUDED_DIRS, valid_component
 from .core.privacy import normalize_tag
+from .core.wikilinks import IMAGE_SUFFIXES
 
 ADMIN_ACTIONS = frozenset({"operator", "diagnostics", "reindex"})
 ACTIONS = ADMIN_ACTIONS | {
     "discover", "read", "create", "edit", "append", "move", "delete_soft", "delete_hard", "share",
 }
-FEATURES = frozenset({"canvas", "daily_notes", "graph", "editing", "splitting", "semantic_search"})
+FEATURES = frozenset({"canvas", "daily_notes", "graph", "editing", "splitting", "semantic_search", "images"})
+FILE_SUFFIXES = {"markdown": (".md",), "canvas": (".canvas",), "image": IMAGE_SUFFIXES}
+FILE_FEATURES = {"canvas": "canvas", "image": "images"}
 _ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\Z")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
@@ -29,7 +32,6 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 # Names here are canonical, regardless of an operator's public aliases.
 _TOOL_GROUPS = (
     ("", ".md", "read", "search get_note get_note_outline get_note_section find_in_note get_tags"),
-    ("", ".md", "discover", "list_notes"),
     ("", ".md", "create", "create_note"),
     ("", ".md", "append", "append_to_note"),
     ("", ".md", "read edit", "prepend_to_note update_frontmatter"),
@@ -42,7 +44,8 @@ _TOOL_GROUPS = (
     ("daily_notes", ".md", "read", "get_daily_note"),
     ("daily_notes", ".md", "create", "create_daily_note"),
     ("graph", ".md", "read", "get_backlinks get_outlinks get_graph_neighbors find_orphans find_broken_links"),
-    ("canvas", ".canvas", "discover", "list_canvases"),
+    ("images", FILE_SUFFIXES["image"], "read", "view_image"),
+    ("images", FILE_SUFFIXES["image"], "create", "create_image"),
     ("canvas", ".canvas", "read", "read_canvas"),
     ("canvas", ".canvas", "create", "create_canvas"),
     ("canvas", ".canvas", "read edit",
@@ -55,7 +58,7 @@ _REQUIREMENTS = {
     for feature, extension, actions, tools in _TOOL_GROUPS
     for name in tools.split()
 }
-TOOLS = frozenset(_REQUIREMENTS) | {"list_vaults"}
+TOOLS = frozenset(_REQUIREMENTS) | {"list_vaults", "list_files"}
 
 
 @dataclass(frozen=True)
@@ -304,11 +307,26 @@ class Policy:
             raise ValueError("VAULT_NOT_AVAILABLE")
         return accessible[0]
 
+    def discovery_kinds(self, identity_id: str, vault_id: str) -> set[str]:
+        if "list_files" in self.disabled_tools or not self.accessible(identity_id, vault_id):
+            return set()
+        rules = self._rules(identity_id, vault_id)
+        comparison = self._comparisons(vault_id)[0]
+        features = self.vaults[vault_id].features
+        return {
+            kind for kind, suffixes in FILE_SUFFIXES.items()
+            if features.get(FILE_FEATURES.get(kind), True)
+            and any(self._has_scope(rules, comparison, required=frozenset({"discover"}),
+                                    extension=suffix, listed=True) for suffix in suffixes)
+        }
+
     def permits_tool(self, identity_id: str, vault_id: str, canonical_name: str, *, trash_disabled=False) -> bool:
         if canonical_name in self.disabled_tools or identity_id not in self.identities:
             return False
         if canonical_name == "list_vaults":
             return True
+        if canonical_name == "list_files":
+            return bool(self.discovery_kinds(identity_id, vault_id))
         requirement = _REQUIREMENTS.get(canonical_name)
         if not requirement or not self.accessible(identity_id, vault_id):
             return False
@@ -332,9 +350,11 @@ class Policy:
         rules = self._rules(identity_id, vault_id)
         if not extension:
             return required <= self.actions(identity_id, vault_id, "/")
-        listed = canonical_name in {"search", "list_notes", "list_canvases", "get_tags", "find_orphans", "find_broken_links"}
-        return self._has_scope(rules, self._comparisons(vault_id)[0],
-                               required=required, extension=extension, listed=listed)
+        listed = canonical_name in {"search", "get_tags", "find_orphans", "find_broken_links"}
+        suffixes = (extension,) if isinstance(extension, str) else extension
+        comparison = self._comparisons(vault_id)[0]
+        return any(self._has_scope(rules, comparison, required=required, extension=suffix,
+                                   listed=listed) for suffix in suffixes)
 
     def _permits_mutation(self, identity_id: str, vault_id: str, required: frozenset[str], *, move: bool) -> bool:
         scopes = {key: self._rules(key, vault_id) for key in self.identities}
@@ -623,8 +643,13 @@ def _load_shared_overrides() -> tuple[dict[str, ToolOverride], frozenset[str], d
     path = os.path.abspath(settings[0])
     data = _read_yaml(path, "shared overrides")
     _mapping(data, "Shared overrides", {"tools", "disabled", "path_validation", "excluded_dirs"})
+    from .config import validate_listing_overrides
+
     overrides = {}
-    for name, raw in _mapping(data.get("tools", {}), "tools").items():
+    tools = _mapping(data.get("tools", {}), "tools")
+    disabled = frozenset(_strings(data.get("disabled", []), "disabled"))
+    validate_listing_overrides(tools, disabled)
+    for name, raw in tools.items():
         if name not in TOOLS:
             raise ValueError("Override references an unknown tool")
         spec = _mapping(raw, "Tool override", {"name", "description"})
@@ -640,7 +665,6 @@ def _load_shared_overrides() -> tuple[dict[str, ToolOverride], frozenset[str], d
     aliases = [override.name or name for name, override in overrides.items()]
     if len(set(aliases)) != len(aliases):
         raise ValueError("Tool aliases collide")
-    disabled = frozenset(_strings(data.get("disabled", []), "disabled"))
     if disabled - TOOLS:
         raise ValueError("Disabled list references an unknown tool")
     validation = _mapping(data.get("path_validation", {}), "path_validation", {"blocked_suffixes", "message"})
@@ -678,7 +702,8 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
         raise ValueError("Set VAULT_CONFIG to the shared policy file")
     conflicting = {"VAULT_PATH", "LANCE_DB_PATH", "VAULT_API_KEY", "VAULT_ALLOW_UNAUTH_SSE", "VAULT_EXCLUDED_TAGS",
                    "VAULT_GIT_AUTO_COMMIT", "VAULT_GIT_AUTO_COMMIT_INTERVAL_SECONDS",
-                   "VAULT_ENABLE_NOTE_EDITING", "VAULT_ENABLE_NOTE_SPLIT_APPLY", "VAULT_NOTE_SPLIT_GRAMMAR"}
+                   "VAULT_ENABLE_IMAGES", "VAULT_ENABLE_NOTE_EDITING", "VAULT_ENABLE_NOTE_SPLIT_APPLY",
+                   "VAULT_NOTE_SPLIT_GRAMMAR"}
     conflicts = conflicting & os.environ.keys()
     if conflicts:
         raise ValueError(f"Unset single-vault settings in shared mode: {', '.join(sorted(conflicts))}. "
@@ -687,7 +712,7 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
     _mapping(settings, "VAULT_CONFIG", {"index_root", "default_vault", "features", "vaults", "profiles", "identities",
                                        "privacy"})
     index_root = _absolute(settings.get("index_root"), "index_root")
-    feature_defaults = dict.fromkeys(FEATURES, True) | _features(settings.get("features", {}))
+    feature_defaults = dict.fromkeys(FEATURES, True) | {"images": False} | _features(settings.get("features", {}))
     vaults: dict[str, Vault] = {}
     for vault_id, spec in _mapping(settings.get("vaults"), "vaults").items():
         _id(vault_id, "Vault ID")

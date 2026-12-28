@@ -246,8 +246,8 @@ async def test_outline_cursor_preserves_smaller_budget_after_restart(tmp_path, m
 async def test_nullable_inputs_and_single_vault_tags_resource(tmp_path):
     async with Client(server(tmp_path)) as client:
         await call(client, "create_note", path="a", content="#example", frontmatter=None)
-        notes = await call(client, "list_notes", status=None)
-        assert notes["notes"][0]["path"] == "a.md"
+        notes = await call(client, "list_files", status=None)
+        assert notes["files"][0]["path"] == "a.md"
         await call(client, "get_note", path="a", cursor=None, error="INVALID_ARGUMENT")
         tags = await call(client, "get_tags")
         resource, = await client.read_resource("obsidian://tags")
@@ -283,7 +283,7 @@ async def test_single_vault_local_filename_round_trip(tmp_path, path):
     (tmp_path / path).parent.mkdir(exist_ok=True)
     (tmp_path / path).write_text("needle")
     async with Client(server(tmp_path)) as client:
-        assert (await call(client, "list_notes"))["notes"][0]["path"] == path
+        assert (await call(client, "list_files"))["files"][0]["path"] == path
         assert (await call(client, "get_note", path=path))["content"] == "needle"
         folder = path.rpartition("/")[0] or None
         hits = (await call(client, "search", query="needle", mode="exact", folder=folder))["hits"]

@@ -396,7 +396,7 @@ To use Ollama instead: `docker run ... -e EMBEDDING_PROVIDER=ollama -e OLLAMA_UR
 
 ### Tool responses and migration
 
-**Breaking change for single-vault clients.** Both modes return one JSON object as MCP text. Parse `content[0].text` once. Check `isError` and handle tool errors by `code`. Note text that looks like JSON is still literal Markdown inside `content`.
+**Breaking change for single-vault clients.** Both modes return one JSON object as MCP text except for successful native image reads. Parse `content[0].text` once. Check `isError` and handle tool errors by `code`. Note text that looks like JSON is still literal Markdown inside `content`.
 
 - **Single-vault mode** (`VAULT_PATH`) always operates on the configured vault. Omit `vault` on every call. The server ignores a supplied `vault` argument, including `"*"`, even on writes. Tools omit `vault` from their schemas and results, including search hits. There is no `list_vaults` tool.
 - **Shared mode** (`VAULT_CONFIG`) exposes `list_vaults` and an optional `vault` selector on vault-specific tools. Use the returned vault ID for follow-up calls. Cross-vault searches identify the vault on each hit.
@@ -455,9 +455,9 @@ Call `get_note_outline(path)` for `note_outline` pages of `sections`. A section 
 
 Use the outline’s `resolved_path`, `section_id` and `revision` as the path, ID and `expected_revision` for `get_note_section`. A `note_section` page contains the exact heading and its own content. Set `include_descendants=true` to inspect the full scope of a section edit. For continuation, repeat the path, ID and subtree choice with `cursor` and omit the revision. Use whole-note pages if heading structure is ambiguous. Potential HTML blocks outside code fences disable section operations and section hints for that note. Literal lookup and unscoped edits still work. Run a full `vault_reindex` to refresh old search hints after upgrading.
 
-#### `list_notes`
+#### `list_files`
 
-Enumerate vault notes with optional metadata filters. Unfiltered single-vault servers use LanceDB for tags, projects, status and area when available. Shared servers and servers with tag exclusions check visible notes directly. Frontmatter property filtering scans files directly.
+Enumerate all discoverable Markdown, Canvas and enabled image files. Each entry in `files` has a path and type. Pass `kinds` to narrow the listing (for example `["canvas"]`). Note filters imply Markdown. Repeat the filters with `cursor=next_cursor` to continue. Unfiltered single-vault servers use LanceDB for tags, projects, status and area when available. Shared servers and servers with tag exclusions check visible notes directly. Frontmatter property filtering scans files directly.
 
 | Param | Type | Default | Notes |
 |---|---|---|---|
@@ -470,6 +470,21 @@ Enumerate vault notes with optional metadata filters. Unfiltered single-vault se
 | `frontmatter_value` | string | `null` | Case-insensitive match. An empty string matches an empty string |
 | `include_content` | bool | `false` | Accepted for compatibility. The MCP listing still displays metadata only. |
 | `limit` | int | `50` | Positive maximum number of results |
+
+### Image attachments
+
+Enable `features.images: true` for the intended shared vault, or set `VAULT_ENABLE_IMAGES=true` in single-vault mode. This opts existing path grants into image operations. Put restricted attachments in restricted folders. Markdown tag exclusions apply to notes. `list_files` and image link resolution use discovery grants. `view_image(path)` requires read and returns JSON metadata plus an MCP image content block. Larger originals produce bounded previews. Source limits are 16 MiB and 16 million pixels, with a 1 MiB native result budget.
+
+Use `create_image` to save a static PNG or JPEG of up to 2 MiB with create permission. Supply base64 `data` and either a vault-relative `path` or a single `filename` with a readable `target_note`. The latter follows the vault's Obsidian attachment placement. Creation is exclusive. Use the returned embed with the note editor. After an uncertain upload result, verify the intended original before linking it.
+
+Agents with a local artifact can use the installed CLI to transfer bytes. Configure `VAULT_UPLOAD_URL` with the HTTPS MCP endpoint and `VAULT_UPLOAD_TOKEN` with the calling identity's bearer token in the client environment. HTTP is supported on loopback. For a renamed upload tool, pass its public name with `--tool`.
+
+```sh
+some-vault-some-mcp upload-image chart.png --vault work --path Research/charts/chart.png
+some-vault-some-mcp upload-image chart.png --vault work --target-note Research/Report.md
+```
+
+**Major-version migration.** Replace MCP calls to `list_notes` and `list_canvases` with `list_files` and the desired `kinds`. Replace the `notes` and `canvases` result keys with `files`. Review aliases and disabled-tool settings for the retired names before starting the new server. Disabling the unified browser affects all file kinds. Reverting the server also requires restoring its prior configuration. Saved images and embeds are ordinary Obsidian files.
 
 ### Literal lookup and targeted editing
 
@@ -722,14 +737,6 @@ Walk the link graph outward from a note via BFS.
 
 ### Canvas
 
-#### `list_canvases`
-
-List all .canvas files in the vault.
-
-| Param | Type | Default | Notes |
-|---|---|---|---|
-| `folder` | string | `null` | Filter by folder path prefix |
-
 #### `read_canvas`
 
 Read the full `canvas` object, or supply one ID to get a `node` or `edge` with full text, styles and custom fields. For paged responses, repeat the same arguments with `cursor=next_cursor` until it is null. Join the `text` fields without separators and parse the resulting JSON. Restart if the report changes.
@@ -859,7 +866,7 @@ when the path is omitted.
 
 Shared mode also exposes vault-qualified forms such as `obsidian://vault/work/note/Research%2FPlan.md`, `obsidian://vault/work/tags` and `obsidian://vault/work/daily`. Use the same vault for a continuation.
 
-Single-vault note and daily resources still return literal body text when it fits. Their generated pages and errors carry `_meta["some-vault-some-mcp/format"]` on the resource content item. Tool calls always use JSON.
+Single-vault note and daily resources still return literal body text when it fits. Their generated pages and errors carry `_meta["some-vault-some-mcp/format"]` on the resource content item. Note tool calls use JSON.
 
 Large resources return the first page. Continue through the first tool in `read_tools` with the returned cursor. A whole-note continuation also requires `resolved_path` as `path`.
 

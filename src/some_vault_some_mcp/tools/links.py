@@ -3,14 +3,19 @@
 import logging
 from collections import deque
 from collections.abc import Sequence
+from heapq import merge
+from operator import itemgetter
 from pathlib import Path
 
 from some_vault_some_mcp.core.frontmatter import extract_aliases
 from some_vault_some_mcp.core.paths import resolve_note_path, walk_canvas
 from some_vault_some_mcp.core.wikilinks import (
     CanvasIndex,
+    ImageIndex,
     build_canvas_index,
     extract_wikilinks,
+    image_target,
+    iter_markdown_images,
     iter_wikilinks,
     resolve_wikilink,
 )
@@ -91,8 +96,39 @@ def _canvas_loader(vault_path, all_notes: Sequence[str], canvases: Sequence[str]
     return get
 
 
-def get_outlinks(vault_path: str, path: str, *, canvases: Sequence[str] | None = None) -> dict:
-    """Return {valid, broken, embeds} lists for outgoing links from a note."""
+def _outbound_links(content, note, all_notes, alias_map, canvas_for, image_index):
+    located = _located_links(content)
+    if image_index is not None:
+        located = merge(located, iter_markdown_images(content), key=itemgetter(0))
+    for line, link in located:
+        target_base = link["target"].split("#", 1)[0].strip()
+        if not target_base:
+            continue
+        if image_index is not None:
+            markdown = "image_target" in link
+            target = link["image_target"] if markdown else image_target(link["target"])
+            if target is not None:
+                candidates = image_index.candidates(target, note, markdown=markdown)
+                resolved = candidates[0] if len(candidates) == 1 else None
+                extras = {}
+                if len(candidates) > 1:
+                    extras["candidates"] = candidates
+                if link["display_text"]:
+                    extras["display_text"] = link["display_text"]
+                yield line, link, resolved, extras
+                continue
+        resolved = resolve_wikilink(target_base, note, all_notes, alias_map, canvas_for(target_base))
+        yield line, link, resolved, {}
+
+
+def get_outlinks(
+    vault_path: str,
+    path: str,
+    *,
+    canvases: Sequence[str] | None = None,
+    images: Sequence[str] | None = None,
+) -> dict:
+    """Return outgoing links; optional image paths must already be discoverable."""
     all_notes, contents = _load_vault(vault_path)
     alias_map = _build_alias_map(all_notes, contents)
 
@@ -101,23 +137,22 @@ def get_outlinks(vault_path: str, path: str, *, canvases: Sequence[str] | None =
         raise FileNotFoundError(f"Note not found: {path}")
 
     content = contents.get(target, "")
-    links = extract_wikilinks(content)
     canvas_for = _canvas_loader(vault_path, all_notes, canvases)
+    image_index = ImageIndex(images) if images is not None else None
 
     valid = []
     broken = []
     embeds = []
 
-    for link in links:
-        target_base = link["target"].split("#")[0].strip()
-        if not target_base:
-            continue
-        resolved = resolve_wikilink(target_base, target, all_notes, alias_map, canvas_for(target_base))
+    for _, link, resolved, extras in _outbound_links(
+        content, target, all_notes, alias_map, canvas_for, image_index,
+    ):
         entry = {
             "target": link["target"],
             "resolved_path": resolved,
             "is_valid": resolved is not None,
             "is_embed": link["is_embed"],
+            **extras,
         }
         if link["is_embed"]:
             embeds.append(entry)
@@ -192,8 +227,9 @@ def find_broken_links(
     max_results: int = 200,
     *,
     canvases: Sequence[str] | None = None,
+    images: Sequence[str] | None = None,
 ) -> list[dict]:
-    """Find wikilinks pointing at non-existent notes or canvases."""
+    """Find unresolved wikilinks and links to supported local images."""
     all_notes, contents = _load_vault(vault_path)
     alias_map = _build_alias_map(all_notes, contents)
 
@@ -204,19 +240,19 @@ def find_broken_links(
     if max_results <= 0:
         return []
     canvas_for = _canvas_loader(vault_path, all_notes, canvases)
+    image_index = ImageIndex(images) if images is not None else None
     broken: list[dict] = []
     for note in scan_notes:
         content = contents.get(note, "")
-        for line_num, link in _located_links(content):
-            target_base = link["target"].split("#")[0].strip()
-            if not target_base:
-                continue
-            resolved = resolve_wikilink(target_base, note, all_notes, alias_map, canvas_for(target_base))
+        for line_num, link, resolved, extras in _outbound_links(
+            content, note, all_notes, alias_map, canvas_for, image_index,
+        ):
             if not resolved:
                 broken.append({
                     "source_path": note,
                     "target_link": link["target"],
                     "line": line_num,
+                    **({"candidates": extras["candidates"]} if "candidates" in extras else {}),
                 })
                 if len(broken) >= max_results:
                     return broken

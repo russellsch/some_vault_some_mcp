@@ -382,6 +382,8 @@ def main():
 
     from .shared_policy import configure_operator_commands
     configure_operator_commands(sub)
+    from .image_upload import configure_upload
+    configure_upload(sub)
     args = parser.parse_args()
     if hasattr(args, "func"):
         return args.func(args)

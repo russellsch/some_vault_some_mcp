@@ -117,7 +117,7 @@ async def test_shared_privacy_overrides_path_permissions_and_blind_append(setup)
             assert (await call(user, "get_note", path="A"))["content"] == "public [[Inbox]]"
             for hidden in ("Inbox", "Malformed"):
                 assert await refuse(user, "get_note", path=hidden) == await refuse(user, "get_note", path="missing")
-            assert "Inbox" not in str(await call(user, "list_notes"))
+            assert "Inbox" not in str(await call(user, "list_files"))
             assert "private" not in str(await call(user, "get_tags")).lower()
             edges = await call(user, "get_outlinks", path="Folder/A")
             assert edges["broken"][0]["target"] == "Inbox"

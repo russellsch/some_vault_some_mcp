@@ -49,7 +49,7 @@ def test_default_registration_uses_default_names(tmp_path):
     names = _tool_names(mcp)
     assert "get_note" in names
     assert "search" in names
-    assert "list_notes" in names
+    assert "list_files" in names
 
 
 def test_override_renames_tool(tmp_path):

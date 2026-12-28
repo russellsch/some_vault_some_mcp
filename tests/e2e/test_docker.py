@@ -140,7 +140,7 @@ class TestMCPProtocol:
                 names = {t.name for t in result.tools}
 
         expected = {
-            "search", "get_note", "list_notes", "create_note",
+            "search", "get_note", "list_files", "create_note",
             "append_to_note", "prepend_to_note", "update_frontmatter",
             "move_note", "delete_note",
             "get_daily_note", "create_daily_note",
@@ -157,8 +157,8 @@ class TestMCPProtocol:
 
 class TestVaultTools:
     async def test_list_notes_finds_fixtures(self, mcp_url):
-        data = await _mcp_call(mcp_url, "list_notes")
-        assert {"simple.md", "linked-note.md", "large-note.md"} <= {note["path"] for note in data["notes"]}
+        data = await _mcp_call(mcp_url, "list_files")
+        assert {"simple.md", "linked-note.md", "large-note.md"} <= {note["path"] for note in data["files"]}
 
     async def test_read_note_content(self, mcp_url):
         data = await _mcp_call(mcp_url, "get_note", {"path": "simple.md"})
@@ -230,8 +230,8 @@ class TestVaultTools:
 
 class TestCanvasReadOnly:
     async def test_list_canvases(self, mcp_url):
-        data = await _mcp_call(mcp_url, "list_canvases")
-        assert "test-canvas.canvas" in {entry["path"] for entry in data["canvases"]}
+        data = await _mcp_call(mcp_url, "list_files", {"kinds": ["canvas"]})
+        assert "test-canvas.canvas" in {entry["path"] for entry in data["files"]}
 
     async def test_read_canvas(self, mcp_url):
         data = await _mcp_call(mcp_url, "read_canvas", {"path": "test-canvas.canvas"})
