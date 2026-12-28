@@ -4,10 +4,12 @@ import logging
 from collections import deque
 from collections.abc import Sequence
 from heapq import merge
+from itertools import islice
 from operator import itemgetter
 from pathlib import Path
 
 from some_vault_some_mcp.core.frontmatter import extract_aliases
+from some_vault_some_mcp.core.note_source import json_text, wire_size
 from some_vault_some_mcp.core.paths import resolve_note_path, walk_canvas
 from some_vault_some_mcp.core.wikilinks import (
     CanvasIndex,
@@ -21,6 +23,7 @@ from some_vault_some_mcp.core.wikilinks import (
 )
 
 logger = logging.getLogger(__name__)
+_MAX_IMAGE_CANDIDATES = 16
 
 
 def _load_vault(vault_path: str) -> tuple[list[str], dict[str, str]]:
@@ -43,11 +46,14 @@ def _build_alias_map(all_notes: list[str], contents: dict[str, str]) -> dict[str
 
 def _located_links(content: str):
     line = 1
-    previous = 0
+    previous = line_start = 0
     for offset, link in iter_wikilinks(content):
-        line += content.count("\n", previous, offset)
+        crossed = content.count("\n", previous, offset)
+        if crossed:
+            line += crossed
+            line_start = content.rfind("\n", previous, offset) + 1
         previous = offset
-        yield line, link
+        yield (line, offset - line_start), link
 
 
 def get_backlinks(vault_path: str, path: str) -> list[dict]:
@@ -65,7 +71,7 @@ def get_backlinks(vault_path: str, path: str) -> list[dict]:
         content = contents.get(note, "")
         lines = content.split("\n")
         last_match = None
-        for line, link in _located_links(content):
+        for (line, _), link in _located_links(content):
             if line == last_match:
                 continue
             target_base = link["target"].split("#")[0].strip()
@@ -100,7 +106,7 @@ def _outbound_links(content, note, all_notes, alias_map, canvas_for, image_index
     located = _located_links(content)
     if image_index is not None:
         located = merge(located, iter_markdown_images(content), key=itemgetter(0))
-    for line, link in located:
+    for (line, _), link in located:
         target_base = link["target"].split("#", 1)[0].strip()
         if not target_base:
             continue
@@ -108,11 +114,15 @@ def _outbound_links(content, note, all_notes, alias_map, canvas_for, image_index
             markdown = "image_target" in link
             target = link["image_target"] if markdown else image_target(link["target"])
             if target is not None:
-                candidates = image_index.candidates(target, note, markdown=markdown)
+                candidates = image_index.candidates(
+                    target, note, markdown=markdown, limit=_MAX_IMAGE_CANDIDATES + 1,
+                )
                 resolved = candidates[0] if len(candidates) == 1 else None
                 extras = {}
                 if len(candidates) > 1:
-                    extras["candidates"] = candidates
+                    extras["candidates"] = candidates[:_MAX_IMAGE_CANDIDATES]
+                    if len(candidates) > _MAX_IMAGE_CANDIDATES:
+                        extras["candidates_truncated"] = True
                 if link["display_text"]:
                     extras["display_text"] = link["display_text"]
                 yield line, link, resolved, extras
@@ -127,6 +137,7 @@ def get_outlinks(
     *,
     canvases: Sequence[str] | None = None,
     images: Sequence[str] | None = None,
+    budget: int | None = None,
 ) -> dict:
     """Return outgoing links; optional image paths must already be discoverable."""
     all_notes, contents = _load_vault(vault_path)
@@ -140,9 +151,10 @@ def get_outlinks(
     canvas_for = _canvas_loader(vault_path, all_notes, canvases)
     image_index = ImageIndex(images) if images is not None else None
 
-    valid = []
-    broken = []
-    embeds = []
+    result = {"valid": [], "broken": [], "embeds": []}
+    if budget is not None:
+        size = wire_size(json_text(result))
+        envelope = wire_size("")
 
     for _, link, resolved, extras in _outbound_links(
         content, target, all_notes, alias_map, canvas_for, image_index,
@@ -154,14 +166,15 @@ def get_outlinks(
             "is_embed": link["is_embed"],
             **extras,
         }
-        if link["is_embed"]:
-            embeds.append(entry)
-        elif resolved:
-            valid.append(entry)
-        else:
-            broken.append(entry)
+        group = "embeds" if link["is_embed"] else "valid" if resolved else "broken"
+        if budget is not None:
+            # Each entry adds its escaped JSON and a comma if the array is nonempty.
+            size += wire_size(json_text(entry)) - envelope + bool(result[group])
+            if size > budget:
+                raise ValueError("LIMIT_EXCEEDED")
+        result[group].append(entry)
 
-    return {"valid": valid, "broken": broken, "embeds": embeds}
+    return result
 
 
 def find_orphans(
@@ -230,6 +243,19 @@ def find_broken_links(
     images: Sequence[str] | None = None,
 ) -> list[dict]:
     """Find unresolved wikilinks and links to supported local images."""
+    return list(islice(
+        iter_broken_links(vault_path, folder, canvases=canvases, images=images),
+        max(0, max_results),
+    ))
+
+
+def iter_broken_links(
+    vault_path: str,
+    folder: str | None = None,
+    *,
+    canvases: Sequence[str] | None = None,
+    images: Sequence[str] | None = None,
+):
     all_notes, contents = _load_vault(vault_path)
     alias_map = _build_alias_map(all_notes, contents)
 
@@ -237,27 +263,16 @@ def find_broken_links(
     if folder:
         scan_notes = [n for n in all_notes if n.startswith(folder.rstrip("/") + "/") or n == folder]
 
-    if max_results <= 0:
-        return []
     canvas_for = _canvas_loader(vault_path, all_notes, canvases)
     image_index = ImageIndex(images) if images is not None else None
-    broken: list[dict] = []
     for note in scan_notes:
         content = contents.get(note, "")
         for line_num, link, resolved, extras in _outbound_links(
             content, note, all_notes, alias_map, canvas_for, image_index,
         ):
             if not resolved:
-                broken.append({
-                    "source_path": note,
-                    "target_link": link["target"],
-                    "line": line_num,
-                    **({"candidates": extras["candidates"]} if "candidates" in extras else {}),
-                })
-                if len(broken) >= max_results:
-                    return broken
-
-    return broken
+                extras.pop("display_text", None)
+                yield {"source_path": note, "target_link": link["target"], "line": line_num, **extras}
 
 
 def get_graph_neighbors(

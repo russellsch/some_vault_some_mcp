@@ -293,17 +293,32 @@ def browse(ctx, name, args, uri):
                         raise ValueError("LIMIT_EXCEEDED") from None
                     partial = True
             paths.append(rel)
-        limit = None
-        if name == "find_broken_links":
-            limit = args.get("max_results", 200)
-            args["max_results"] = limit + 1
         call_args = {**args, "canvases": canvases, "images": images} if supports_canvases else args
-        result = getattr(links, name)((paths, contents), **call_args)
-        if isinstance(result, list):
-            report = _bounded(ctx, "results", result, limit, partial=partial)
-            if limit and len(result) > limit:
+        if name == "find_broken_links":
+            limit = call_args.pop("max_results", 200)
+            report = {"results": [], "truncated": False}
+            if partial:
+                report["partial"] = True
+            size = wire_size(json_text(report))
+            envelope = wire_size("")
+            for entry in links.iter_broken_links((paths, contents), **call_args):
+                if len(report["results"]) >= limit:
+                    report["truncated"] = True
+                    return report
+                size += wire_size(json_text(entry)) - envelope + bool(report["results"])
+                if size > ctx.budget:
+                    report["truncated"] = True
+                    return report
+                report["results"].append(entry)
+            report["total"] = len(report["results"])
+            if wire_size(json_text(report)) > ctx.budget:
                 report.pop("total")
             return report
+        if name == "get_outlinks":
+            call_args["budget"] = ctx.budget
+        result = getattr(links, name)((paths, contents), **call_args)
+        if isinstance(result, list):
+            return _bounded(ctx, "results", result, partial=partial)
         if partial:
             result["partial"] = True
         return result

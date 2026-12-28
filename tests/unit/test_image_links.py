@@ -68,3 +68,29 @@ def test_image_references_ignore_code_external_urls_and_paths_outside_the_vault(
         {"source_path": source, "target_link": "../elsewhere.png", "line": 16},
     ]
     assert not find_broken_links(vault)
+
+
+def test_bom_fence_and_mixed_same_line_order():
+    source = "Index.md"
+    vault = ([source], {source: """\ufeff```md
+![skip](missing.png)
+```
+
+> ![first](first.png) ![[second.png]] ![third](third.png)
+"""})
+    out = get_outlinks(vault, source, images=[])
+    assert [entry["target"] for entry in out["embeds"]] == ["first.png", "second.png", "third.png"]
+    assert [entry["line"] for entry in find_broken_links(vault, images=[])] == [5, 5, 5]
+
+
+def test_ambiguous_candidates_are_capped_and_rooted_missing_target_stays_unresolved():
+    source = "Index.md"
+    vault = ([source], {source: "[[photo.png]] ![[/private/photo.png]]"})
+    paths = [f"{index:02}/photo.png" for index in range(50)]
+    out = get_outlinks(vault, source, images=paths)
+    candidate_info = out["broken"][0]
+    assert candidate_info["candidates"] == paths[:16]
+    assert candidate_info["candidates_truncated"]
+    assert out["embeds"][0]["resolved_path"] is None
+    assert "candidates" not in out["embeds"][0]
+    assert find_broken_links(vault, images=paths)[0]["candidates"] == paths[:16]

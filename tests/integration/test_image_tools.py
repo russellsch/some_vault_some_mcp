@@ -8,7 +8,7 @@ import random
 
 import pytest
 from fastmcp import Client
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.server import build_server
@@ -84,11 +84,14 @@ async def test_invalid_settings_and_too_large_receipt_leave_no_image(tmp_path):
         note_relative = {"target_note": "Source.md", "filename": "bad.png", "data": encoded(fixture_image())}
         result = await mcp.call_tool_mcp("create_image", note_relative)
         assert result.is_error
-        settings.write_text("{}", encoding="utf-8")
-        path = "/".join(["d" * 130, "d" * 130, "image.png"])
-        result = await mcp.call_tool_mcp("create_image", {"path": path, "data": note_relative["data"]})
-        assert result.is_error and payload(result)["code"] == "LIMIT_EXCEEDED"
+        folder = "/".join(["d" * 130, "d" * 130])
+        settings.write_text(json.dumps({"attachmentFolderPath": folder}), encoding="utf-8")
+        for destination in ({"path": f"{folder}/image.png"},
+                            {"target_note": "Source.md", "filename": "image.png"}):
+            result = await mcp.call_tool_mcp("create_image", dict(destination, data=note_relative["data"]))
+            assert result.is_error and payload(result)["code"] == "LIMIT_EXCEEDED"
     assert not list(tmp_path.rglob("*.png"))
+    assert (tmp_path / "Source.md").read_text(encoding="utf-8") == "note"
     assert sorted(p.name for p in tmp_path.iterdir()) == [".obsidian", "Source.md"]
 
 
@@ -145,6 +148,7 @@ async def test_shared_exact_image_grants_and_private_destinations(tmp_path, monk
             ]}},
             "read_image": {"token_env": "READ_TOKEN", "access": {"work": [
                 {"note": "upload.png", "allow": ["read"]},
+                {"note": "absent.png", "allow": ["read"]},
             ]}},
         },
     }), encoding="utf-8")
@@ -167,3 +171,71 @@ async def test_shared_exact_image_grants_and_private_destinations(tmp_path, monk
             read = await viewer.call_tool_mcp("view_image", {"path": "upload.png"})
             assert not read.is_error and payload(read)["vault"] == "work"
             assert read.content[1].data == data
+
+
+async def test_root_embed_resolves_with_nested_duplicate(tmp_path):
+    (tmp_path / "Nested").mkdir()
+    (tmp_path / "Nested/figure.png").write_bytes(fixture_image("blue"))
+    async with client(tmp_path) as mcp:
+        saved = await mcp.call_tool_mcp("create_image", {
+            "path": "figure.png", "data": encoded(fixture_image()),
+        })
+        assert not saved.is_error
+        (tmp_path / "Nested/Source.md").write_text(payload(saved)["embed"], encoding="utf-8")
+        links = await mcp.call_tool_mcp("get_outlinks", {"path": "Nested/Source.md"})
+        assert not links.is_error
+        entry, = payload(links)["embeds"]
+        assert entry["resolved_path"] == "figure.png"
+
+
+async def test_view_source_byte_limit_before_decode(tmp_path, monkeypatch):
+    original = fixture_image()
+    (tmp_path / "image.png").write_bytes(original)
+    monkeypatch.setattr(shared_images, "MAX_IMAGE_SOURCE_BYTES", len(original) - 1)
+
+    def fail(*args):
+        pytest.fail("Oversized source reached decoder")
+
+    monkeypatch.setattr(shared_images, "_decode", fail)
+    async with client(tmp_path) as mcp:
+        result = await mcp.call_tool_mcp("view_image", {"path": "image.png"})
+    assert result.is_error and payload(result)["code"] == "LIMIT_EXCEEDED"
+
+
+def png_with_size(size):
+    def render(text):
+        stream = io.BytesIO()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("fixture", text)
+        Image.new("RGB", (8, 6)).save(stream, "PNG", pnginfo=metadata)
+        return stream.getvalue()
+
+    return render("x" * (size - len(render(""))))
+
+
+async def test_image_wire_budgets(tmp_path):
+    from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
+
+    upload = png_with_size(shared_images.MAX_UPLOAD_BYTES)
+    assert len(upload) == shared_images.MAX_UPLOAD_BYTES
+    response_limit = shared_images.MAX_IMAGE_RESPONSE_BYTES
+    native = png_with_size((response_limit - 512) // 4 * 3)
+    async with client(tmp_path) as mcp:
+        args = {"path": "max.png", "data": encoded(upload)}
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "create_image", "arguments": args}}
+        serialized_request = json.dumps(request, separators=(",", ":")).encode()
+        assert len(serialized_request) < DEFAULT_MAX_REQUEST_BODY_SIZE
+        saved = await mcp.call_tool_mcp("create_image", args)
+        assert not saved.is_error
+        rejected = await mcp.call_tool_mcp("create_image", {"path": "over.png", "data": encoded(upload + b"x")})
+        assert rejected.is_error and payload(rejected)["code"] == "LIMIT_EXCEEDED"
+
+        (tmp_path / "native.png").write_bytes(native)
+        result = await mcp.call_tool_mcp("view_image", {"path": "native.png"})
+        assert not result.is_error and payload(result)["preview"] is False
+        envelope = {"jsonrpc": "2.0", "id": 2, "result": result.model_dump(by_alias=True, exclude_none=True)}
+        wire_size = len(json.dumps(envelope, separators=(",", ":")).encode())
+        assert response_limit - 512 < wire_size <= response_limit
+        assert base64.b64decode(result.content[1].data) == native
+    assert not (tmp_path / "over.png").exists()

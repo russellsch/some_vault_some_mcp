@@ -15,6 +15,7 @@ from array import array
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import PurePosixPath
 from urllib.parse import unquote
 
@@ -71,20 +72,28 @@ def image_target(raw: str, *, markdown: bool = False) -> str | None:
 
 
 def iter_markdown_images(content: str):
-    """Yield the one-based lines and tokens for local Markdown image targets."""
+    """Yield source positions and tokens for local Markdown image targets."""
     if "[" not in content:
         return
+    content = content.removeprefix("\ufeff")
+    lines = re.split(r"\r\n?|\n", content)
     for block in _IMAGE_MARKDOWN.parse(content):
         if block.type != "inline":
             continue
-        line_breaks = [match.end() for match in re.finditer("\n", block.content)]
+        line_starts = [0, *(match.end() for match in re.finditer("\n", block.content))]
         for token in block.children or ():
             offset = token.meta.get("source_offset")
             if offset is None:
                 continue
             target = token.attrGet("src" if token.type == "image" else "href")
             if target is not None and (clean := image_target(target, markdown=True)) is not None:
-                yield block.map[0] + bisect_right(line_breaks, offset) + 1, {
+                block_line = bisect_right(line_starts, offset) - 1
+                line = block.map[0] + block_line
+                start = line_starts[block_line]
+                end = line_starts[block_line + 1] - 1 if block_line + 1 < len(line_starts) else None
+                body = block.content[start:end]
+                prefix = max(0, lines[line].find(body))
+                yield (line + 1, prefix + offset - start), {
                     "target": target,
                     "image_target": clean,
                     "display_text": token.content or None,
@@ -101,13 +110,13 @@ class ImageIndex:
         for path in sorted(self.exact):
             self.by_name.setdefault(path.rsplit("/", 1)[-1].casefold(), []).append(path)
 
-    def candidates(self, target: str, source: str, *, markdown: bool) -> list[str]:
+    def candidates(self, target: str, source: str, *, markdown: bool, limit: int) -> list[str]:
         basename = target.rsplit("/", 1)[-1].casefold()
         names = self.by_name.get(basename, ())
         relative = target.startswith(("./", "../"))
         rooted = target.startswith("/")
         if not markdown and not relative and not rooted and "/" not in target:
-            return list(names)
+            return list(islice(names, limit))
 
         parent = posixpath.dirname(source)
         path = posixpath.normpath(
@@ -121,14 +130,14 @@ class ImageIndex:
         for candidate in alternatives:
             if candidate in self.exact:
                 return [candidate]
-            if matches := [name for name in names if name.casefold() == candidate.casefold()]:
+            if matches := list(islice((name for name in names if name.casefold() == candidate.casefold()), limit)):
                 return matches
         if relative or rooted:
             return []
         if "/" not in target:
-            return list(names)
+            return list(islice(names, limit))
         suffix = "/" + posixpath.normpath(target).casefold()
-        return [name for name in names if name.casefold().endswith(suffix)]
+        return list(islice((name for name in names if name.casefold().endswith(suffix)), limit))
 
 
 def extract_wikilinks(content: str) -> list[dict]:

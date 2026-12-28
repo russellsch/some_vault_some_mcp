@@ -55,3 +55,26 @@ async def test_image_references_resolve_visible_files_only(tmp_path, monkeypatch
         assert [e["resolved_path"] for e in out["embeds"]] == [None]
         assert not out["valid"]
         assert broken_links == [{"source_path": "Index.md", "target_link": "photo.png", "line": 1}]
+
+
+@pytest.mark.asyncio
+async def test_repeated_ambiguous_results_stop_at_budget(tmp_path):
+    from some_vault_some_mcp.server import build_server
+
+    for index in range(50):
+        folder = tmp_path / f"{index:02}"
+        folder.mkdir()
+        (folder / "photo.png").touch()
+    (tmp_path / "Index.md").write_text("[[photo.png]]\n" * 1000, encoding="utf-8")
+    config = VaultMcpConfig(vault_path=str(tmp_path), enable_images=True, max_read_response_bytes=900)
+    async with Client(build_server(config, None)) as client:
+        outgoing = await client.call_tool_mcp("get_outlinks", {"path": "Index"})
+        broken = await client.call_tool_mcp("find_broken_links", {"max_results": 1000})
+    assert outgoing.is_error
+    assert json.loads(outgoing.content[0].text)["code"] == "LIMIT_EXCEEDED"
+    assert not broken.is_error
+    report = json.loads(broken.content[0].text)
+    assert report["truncated"] and "total" not in report
+    assert 0 < len(report["results"]) < 4
+    assert report["results"][0]["candidates_truncated"]
+    assert report["results"][0]["candidates"] == [f"{index:02}/photo.png" for index in range(16)]

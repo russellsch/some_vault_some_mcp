@@ -202,7 +202,9 @@ async def create_image(ctx, data, *, path=None, filename=None, target_note=None)
     if (any(char in canonical for char in "#|^[]:") or "%%" in canonical
             or any(part != part.strip() for part in canonical.split("/"))):
         raise EditError("INVALID_ARGUMENT", "The destination cannot be represented safely in an Obsidian embed.")
-    embed = f"![[{canonical}]]"
+    # A bare basename can resolve to a different image from a nested note.
+    reference = canonical if "/" in canonical else "/" + canonical
+    embed = f"![[{reference}]]"
     receipt = {"kind": "created", "path": canonical, "embed": embed}
     wire_receipt = receipt if ctx.single_vault else dict(receipt, vault=ctx.vault)
     if len(json_text(wire_result(json_text(wire_receipt))).encode()) > ctx.budget:

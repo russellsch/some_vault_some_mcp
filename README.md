@@ -237,11 +237,12 @@ In shared mode, call `list_vaults()` without arguments to get the vaults your id
 
 Supply `vault` on a tool call to select one explicitly. Omission resolves the identity default, then the server default, then a sole accessible vault when no default is set. An inaccessible or offline default does not redirect a call. Only `search` accepts `vault: "*"`, which searches vaults with readable Markdown. Carry the returned vault ID into follow-up calls. Each identity sees tools it can use in at least one enabled vault.
 
-All six features default to enabled in shared mode. A vault's `features` value takes precedence over the server's `features` value. Features still require permission.
+The six existing features default to enabled in shared mode. Image support defaults to disabled. A vault's `features` value takes precedence over the server's `features` value. Features still require permission.
 
 | Feature | Effect when disabled |
 |---|---|
-| `canvas` | Hides Canvas tools and skips `.canvas` target resolution in graph links. |
+| `canvas` | Hides Canvas tools and omits canvases from file discovery and link resolution. |
+| `images` | Omits images from discovery and link resolution and hides image upload and viewing. |
 | `daily_notes` | Hides daily tools and the daily resource. Ordinary note access still follows policy. |
 | `graph` | Hides graph tools. Vault-wide link maintenance on moves continues. |
 | `editing` | Hides `edit_note` and `patch_note`. Literal lookup remains available. |
@@ -356,6 +357,7 @@ See the [Git autosave design](docs/git-autosave-design.md) for the capture rules
 | `OPENAI_API_KEY` | | Required if provider is `openai` (requires `--extra openai`) |
 | `VAULT_API_KEY` | | Enables single-vault Bearer token auth on SSE transport (constant-time compare; covers `/sse` and websocket connections) |
 | `VAULT_ALLOW_UNAUTH_SSE` | `false` | In single-vault mode, `true` exempts the `/sse` GET from auth — only for clients that cannot send an `Authorization` header on the SSE stream (Cursor/Claude Code/Claude Desktop all can, so leave `false`) |
+| `VAULT_ENABLE_IMAGES` | `false` | In single-vault mode, enable PNG/JPEG discovery, viewing and creation. Shared mode uses the per-vault `images` feature. |
 | `VAULT_ENABLE_NOTE_EDITING` | `false` | In single-vault mode, enable `edit_note` and `patch_note`. Lookup is enabled independently. |
 | `VAULT_GIT_AUTO_COMMIT` | `false` | Single-vault opt-in for local Git snapshots. Shared mode uses per-vault `git_auto_commit` settings. |
 | `VAULT_GIT_AUTO_COMMIT_INTERVAL_SECONDS` | `300` | Positive integer seconds between checks, within the platform timer range. Unset both autosave variables in shared mode. |
