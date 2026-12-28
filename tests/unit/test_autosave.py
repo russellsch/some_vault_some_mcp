@@ -269,7 +269,9 @@ def test_history_on_restart(repo, worker, case):
         worker.config.db_path = str(repo / "file")
     elif case == "missing":
         oid = git(repo, "rev-parse", first.decode() + ":file").decode()
-        (repo / ".git/objects" / oid[:2] / oid[2:]).unlink()
+        obj = repo / ".git/objects" / oid[:2] / oid[2:]
+        obj.chmod(0o600)  # Windows refuses to delete Git's read-only object files.
+        obj.unlink()
     else:
         git(repo, "update-ref", "-d", REF)
     worker.run_once()
