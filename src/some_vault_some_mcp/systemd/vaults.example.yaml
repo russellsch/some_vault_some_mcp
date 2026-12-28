@@ -4,6 +4,9 @@ default_vault: work
 vaults:
   work:
     path: /home/alex/Notes/Work
+    git_auto_commit:
+      enabled: false
+      interval_seconds: 300
   personal:
     path: /home/alex/Notes/Personal
 

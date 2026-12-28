@@ -49,6 +49,8 @@ class VaultMcpConfig:
     # Folder names (any depth) hidden from the index and from listings.
     excluded_dirs: list[str] = field(default_factory=list)
     enable_note_editing: bool = False
+    git_auto_commit_enabled: bool = False
+    git_auto_commit_interval_seconds: int = 300
     max_read_response_bytes: int = MAX_RESPONSE
     max_source_bytes: int = MAX_SOURCE
     enable_note_split_apply: bool = False
@@ -88,6 +90,7 @@ class VaultMcpConfig:
         return str(path)
 
     def __post_init__(self):
+        validate_auto_commit(self.git_auto_commit_enabled, self.git_auto_commit_interval_seconds)
         for name, ceiling in (("split_scan_max_file_bytes", 64 * 1024**2),
                               ("split_scan_max_total_bytes", 4 * 1024**3),
                               ("split_scan_max_files", 1_000_000)):
@@ -96,6 +99,15 @@ class VaultMcpConfig:
                 raise ValueError(f"VAULT_{name.upper()} must be between 1 and {ceiling}.")
         if self.split_scan_max_file_bytes > self.split_scan_max_total_bytes:
             raise ValueError("VAULT_SPLIT_SCAN_MAX_FILE_BYTES exceeds VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES.")
+
+
+def validate_auto_commit(enabled, interval):
+    import threading
+
+    if type(enabled) is not bool:
+        raise ValueError("git_auto_commit.enabled must be a boolean.")
+    if type(interval) is not int or not 1 <= interval <= threading.TIMEOUT_MAX:
+        raise ValueError("git_auto_commit.interval_seconds must be a positive integer within the platform timer range.")
 
 
 def load_overrides(
@@ -167,7 +179,7 @@ def _byte_setting(name: str, default: int) -> int:
         return default
     value = value.strip()
     if not value.isascii() or not value.isdecimal():
-        raise ValueError(f"{name} must be a decimal byte count.")
+        raise ValueError(f"{name} must be a decimal integer.")
     try:
         return int(value)
     except ValueError:
@@ -178,6 +190,9 @@ def load_config() -> VaultMcpConfig:
     """Build VaultMcpConfig from environment variables."""
     overrides, disabled, path_validation = load_overrides()
     raw = os.getenv("VAULT_SOFT_DELETE_IS_PERMANENT", "").strip().lower()
+    auto_commit = os.getenv("VAULT_GIT_AUTO_COMMIT", "false").strip().lower()
+    if auto_commit not in {"true", "false"}:
+        raise ValueError("VAULT_GIT_AUTO_COMMIT must be true or false.")
 
     port_raw = os.getenv("MCP_PORT", "3789")
     try:
@@ -209,6 +224,8 @@ def load_config() -> VaultMcpConfig:
         _byte_setting("VAULT_MAX_SOURCE_BYTES", MAX_SOURCE),
     )
     return VaultMcpConfig(
+        git_auto_commit_enabled=auto_commit == "true",
+        git_auto_commit_interval_seconds=_byte_setting("VAULT_GIT_AUTO_COMMIT_INTERVAL_SECONDS", 300),
         enable_note_split_apply=os.getenv("VAULT_ENABLE_NOTE_SPLIT_APPLY", "").strip().lower() == "true",
         note_split_grammar=os.getenv("VAULT_NOTE_SPLIT_GRAMMAR", "").strip(),
         split_scan_max_file_bytes=_byte_setting("VAULT_SPLIT_SCAN_MAX_FILE_BYTES", VaultMcpConfig.split_scan_max_file_bytes),

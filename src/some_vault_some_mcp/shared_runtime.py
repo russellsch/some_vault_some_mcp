@@ -103,6 +103,8 @@ class Runtime:
             self.state_dir = folder / "state"
             self.config = replace(base, vault_path=str(spec.path), db_path=str(folder / "index.lance"),
                                   shared_vault=vault, protected_tags=policy.protected(vault),
+                                  git_auto_commit_enabled=spec.git_auto_commit_enabled,
+                                  git_auto_commit_interval_seconds=spec.git_auto_commit_interval_seconds,
                                   enable_note_editing=self.features["editing"],
                                   enable_note_split_apply=self.features["splitting"], note_split_grammar="basic-v1")
         self.provider = provider
@@ -115,6 +117,7 @@ class Runtime:
         self.index_lock = threading.Lock()
         self.discovery_lock = threading.Lock()
         self.watcher = self.worker = None
+        self.autosave = None
         self.ready = False
         self.offline = False
 
@@ -209,9 +212,38 @@ class Runtime:
             self.lock.reconcile()
             self.lock.mark(outstanding(self.config, self.state_dir))
         self.ready = True
+        self.start_autosave()
         if self.features["semantic_search"] and not self.navigation_only:
             self.worker = threading.Thread(target=self.start_index, args=(force,), daemon=True)
             self.worker.start()
+
+    def start_autosave(self):
+        if self.navigation_only or not self.config.git_auto_commit_enabled:
+            log.info("Git autosave vault=%s state=disabled reason=%s", self.vault,
+                     "navigation-only" if self.navigation_only else "not-enabled")
+            return
+        if self.autosave is not None:
+            return
+
+        private_paths = [self.config.db_path]
+        if self.policy is not None:
+            private_paths.extend((self.policy.index_root, *self.policy.private_files))
+        else:
+            private_paths.extend(value for name in ("VAULT_MCP_OVERRIDES", "some_vault_some_mcp_OVERRIDES")
+                                 if (value := os.getenv(name)))
+        worker = None
+        try:
+            from .core.autosave import AutosaveWorker
+
+            worker = AutosaveWorker(self.config, state_dir=self.state_dir, verify_root=self._check,
+                                    private_paths=private_paths)
+            worker.start()
+        except Exception:
+            log.error("Git autosave vault=%s state=paused/error reason=start-failed", self.vault)
+            if worker is not None:
+                worker.stop()
+            return
+        self.autosave = worker
 
     def start_index(self, force):
         from .core.watcher import start_watcher
@@ -282,6 +314,9 @@ class Runtime:
 
     def _release(self):
         self.ready = False
+        if self.autosave is not None:
+            self.autosave.stop()
+            self.autosave = None
         self.stop_index()
         with self.discovery_lock:
             if self.lock:

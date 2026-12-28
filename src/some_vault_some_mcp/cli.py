@@ -270,6 +270,8 @@ def _serve_single_vault(args, config) -> None:
 
 def _run_single_vault_transport(config, mcp):
     try:
+        if runtime := getattr(mcp, "_local_runtime", None):
+            runtime.start_autosave()
         _run_transport(config, mcp)
     finally:
         if runtime := getattr(mcp, "_local_runtime", None):
