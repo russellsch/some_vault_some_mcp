@@ -33,10 +33,10 @@ jobs:
       PYTHONUTF8: "1"
       UV_PYTHON: ${{ matrix.python }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v4
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
       - run: uv python install ${{ matrix.python }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.check.outputs.artifact }}
           merge-multiple: true
@@ -63,16 +63,16 @@ jobs:
     if: github.event_name == 'pull_request' && needs.check.outputs.suite == 'full'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
 
       - name: Set up Python
         run: uv python install 3.12
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.check.outputs.artifact }}
           merge-multiple: true
@@ -104,7 +104,7 @@ jobs:
       previous: ${{ steps.release.outputs.previous }}
       artifact: ${{ steps.dist.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Check version and release PR
@@ -112,14 +112,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/verify_release.py >> "$GITHUB_OUTPUT"
-      - uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@v7
         if: steps.release.outputs.suite != 'skip'
       - name: Check lockfile and build distributions
         if: steps.release.outputs.suite != 'skip'
         run: |
           uv lock --check
           uv build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.release.outputs.suite == 'full'
         id: dist
         with:
