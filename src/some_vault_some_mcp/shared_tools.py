@@ -205,7 +205,9 @@ def list_files(ctx, args):
             break
         # Reserve the continuation and optional partial flag while fitting entries.
         candidate_cursor = f"{digest}.{index + 1}" if index + 1 < len(paths) else None
-        candidate = {"files": rows + [row], "next_cursor": candidate_cursor, "partial": True}
+        candidate = {"files": rows + [row], "next_cursor": candidate_cursor}
+        if partial or candidate_cursor is not None:
+            candidate["partial"] = True
         if wire_size(json_text(candidate)) > ctx.budget:
             if rows:
                 next_cursor = f"{digest}.{index}"

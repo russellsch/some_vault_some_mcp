@@ -11,7 +11,7 @@ from fastmcp.tools import ToolResult
 from mcp.types import ImageContent, TextContent
 
 from .core.atomic_write import atomic_create_bytes, file_locks, write_guard, write_root
-from .core.note_source import EditError, json_text, wire_result
+from .core.note_source import EditError, json_text, rpc_request_id, wire_result
 from .core.paths import check_blocked_suffixes
 from .core.split_storage import Storage
 from .core.wikilinks import IMAGE_SUFFIXES
@@ -38,7 +38,8 @@ class ImageResult:
         image = ImageContent(type="image", mimeType=self.mime_type, data=self.data)
         result = wire_result(text)
         result["content"].append(image.model_dump(by_alias=True, exclude_none=True))
-        if len(json_text(result).encode()) > MAX_IMAGE_RESPONSE_BYTES:
+        envelope = {"jsonrpc": "2.0", "id": rpc_request_id.get(), "result": result}
+        if len(json_text(envelope).encode()) > MAX_IMAGE_RESPONSE_BYTES:
             raise EditError("LIMIT_EXCEEDED", "The image result exceeds the response budget.")
         return ToolResult(content=[TextContent(type="text", text=text), image])
 
@@ -202,9 +203,7 @@ async def create_image(ctx, data, *, path=None, filename=None, target_note=None)
     if (any(char in canonical for char in "#|^[]:") or "%%" in canonical
             or any(part != part.strip() for part in canonical.split("/"))):
         raise EditError("INVALID_ARGUMENT", "The destination cannot be represented safely in an Obsidian embed.")
-    # A bare basename can resolve to a different image from a nested note.
-    reference = canonical if "/" in canonical else "/" + canonical
-    embed = f"![[{reference}]]"
+    embed = f"![[/{canonical}]]"
     receipt = {"kind": "created", "path": canonical, "embed": embed}
     wire_receipt = receipt if ctx.single_vault else dict(receipt, vault=ctx.vault)
     if len(json_text(wire_result(json_text(wire_receipt))).encode()) > ctx.budget:

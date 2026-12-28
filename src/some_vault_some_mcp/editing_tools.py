@@ -10,7 +10,7 @@ from pydantic import ConfigDict, StrictBool, StrictInt, ValidationError, create_
 from pydantic.json_schema import SkipJsonSchema
 
 from .core.note_source import (
-    MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, json_text, server_meta, wire_result, wire_size,
+    MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, json_text, rpc_request_id, server_meta, wire_result, wire_size,
 )
 
 # The server uses None internally for omitted arguments. Null is not a selector.
@@ -155,6 +155,7 @@ def _bound_sdk(mcp, middleware, current_uri, *, shared=False):
         params = ctx.params or {}
         meta = ({types.SERVER_INFO_META_KEY: server.server_info_stamp}
                 if ctx.protocol_version in types.version.MODERN_PROTOCOL_VERSIONS else None)
+        id_token = rpc_request_id.set(ctx.request_id)
         token = server_meta.set(meta)
         try:
             if ctx.method == "resources/read":
@@ -168,6 +169,7 @@ def _bound_sdk(mcp, middleware, current_uri, *, shared=False):
             return result
         finally:
             server_meta.reset(token)
+            rpc_request_id.reset(id_token)
 
     async def read(ctx, call_next, uri):
         if not isinstance(uri, str) or not (shared or uri.startswith("obsidian://note/") or uri == "obsidian://daily"):

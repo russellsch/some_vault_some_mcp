@@ -81,6 +81,7 @@ def iter_markdown_images(content: str):
         if block.type != "inline":
             continue
         line_starts = [0, *(match.end() for match in re.finditer("\n", block.content))]
+        previous_line = None
         for token in block.children or ():
             offset = token.meta.get("source_offset")
             if offset is None:
@@ -90,9 +91,10 @@ def iter_markdown_images(content: str):
                 block_line = bisect_right(line_starts, offset) - 1
                 line = block.map[0] + block_line
                 start = line_starts[block_line]
-                end = line_starts[block_line + 1] - 1 if block_line + 1 < len(line_starts) else None
-                body = block.content[start:end]
-                prefix = max(0, lines[line].find(body))
+                if previous_line != block_line:
+                    end = line_starts[block_line + 1] - 1 if block_line + 1 < len(line_starts) else None
+                    prefix = max(0, lines[line].find(block.content[start:end]))
+                    previous_line = block_line
                 yield (line + 1, prefix + offset - start), {
                     "target": target,
                     "image_target": clean,
@@ -124,6 +126,8 @@ class ImageIndex:
         )
         if path.startswith("../"):
             return []
+        if rooted and not markdown:
+            return [path] if path in self.exact else []
         alternatives = [path]
         if markdown and not relative and not rooted and target != path:
             alternatives.append(target)

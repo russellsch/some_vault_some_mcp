@@ -21,6 +21,7 @@ MAX_RESPONSE = 12 * 1024
 MIN_RESPONSE = 512
 FORMAT = "some-vault-some-mcp/format"
 response_overhead = ContextVar("response_overhead", default=0)
+rpc_request_id = ContextVar("rpc_request_id", default=0)
 server_meta = ContextVar("server_meta", default=None)
 
 

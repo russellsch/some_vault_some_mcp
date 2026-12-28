@@ -95,3 +95,18 @@ async def test_shared_discover_only_kinds_reported_per_vault(tmp_path, monkeypat
             }
             assert (await listing(client, vault="docs"))["files"] == [{"path": "board.canvas", "type": "canvas"}]
             assert (await listing(client, vault="media"))["files"] == [{"path": "photo.JPEG", "type": "image"}]
+
+
+def test_clean_final_listing_fits_minimum_wire_budget_exactly():
+    from types import SimpleNamespace
+    from some_vault_some_mcp.core.note_source import json_text, wire_size
+    from some_vault_some_mcp.shared_tools import list_files
+
+    path = "folder/image.png"
+    expected = {"files": [{"path": path, "type": "image"}], "next_cursor": None}
+    path = "a" * (512 - wire_size(json_text(expected))) + path
+    expected["files"][0]["path"] = path
+    assert wire_size(json_text(expected)) == 512
+    ctx = SimpleNamespace(budget=512, unfiltered_local=False,
+                          discovery_kinds=lambda: {"image": (".png",)}, paths=lambda *a, **kw: [path])
+    assert list_files(ctx, {}) == expected

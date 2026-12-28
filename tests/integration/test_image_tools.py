@@ -43,7 +43,7 @@ async def test_round_trip_native_pixels_and_exclusive_concurrent_create(tmp_path
         assert sum(not result.is_error for result in results) == 1
         winner = next((raw, payload(result)) for raw, result in zip((red, blue), results) if not result.is_error)
         assert winner[1] == {"kind": "created", "path": destination,
-                             "embed": "![[assets/sample one.png]]"}
+                             "embed": "![[/assets/sample one.png]]"}
         assert (tmp_path / destination).read_bytes() == winner[0]
         result = await mcp.call_tool_mcp("view_image", {"path": destination})
         assert not result.is_error
@@ -239,3 +239,17 @@ async def test_image_wire_budgets(tmp_path):
         assert response_limit - 512 < wire_size <= response_limit
         assert base64.b64decode(result.content[1].data) == native
     assert not (tmp_path / "over.png").exists()
+
+
+def test_native_image_budget_counts_json_rpc_request_id(monkeypatch):
+    from some_vault_some_mcp.core.note_source import EditError, rpc_request_id
+
+    result = shared_images.ImageResult({}, "image/png", encoded(fixture_image()))
+    monkeypatch.setattr(shared_images, "MAX_IMAGE_RESPONSE_BYTES", 512)
+    assert result.to_tool_result().content[1].type == "image"
+    token = rpc_request_id.set("x" * 400)
+    try:
+        with pytest.raises(EditError, match="response budget"):
+            result.to_tool_result()
+    finally:
+        rpc_request_id.reset(token)

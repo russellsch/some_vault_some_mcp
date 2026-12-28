@@ -94,3 +94,11 @@ def test_ambiguous_candidates_are_capped_and_rooted_missing_target_stays_unresol
     assert out["embeds"][0]["resolved_path"] is None
     assert "candidates" not in out["embeds"][0]
     assert find_broken_links(vault, images=paths)[0]["candidates"] == paths[:16]
+
+
+def test_rooted_nested_embed_never_resolves_to_a_different_visible_file():
+    source = "notes/Index.md"
+    vault = ([source], {source: "![[/private/photo.png]]"})
+    visible = ["elsewhere/private/photo.png", "private/Photo.png"]
+    assert get_outlinks(vault, source, images=visible)["embeds"][0]["resolved_path"] is None
+    assert find_broken_links(vault, images=visible)[0]["target_link"] == "/private/photo.png"
