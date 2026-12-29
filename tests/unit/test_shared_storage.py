@@ -7,6 +7,14 @@ import pytest
 from some_vault_some_mcp import shared_storage as storage
 
 
+def test_mount_chooses_deepest_ancestor_and_preserves_tie_order(tmp_path):
+    nested = tmp_path / "vault"
+    mounts = {i: ("1:1", Path("/"), p, "ext4") for i, p in enumerate((tmp_path, nested, nested))}
+    for path in (nested, nested / "notes", tmp_path / "vault-copy", tmp_path.parent):
+        matches = [item for item in mounts.items() if path.is_relative_to(item[1][2])]
+        assert storage._mount(path, mounts) == max(matches, key=lambda item: len(item[1][2].parts), default=None)
+
+
 def test_live_verification_follows_clean_replacement_and_reserves_peers(tmp_path):
     work, peer = tmp_path / "work", tmp_path / "peer"
     work.mkdir()

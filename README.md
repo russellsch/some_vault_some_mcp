@@ -156,6 +156,8 @@ identities:
 
 Profiles share rules between identities. Each rule selects either a recursive folder ending in `/` or one file with its extension. Use `folder: "/"` for the whole vault. Matching grants combine, and a denial wins for its action. `read` also grants discovery, and `discover` alone permits names-only listings. With only `append`, the capture identity can append to the existing inbox and receive an acknowledgment. `operator`, `diagnostics` and `reindex` require root rules. `share` is required for a move that broadens the audience.
 
+To allow larger `get_note` pages for one shared identity, add `max_note_page_bytes: 1048576` alongside its `token_env`. Use an integer from 12288 to 1048576. This can raise the usual response ceiling for explicit `max_bytes` requests. Continuations retain the original budget. Default reads, resources, other tools and source file limits stay unchanged.
+
 Shared `delete_note` moves notes to `.trash` by default. The caller needs `read` and `delete_soft` on the same note. Passing `permanent=true` also requires `delete_hard` on that note. With `VAULT_SOFT_DELETE_IS_PERMANENT=true`, the tool appears only for identities that can permanently delete notes in at least one vault.
 
 **Upgrading shared policies.** Replace `delete` with `delete_soft` in both grants and denials before restarting. Validation rejects the old name. Grant `delete_hard` only where irreversible deletion is intended. Use the new CLI to run `config validate` on the migrated policy before restarting the service.

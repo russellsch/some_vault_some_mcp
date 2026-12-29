@@ -73,7 +73,9 @@ def _mounts() -> dict:
 
 
 def _mount(path: Path, mounts: dict):
-    candidates = [(key, mount) for key, mount in mounts.items() if path.is_relative_to(mount[2])]
+    # Reuse the same ancestors across the whole mount table.
+    ancestors = {path, *path.parents}
+    candidates = [(key, mount) for key, mount in mounts.items() if mount[2] in ancestors]
     return max(candidates, key=lambda candidate: len(candidate[1][2].parts), default=None)
 
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 from contextlib import nullcontext
+from copy import copy
+from functools import lru_cache
 from pathlib import Path
 
 from .core.note_source import EditError, NoteLimits, json_text, wire_size
@@ -91,10 +93,20 @@ class View:
                 return frozenset()
         return grants
 
+    def for_note_read(self):
+        if not self.excluded_tags:
+            return self
+        from .core.privacy import classify
+        # Gateway views outlive requests. Keep only this read's last classification.
+        view = copy(self)
+        view._classify = lru_cache(maxsize=1)(classify)
+        return view
+
     def check_visible(self, rel, raw):
         if self.excluded_tags and rel.lower().endswith(".md"):
             from .core.privacy import classify, hidden
-            if hidden(classify(raw, self.config.protected_tags), self.excluded_tags):
+            classify_tags = getattr(self, "_classify", classify)
+            if hidden(classify_tags(raw, self.config.protected_tags), self.excluded_tags):
                 raise ValueError("NOT_FOUND")
 
     def require(self, rel, *actions):

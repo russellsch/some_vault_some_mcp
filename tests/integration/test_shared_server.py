@@ -64,6 +64,56 @@ async def call(client, name, **args):
     return json.loads(result.content[0].text)
 
 
+@pytest.mark.parametrize("invalid", [None, True, "65536", 65536.0, 12287, 1048577])
+def test_invalid_identity_note_page_limit(setup, invalid):
+    _, _, data, start = setup
+    data["identities"]["user"]["max_note_page_bytes"] = invalid
+    with pytest.raises(ValueError, match="max_note_page_bytes"):
+        start()
+
+
+@pytest.mark.asyncio
+async def test_identity_note_page_limit(setup):
+    work, other, data, start = setup
+    data["identities"]["user"].update(max_note_page_bytes=1048576, privacy={"excluded_tags": ["private"]})
+    note = work / "Inbox.md"
+    text = 'café "quote"\n' * 15000
+    note.write_text(text)
+    (other / "A.md").write_text(text)
+    with start(budget=12288, max_source_bytes=250000) as service:
+        async with (Client(build_shared_server(service, "user")) as user,
+                    Client(build_shared_server(service, "viewer")) as viewer):
+            large = await user.call_tool_mcp("get_note", {"path": "Inbox.md", "max_bytes": 65536})
+            assert not large.is_error
+            assert 12288 < len(large.model_dump_json(by_alias=True, exclude_none=True).encode()) <= 65536
+            first = json.loads(large.content[0].text)
+            cursor = first["next_cursor"]
+            second = await call(user, "get_note", path="Inbox.md", cursor=cursor)
+            assert len(second["content"]) > 12288
+            assert text.startswith(first["content"] + second["content"])
+            assert (await call(user, "get_note", path="Inbox.md", max_bytes=1048576))["content"] == text
+            default = await call(user, "get_note", path="Inbox.md")
+            assert len(default["content"].encode()) < 12288
+            resource, = await user.read_resource("obsidian://note/Inbox.md")
+            assert len(resource.text.encode()) < 12288
+            assert (await viewer.call_tool_mcp("get_note", {"path": "A.md", "max_bytes": 12289})).is_error
+            assert (await viewer.call_tool_mcp("get_note", {"path": "A.md", "cursor": cursor})).is_error
+            assert (await user.call_tool_mcp("find_in_note", {
+                "path": "Inbox.md", "query": "café", "max_bytes": 65536,
+            })).is_error
+            for args in [{"max_bytes": v} for v in (True, "65536", None, 511, 1048577)] + [
+                {"cursor": cursor, "max_bytes": 16384}, {"cursor": "invalid"},
+            ]:
+                assert (await user.call_tool_mcp("get_note", {"path": "Inbox.md", **args})).is_error
+            assert (await user.call_tool_mcp("get_note", {"path": "Hidden.md", "max_bytes": 65536})).is_error
+            note.write_text("#private\n" + text)
+            for args in [{"cursor": cursor}, {"max_bytes": 65536}]:
+                result = await user.call_tool_mcp("get_note", {"path": "Inbox.md", **args})
+                assert result.is_error and json.loads(result.content[0].text)["code"] == "NOT_FOUND"
+            note.write_text("x" * 250001)
+            assert (await user.call_tool_mcp("get_note", {"path": "Inbox.md", "max_bytes": 1048576})).is_error
+
+
 @pytest.mark.asyncio
 async def test_same_tool_payloads_for_single_filtered_and_shared_vaults(setup):
     work, _, data, start = setup
@@ -696,6 +746,38 @@ async def test_cancelled_publication_holds_worker_and_root_until_done(setup, mon
     await asyncio.gather(second, return_exceptions=True)
     assert (work / "First.md").read_text() == "one"
     RootLock(work, shared=False).close()
+
+
+@pytest.mark.asyncio
+async def test_get_note_classifies_identical_bytes_once_per_request(setup, monkeypatch):
+    from unittest.mock import Mock
+
+    from some_vault_some_mcp.core import note_source, privacy
+    from some_vault_some_mcp.shared_server import Gateway
+
+    work, _, data, start = setup
+    data["vaults"]["work"]["privacy"] = {"excluded_tags": ["private"]}
+    note = work / "Inbox.md"
+    note.write_text("#visible")
+    with start() as service:
+        gateway = Gateway(service, "user", {"get_note": "get_note"})
+        classify = Mock(wraps=privacy.classify)
+        monkeypatch.setattr(privacy, "classify", classify)
+        for count in (1, 2):
+            result = await gateway.run("get_note", {"path": "Inbox.md"})
+            assert "#visible" in str(result)
+            assert classify.call_count == count
+
+        read_snapshot = note_source.read_snapshot
+
+        def replace_before_snapshot(*args, **kwargs):
+            note.write_text("#private")
+            return read_snapshot(*args, **kwargs)
+
+        monkeypatch.setattr(note_source, "read_snapshot", replace_before_snapshot)
+        with pytest.raises(ValueError, match="NOT_FOUND"):
+            await gateway.run("get_note", {"path": "Inbox.md"})
+        assert classify.call_count == 4
 
 
 @pytest.mark.asyncio

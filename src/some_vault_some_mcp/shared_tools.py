@@ -46,6 +46,8 @@ def daily_target(ctx, date=None, clock=None):
 
 def note_page(ctx, name, args, uri):
     mode = READERS[name]
+    if name == "get_note":
+        ctx = ctx.for_note_read()
     if mode == "lookup":
         rel = ctx.resolve(args.pop("path"), fallback=not args.get("cursor"))
         note = ctx.snapshot(rel)

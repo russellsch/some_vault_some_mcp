@@ -7,6 +7,7 @@ import logging
 import secrets
 from collections import OrderedDict
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import replace
 from urllib.parse import quote
 
@@ -111,6 +112,13 @@ class Gateway:
             result["vaults"].append(entry)
         return result
 
+    def response_budget(self, name, args, uri):
+        if (not self.single_vault and name == "get_note" and uri is None
+                and (args.get("max_bytes") is not None or args.get("cursor") is not None)):
+            limit = self.policy.identities[self.identity].max_note_page_bytes
+            return max(self.budget, limit or self.budget)
+        return self.budget
+
     async def run(self, name, params, uri=None):
         if name == "list_vaults":
             return await self.inventory()
@@ -150,13 +158,16 @@ class Gateway:
             args["cursor"] = self.restore(scope, args["cursor"])
         if name in SPLITS or name == "move_note":
             # These tools preflight their own wire budgets, including recovery receipts.
-            from copy import copy
             ctx = copy(ctx)
             ctx.budget -= ctx.overhead
             if ctx.budget < 128:
                 raise ValueError("LIMIT_EXCEEDED")
             data = await execute(ctx, name, args, uri)
         else:
+            budget = self.response_budget(name, args, uri)
+            if budget > ctx.budget:
+                ctx = copy(ctx)
+                ctx.limits = replace(ctx.limits, response=budget)
             token = response_overhead.set(ctx.overhead)
             try:
                 data = await execute(ctx, name, args, uri)
@@ -175,7 +186,8 @@ class Gateway:
             marker = data["kind"] if uri and self.single_vault and name in _MIXED_READERS and isinstance(data, dict) else None
             if isinstance(data, dict) and data.get("kind") == "error":
                 return self.error(data, marker, uri)
-            if wire_size(data if isinstance(data, str) else json_text(data), marker, uri) > self.budget:
+            budget = self.response_budget(name, args, uri)
+            if wire_size(data if isinstance(data, str) else json_text(data), marker, uri) > budget:
                 raise ValueError("LIMIT_EXCEEDED")
             return data
         except AmbiguousNoteError as exc:

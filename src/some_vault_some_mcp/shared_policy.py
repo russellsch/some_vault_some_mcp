@@ -86,6 +86,7 @@ class Identity:
     default_vault: str | None
     rules: dict[str, tuple[Rule, ...]]
     excluded_tags: frozenset[str] = frozenset()
+    max_note_page_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -674,6 +675,8 @@ def token_values(policy: Policy) -> dict[str, str]:
 
 
 def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
+    from .core.note_source import MAX_RESPONSE
+
     if not path:
         raise ValueError("Set VAULT_CONFIG to the shared policy file")
     conflicting = {"VAULT_PATH", "LANCE_DB_PATH", "VAULT_API_KEY", "VAULT_ALLOW_UNAUTH_SSE", "VAULT_EXCLUDED_TAGS",
@@ -724,7 +727,11 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
     credential_names: set[str] = set()
     for identity_id, raw in _mapping(settings.get("identities"), "identities").items():
         _id(identity_id, "Identity ID")
-        spec = _mapping(raw, "Identity", {"token_env", "default_vault", "profiles", "access", "privacy"})
+        spec = _mapping(raw, "Identity", {"token_env", "default_vault", "profiles", "access", "privacy",
+                                          "max_note_page_bytes"})
+        limit = spec.get("max_note_page_bytes")
+        if "max_note_page_bytes" in spec and (type(limit) is not int or not MAX_RESPONSE <= limit <= 1024**2):
+            raise ValueError(f"max_note_page_bytes must be an integer from {MAX_RESPONSE} to 1048576")
         token_env = spec.get("token_env")
         if not isinstance(token_env, str) or not _ENV.fullmatch(token_env) or token_env in credential_names:
             raise ValueError("Each identity needs a distinct token_env name")
@@ -738,7 +745,7 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
             for key in vaults
         }
         exclusions = _privacy(spec).union(*(profile_privacy.get(profile, ()) for profile in memberships))
-        identities[identity_id] = Identity(token_env, default_for(spec), rules, exclusions)
+        identities[identity_id] = Identity(token_env, default_for(spec), rules, exclusions, limit)
     if not identities:
         raise ValueError("Configure at least one identity")
 
