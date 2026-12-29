@@ -9,13 +9,18 @@ Resolution order matches Obsidian:
 Returns None if no match found.
 """
 
+import posixpath
 import re
 from array import array
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import PurePosixPath
+from urllib.parse import unquote
 
 from markdown_it import MarkdownIt
+from markdown_it.rules_inline import image, link
 
 
 # Consume escapes and whole backtick runs so neither can start a false code span.
@@ -24,6 +29,119 @@ _INLINE = re.compile(
     r"|(?P<embed>!)?(?<!\[)\[\[(?P<inner>[^\]\n]+?)\]\](?!\])", re.DOTALL,
 )
 _BLOCKS = MarkdownIt("commonmark").disable("inline")
+
+
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
+_URL_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
+
+
+def _locate_inline(rule, token_type):
+    def located(state, silent):
+        start = state.pos
+        previous = len(state.tokens)
+        matched = rule(state, silent)
+        if matched and not silent:
+            for token in state.tokens[previous:]:
+                if token.type == token_type:
+                    token.meta["source_offset"] = start
+                    break
+        return matched
+    return located
+
+
+_IMAGE_MARKDOWN = MarkdownIt("commonmark")
+_IMAGE_MARKDOWN.inline.ruler.at("image", _locate_inline(image, "image"))
+_IMAGE_MARKDOWN.inline.ruler.at("link", _locate_inline(link, "link_open"))
+
+
+def image_target(raw: str, *, markdown: bool = False) -> str | None:
+    """Decode the path in a supported local image reference."""
+    target = raw.split("#", 1)[0]
+    if markdown:
+        try:
+            target = unquote(target.split("?", 1)[0], errors="strict")
+        except UnicodeDecodeError:
+            return None
+    else:
+        target = target.split("^", 1)[0].strip()
+    if (target.startswith("//") or _URL_SCHEME.match(target) or "\\" in target
+            or any(ord(char) < 32 for char in target)
+            or not target.lower().endswith(IMAGE_SUFFIXES)):
+        return None
+    return target
+
+
+def iter_markdown_images(content: str):
+    """Yield source positions and tokens for local Markdown image targets."""
+    if "[" not in content:
+        return
+    content = content.removeprefix("\ufeff")
+    lines = re.split(r"\r\n?|\n", content)
+    for block in _IMAGE_MARKDOWN.parse(content):
+        if block.type != "inline":
+            continue
+        line_starts = [0, *(match.end() for match in re.finditer("\n", block.content))]
+        previous_line = None
+        for token in block.children or ():
+            offset = token.meta.get("source_offset")
+            if offset is None:
+                continue
+            target = token.attrGet("src" if token.type == "image" else "href")
+            if target is not None and (clean := image_target(target, markdown=True)) is not None:
+                block_line = bisect_right(line_starts, offset) - 1
+                line = block.map[0] + block_line
+                start = line_starts[block_line]
+                if previous_line != block_line:
+                    end = line_starts[block_line + 1] - 1 if block_line + 1 < len(line_starts) else None
+                    prefix = max(0, lines[line].find(block.content[start:end]))
+                    previous_line = block_line
+                yield (line + 1, prefix + offset - start), {
+                    "target": target,
+                    "image_target": clean,
+                    "display_text": token.content or None,
+                    "is_embed": token.type == "image",
+                }
+
+
+class ImageIndex:
+    """Resolve only paths previously selected by the caller's discovery policy."""
+
+    def __init__(self, paths: Sequence[str]):
+        self.exact = frozenset(path for path in paths if path.lower().endswith(IMAGE_SUFFIXES))
+        self.by_name: dict[str, list[str]] = {}
+        for path in sorted(self.exact):
+            self.by_name.setdefault(path.rsplit("/", 1)[-1].casefold(), []).append(path)
+
+    def candidates(self, target: str, source: str, *, markdown: bool, limit: int) -> list[str]:
+        basename = target.rsplit("/", 1)[-1].casefold()
+        names = self.by_name.get(basename, ())
+        relative = target.startswith(("./", "../"))
+        rooted = target.startswith("/")
+        if not markdown and not relative and not rooted and "/" not in target:
+            return list(islice(names, limit))
+
+        parent = posixpath.dirname(source)
+        path = posixpath.normpath(
+            posixpath.join(parent, target) if relative or markdown and not rooted else target.lstrip("/")
+        )
+        if path.startswith("../"):
+            return []
+        if rooted and not markdown:
+            return [path] if path in self.exact else []
+        alternatives = [path]
+        if markdown and not relative and not rooted and target != path:
+            alternatives.append(target)
+        for candidate in alternatives:
+            if candidate in self.exact:
+                return [candidate]
+            if matches := list(islice((name for name in names if name.casefold() == candidate.casefold()), limit)):
+                return matches
+        if relative or rooted:
+            return []
+        if "/" not in target:
+            return list(islice(names, limit))
+        suffix = "/" + posixpath.normpath(target).casefold()
+        return list(islice((name for name in names if name.casefold().endswith(suffix)), limit))
 
 
 def extract_wikilinks(content: str) -> list[dict]:

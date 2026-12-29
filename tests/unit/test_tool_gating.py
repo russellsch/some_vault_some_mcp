@@ -101,20 +101,20 @@ class TestToolGatingDuringIndexing:
     def test_list_notes_with_tags_gated(self, vault):
         gate = IndexGate()
         mcp = build_server(_make_config(vault), MockProvider(), gate)
-        result = _call_tool(mcp, "list_notes", {"tags": ["test"]})
+        result = _call_tool(mcp, "list_files", {"tags": ["test"]})
         assert result["code"] == "INDEX_BUSY"
 
     def test_list_notes_with_folder_not_gated(self, vault):
         gate = IndexGate()
         mcp = build_server(_make_config(vault), MockProvider(), gate)
-        result = _call_tool(mcp, "list_notes", {"folder": "projects"})
-        assert "notes" in result
+        result = _call_tool(mcp, "list_files", {"folder": "projects"})
+        assert "files" in result
 
     def test_list_notes_no_filters_not_gated(self, vault):
         gate = IndexGate()
         mcp = build_server(_make_config(vault), MockProvider(), gate)
-        result = _call_tool(mcp, "list_notes", {})
-        assert "notes" in result
+        result = _call_tool(mcp, "list_files", {})
+        assert "files" in result
 
     def test_vault_reindex_gated(self, vault):
         gate = IndexGate()
@@ -149,7 +149,7 @@ class TestToolsAfterGateReady:
         gate = IndexGate()
         gate.set_ready()
         mcp = build_server(_make_config(vault), MockProvider(), gate)
-        result = _call_tool(mcp, "list_notes", {"tags": ["test"]})
+        result = _call_tool(mcp, "list_files", {"tags": ["test"]})
         assert result["code"] == "INDEX_UNAVAILABLE"
 
     def test_ready_gate_without_index_is_unavailable(self, vault):

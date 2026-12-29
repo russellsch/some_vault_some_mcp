@@ -21,6 +21,7 @@ from .core.note_source import FORMAT, EditError, json_text, response_overhead, w
 from .editing_tools import NoteArguments, _bound_sdk, _OptionalText
 from .server import tool_catalog
 from .core.paths import AmbiguousNoteError
+from .shared_images import ImageResult
 from .shared_policy import _REQUIREMENTS
 from .shared_tools import SPLITS, execute
 from .shared_view import View
@@ -97,6 +98,11 @@ class Gateway:
         for v, view in sorted(self.views.items()):
             enabled = {feature for key in view.names if key in _REQUIREMENTS
                        if (feature := _REQUIREMENTS[key][0])}
+            kinds = await view.runtime.io(view.discovery_kinds)
+            if "canvas" in kinds:
+                enabled.add("canvas")
+            if "image" in kinds:
+                enabled.add("images")
             available = await view.runtime.io(view.runtime.valid)
             entry = dict(vault=v, default=default == v, available=available)
             if "search" in view.names or "vault_index_status" in view.names:
@@ -174,7 +180,7 @@ class Gateway:
             finally:
                 response_overhead.reset(token)
         await ctx.runtime.io(ctx.ensure_available)
-        if isinstance(data, str):
+        if isinstance(data, (str, ImageResult)):
             return data
         if opaque and data.get("next_cursor"):
             data["next_cursor"] = self.save(scope, data["next_cursor"])
@@ -183,6 +189,8 @@ class Gateway:
     async def result(self, name, args, uri=None):
         try:
             data = await self.run(name, args, uri)
+            if isinstance(data, ImageResult):
+                return data
             marker = data["kind"] if uri and self.single_vault and name in _MIXED_READERS and isinstance(data, dict) else None
             if isinstance(data, dict) and data.get("kind") == "error":
                 return self.error(data, marker, uri)
@@ -264,7 +272,7 @@ def build_single_server(config, provider, gate, navigation_only):
 def build_shared_server(service, identity):
     single_vault = service.policy is None
     config = service.config if single_vault else replace(service.config, tool_overrides=service.policy.tool_overrides,
-                     disabled_tools=service.policy.disabled_tools, enable_note_editing=True,
+                     disabled_tools=service.policy.disabled_tools, enable_note_editing=True, enable_images=True,
                      enable_note_split_apply=True, note_split_grammar="basic-v1")
     catalog = tool_catalog(config, service.navigation_only)
 
@@ -288,6 +296,8 @@ def build_shared_server(service, identity):
     def register(key, alias, description, annotations, original):
         async def call(**params):
             data = await gateway.result(key, params)
+            if isinstance(data, ImageResult):
+                return data.to_tool_result()
             return ToolResult(content=json_text(data), is_error=data.get("kind") == "error")
 
         signature = inspect.signature(original, eval_str=True)

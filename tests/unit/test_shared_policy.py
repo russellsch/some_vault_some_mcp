@@ -119,7 +119,7 @@ def test_tool_scope_requires_matching_actions_on_the_same_file(settings):
         {"note": "Meeting.canvas", "allow": ["read", "edit"]},
     ]}
     policy = configured(settings)
-    assert all(policy.vaults["personal"].features.values())
+    assert {feature for feature, enabled in policy.vaults["personal"].features.items() if not enabled} == {"images"}
     assert not policy.vaults["work"].features["canvas"]
     assert not policy.vaults["work"].features["daily_notes"]
     assert policy.permits_tool("bot", "personal", "search")

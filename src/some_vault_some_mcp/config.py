@@ -48,6 +48,7 @@ class VaultMcpConfig:
     blocked_suffix_message: str = ""
     # Folder names (any depth) hidden from the index and from listings.
     excluded_dirs: list[str] = field(default_factory=list)
+    enable_images: bool = False
     enable_note_editing: bool = False
     git_auto_commit_enabled: bool = False
     git_auto_commit_interval_seconds: int = 300
@@ -90,6 +91,7 @@ class VaultMcpConfig:
         return str(path)
 
     def __post_init__(self):
+        validate_listing_overrides(self.tool_overrides, self.disabled_tools)
         validate_auto_commit(self.git_auto_commit_enabled, self.git_auto_commit_interval_seconds)
         for name, ceiling in (("split_scan_max_file_bytes", 64 * 1024**2),
                               ("split_scan_max_total_bytes", 4 * 1024**3),
@@ -99,6 +101,12 @@ class VaultMcpConfig:
                 raise ValueError(f"VAULT_{name.upper()} must be between 1 and {ceiling}.")
         if self.split_scan_max_file_bytes > self.split_scan_max_total_bytes:
             raise ValueError("VAULT_SPLIT_SCAN_MAX_FILE_BYTES exceeds VAULT_SPLIT_SCAN_MAX_TOTAL_BYTES.")
+
+
+def validate_listing_overrides(overrides, disabled):
+    if {"list_notes", "list_canvases"} & (set(overrides) | set(disabled)):
+        raise ValueError("Migrate retired list_notes/list_canvases overrides to list_files. "
+                         "Review disabled kinds before enabling list_files.")
 
 
 def validate_auto_commit(enabled, interval):
@@ -224,6 +232,7 @@ def load_config() -> VaultMcpConfig:
         _byte_setting("VAULT_MAX_SOURCE_BYTES", MAX_SOURCE),
     )
     return VaultMcpConfig(
+        enable_images=os.getenv("VAULT_ENABLE_IMAGES", "").strip().lower() == "true",
         git_auto_commit_enabled=auto_commit == "true",
         git_auto_commit_interval_seconds=_byte_setting("VAULT_GIT_AUTO_COMMIT_INTERVAL_SECONDS", 300),
         enable_note_split_apply=os.getenv("VAULT_ENABLE_NOTE_SPLIT_APPLY", "").strip().lower() == "true",

@@ -67,9 +67,9 @@ def tool_catalog(config, navigation_only):
 
     _READ_ONLY = {
         "plan_note_split", "get_note_split_status", "get_note_outline", "get_note_section",
-        "search", "list_notes", "get_note", "get_daily_note", "get_tags", "get_backlinks",
+        "search", "list_files", "get_note", "get_daily_note", "get_tags", "get_backlinks",
         "get_outlinks", "find_orphans", "find_broken_links", "get_graph_neighbors",
-        "vault_index_status", "list_canvases", "read_canvas", "find_in_note",
+        "vault_index_status", "view_image", "read_canvas", "find_in_note",
     }
     _DESTRUCTIVE = {"update_frontmatter", "update_canvas_node", "update_canvas_edge",
                     "apply_note_split", "undo_note_split", "finalize_note_split",
@@ -123,8 +123,9 @@ def tool_catalog(config, navigation_only):
     search_desc += " Narrow truncated results."
     _reg("search", search_desc, search)
 
-    def list_notes(
+    def list_files(
         folder: str | None = None,
+        kinds: list[Literal["markdown", "canvas", "image"]] | None = None,
         tags: list[str] | None = None,
         projects: list[str] | None = None,
         status: str | None = None,
@@ -133,15 +134,18 @@ def tool_catalog(config, navigation_only):
         frontmatter_value: str | None = None,
         include_content: bool = False,
         limit: Annotated[StrictInt, Field(ge=1)] = 50,
+        cursor: _OptionalText = None,
     ):
         ...
 
     _reg(
-        "list_notes",
-        "List note metadata by folder, tags, projects, status, area, or frontmatter. "
+        "list_files",
+        "List discoverable Markdown notes, canvases and supported images in a vault. "
+        "Filter by folder or kinds. Note metadata filters select Markdown only. "
         "Supply frontmatter_property and frontmatter_value together. An empty value matches an empty string. "
+        "Repeat the same filters with cursor=next_cursor to continue. "
         "include_content is accepted for compatibility and has no effect.",
-        list_notes,
+        list_files,
     )
 
     # ── write ─────────────────────────────────────────────────────────────
@@ -222,7 +226,8 @@ def tool_catalog(config, navigation_only):
     def get_outlinks(path: str):
         ...
 
-    _reg("get_outlinks", "List all outgoing wikilinks from a note. Shows valid and broken links.", get_outlinks)
+    _reg("get_outlinks", "List outgoing wikilinks from a note. Includes local PNG and JPEG "
+         "references when image discovery is enabled. Shows valid and broken links.", get_outlinks)
 
     def find_orphans(include_outlinks_check: bool = True, max_results: _PositiveLimit = 200):
         ...
@@ -232,7 +237,8 @@ def tool_catalog(config, navigation_only):
     def find_broken_links(folder: str | None = None, max_results: _PositiveLimit = 200):
         ...
 
-    _reg("find_broken_links", "Find wikilinks pointing at notes or canvases that don't exist.", find_broken_links)
+    _reg("find_broken_links", "Find unresolved wikilinks and, when image discovery is enabled, "
+         "local PNG and JPEG references.", find_broken_links)
 
     def get_graph_neighbors(path: str, depth: Annotated[StrictInt, Field(ge=1, le=5)] = 1,
                             direction: Literal["inbound", "outbound", "both"] = "both"):
@@ -253,10 +259,17 @@ def tool_catalog(config, navigation_only):
 
     # ── canvas ────────────────────────────────────────────────────────────
 
-    def list_canvases(folder: str | None = None):
-        ...
+    if config.enable_images:
+        def view_image(path: str):
+            ...
 
-    _reg("list_canvases", "List all .canvas files in the vault.", list_canvases)
+        def create_image(data: str, path: _OptionalText = None, filename: _OptionalText = None,
+                         target_note: _OptionalText = None):
+            ...
+
+        _reg("view_image", "View a vault PNG or JPEG, with a bounded preview when needed.", view_image)
+        _reg("create_image", "Create a vault PNG or JPEG from a base64 artifact. "
+             "Supply path or filename and target_note. Returns the path and Obsidian embed.", create_image)
 
     def read_canvas(path: str, node_id: _OptionalText = None, edge_id: _OptionalText = None,
                     cursor: _OptionalText = None):

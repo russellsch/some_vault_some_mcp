@@ -222,7 +222,12 @@ async def atomic_write(full_path: str, content: str) -> None:
 
 async def atomic_create(full_path: str, content: str) -> None:
     """Publish a new file exclusively under the caller's lock."""
-    _publish(full_path, content.encode("utf-8"), create=True)
+    await atomic_create_bytes(full_path, content.encode("utf-8"))
+
+
+async def atomic_create_bytes(full_path: str, content: bytes) -> None:
+    """Publish a new binary file exclusively under the caller's lock."""
+    _publish(full_path, content, create=True)
 
 
 async def with_file_lock(full_path: str, fn) -> None:

@@ -55,7 +55,7 @@ async def test_malformed_siblings_are_hidden(tmp_path):
         search = await client.call_tool_mcp("search", {"mode": "hybrid", "query": "public"})
         text = search.content[0].text
         assert not search.is_error and "Open.md" in text and "Malformed" not in text and "Partial" not in text
-        listing = str(await call(client, "list_notes"))
+        listing = str(await call(client, "list_files"))
         assert "Open.md" in listing and "Malformed" not in listing
         for n in range(3):
             assert await refuse(client, "get_note", path=f"Malformed{n}") == await refuse(
@@ -193,8 +193,8 @@ async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch, final_r
         monkeypatch.setattr(View, "paths", retag)
     async with single_vault(root) as client:
         changed.write_text("public")
-        listing = await call(client, "list_notes")
-        assert listing["total"] == 1 and listing["notes"][0]["path"] == "Open.md"
+        listing = await call(client, "list_files")
+        assert len(listing["files"]) == 1 and listing["files"][0]["path"] == "Open.md"
         changed.write_text("public")
         assert (await call(client, "get_tags"))["total"] == 0
         changed.write_text("public")
