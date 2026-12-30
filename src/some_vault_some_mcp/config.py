@@ -194,6 +194,13 @@ def _byte_setting(name: str, default: int) -> int:
         raise ValueError(f"{name} is too large.") from None
 
 
+def note_limits() -> NoteLimits:
+    return NoteLimits(
+        _byte_setting("VAULT_MAX_READ_RESPONSE_BYTES", MAX_RESPONSE),
+        _byte_setting("VAULT_MAX_SOURCE_BYTES", MAX_SOURCE),
+    )
+
+
 def load_config() -> VaultMcpConfig:
     """Build VaultMcpConfig from environment variables."""
     overrides, disabled, path_validation = load_overrides()
@@ -227,10 +234,7 @@ def load_config() -> VaultMcpConfig:
     except ValueError:
         raise ValueError("VAULT_EXCLUDED_TAGS must contain comma-separated bare tag names.") from None
 
-    limits = NoteLimits(
-        _byte_setting("VAULT_MAX_READ_RESPONSE_BYTES", MAX_RESPONSE),
-        _byte_setting("VAULT_MAX_SOURCE_BYTES", MAX_SOURCE),
-    )
+    limits = note_limits()
     return VaultMcpConfig(
         enable_images=os.getenv("VAULT_ENABLE_IMAGES", "").strip().lower() == "true",
         git_auto_commit_enabled=auto_commit == "true",

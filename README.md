@@ -178,7 +178,97 @@ some-vault-some-mcp access list --identity reader
 some-vault-some-mcp access explain --identity reader --vault work --path Research/Private/Ideas.md
 ```
 
+These local, read-only inspection commands use `VAULT_CONFIG`. Add `--human` to `access explain` to see matching rules and their sources, implied actions, privacy and final access. The default output is JSON. A denial can still exit zero, so use `access test` to check expected decisions before deployment.
+
 Provision one private, absolute lock directory on local storage outside every vault. Use that same physical directory for all v2 instances on the host, including single-vault instances, navigation-only launches and containers. Shared mode holds an exclusive lock per physical vault. Single-vault instances take shared locks. Stop older binaries before switching modes, and finish shared recovery and split finalization before handing the vault back to single-vault mode.
+
+### Test permissions before deployment
+
+From the repository root, copy the packaged example into a temporary directory and create the sample notes. Run the remaining examples from that directory.
+
+```sh
+test_dir=$(mktemp -d) &&
+cp src/some_vault_some_mcp/systemd/vaults.example.yaml "$test_dir/vaults.yaml" &&
+cd "$test_dir" &&
+mkdir -p work/Projects work/Private personal &&
+mkdir -m 700 indexes &&
+printf '%s' 'Public sample' > work/Projects/Open.md &&
+printf '%s' 'Sample #private' > work/Projects/Restricted.md &&
+printf '%s' 'Public sample' > work/Private/Plan.md
+```
+
+In `vaults.yaml`, set `index_root` to the absolute path of `indexes` and the two vault paths to the absolute paths of `work` and `personal`. Add this top-level block.
+
+```yaml
+privacy:
+  excluded_tags: [private]
+```
+
+Save the suite below as `permissions.test.yaml` alongside `vaults.yaml`. File cases compare the final action set for an exact existing path, including implied discovery and privacy exclusions. Vault cases compare policy eligibility, which can include grants for future files. Use fictional names and paths in shared examples and CI logs.
+
+```yaml
+tests:
+  - name: Reader can open the public sample
+    identity: claude
+    vault: work
+    path: Projects/Open.md
+    expect: {actions: [discover, read], privacy: visible}
+
+  - name: A protected tag removes the same grants
+    identity: claude
+    vault: work
+    path: Projects/Restricted.md
+    expect: {actions: [], privacy: excluded}
+
+  - name: Private folder denies the writer
+    identity: codex
+    vault: work
+    path: Private/Plan.md
+    expect: {actions: []}
+
+  - name: Writer has no personal vault access
+    identity: codex
+    vault: personal
+    expect: {accessible: false}
+
+  - name: Writer retains read and write grants
+    identity: codex
+    vault: work
+    path: Projects/Open.md
+    expect: {actions: [discover, read, create, edit], privacy: visible}
+```
+
+Give every case a unique name. The command validates the whole suite before running any case. Use literal paths without wildcards or basename shortcuts. Action order does not matter, and duplicate actions are invalid.
+
+For Markdown, add `privacy: excluded` alongside `actions: []` to verify that a tag caused the denial. A folder denial alone would fail that check because it skips tag classification. Use `privacy: visible` to verify the readable control when tag filtering applies. If the identity has no tag exclusions, omit `privacy`. File checks always apply the configured exclusions.
+
+Inspect the example policy and the private-folder decision.
+
+```sh
+export VAULT_CONFIG="$PWD/vaults.yaml"
+some-vault-some-mcp config validate
+some-vault-some-mcp access list --identity claude
+some-vault-some-mcp access explain --identity codex --vault work --path Private/Plan.md --human
+```
+
+Run the batch gate separately. Keep `access test` last so the shell returns its exit status.
+
+```sh
+export VAULT_CONFIG="$PWD/vaults.yaml"
+some-vault-some-mcp access test permissions.test.yaml
+```
+
+Expect five passes and exit `0`. Remove the `Private/` denial from the temporary policy and rerun the gate to see the third case fail with exit `1`. Restore the denial and rename `work/Projects/Open.md` to see both cases for that file become inconclusive and exit `2`. Invalid input and execution errors also exit `2`, which takes precedence when the suite contains both a mismatch and an inconclusive case. Stop deployment on either nonzero status.
+
+### Review eligibility across identities
+
+Run the overview separately from the batch gate.
+
+```sh
+some-vault-some-mcp access list --all --human
+```
+
+The table reports vault eligibility as `yes`, `no` or `?` and shows storage status separately. It also shows defaults, configured exclusions and path rules. Omit `--human` for JSON. Eligibility means the policy grants some scope. Use `access explain` for a particular path. These checks read local policy and storage. After deploying, verify actual tool access with an authenticated client.
 
 ### Connect clients
 
