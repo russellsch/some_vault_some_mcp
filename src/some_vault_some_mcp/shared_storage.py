@@ -479,10 +479,13 @@ def _validate_service_paths(policy: "Policy", vault_id: str) -> None:
             raise ValueError("Shared service storage must be private and operator-owned")
 
 
-def verify_root(policy: "Policy", vault_id: str, *, reservations: Sequence[Path] = ()) -> bool:
+def verify_root(policy: "Policy", vault_id: str, *, reservations: Sequence[Path] = (),
+                expected: os.stat_result | None = None) -> bool:
     """Check the directory currently configured, without creating any storage."""
     try:
         root = physical_root(policy.vaults[vault_id].path)
+        if expected is not None and not os.path.samestat(expected, root.lstat()):
+            return False
         mounts = _mounts()
         root_topology(root, mounts=mounts)
         others = [Path(spec.path) for other, spec in policy.vaults.items() if other != vault_id]

@@ -129,16 +129,15 @@ def _matches(parts: tuple[str, ...], rule: Rule, comparison: Comparison) -> bool
     return False
 
 
-def _matching(parts: tuple[str, ...], rules: tuple[Rule, ...], comparison: Comparison) -> tuple[Rule, ...]:
+def _matching(rules, matches, *, optimistic: bool) -> tuple[Rule, ...]:
     matching = []
-    for rule in rules:
-        match = _matches(parts, rule, comparison)
+    for rule, match in zip(rules, matches, strict=True):
         if match is True:
             matching.append(rule)
         elif match is None:
-            if comparison.optimistic and rule.allow:
+            if optimistic and rule.allow:
                 matching.append(Rule(rule.parts, rule.folder, rule.allow, frozenset(), rule.source))
-            if not comparison.optimistic and rule.deny:
+            if not optimistic and rule.deny:
                 matching.append(Rule(rule.parts, rule.folder, frozenset(), rule.deny, rule.source))
     return tuple(matching)
 
@@ -157,7 +156,9 @@ def _effective(rules: tuple[Rule, ...], *, root: bool = False) -> frozenset[str]
 
 
 def _at_path(rules: tuple[Rule, ...], parts: tuple[str, ...], comparison: Comparison) -> frozenset[str]:
-    return _effective(_matching(parts, rules, comparison), root=not parts)
+    matches = (_matches(parts, rule, comparison) for rule in rules)
+    matching = _matching(rules, matches, optimistic=comparison.optimistic)
+    return _effective(matching, root=not parts)
 
 
 def _listed(parts: tuple[str, ...], excluded: list[str]) -> bool:
@@ -167,6 +168,29 @@ def _listed(parts: tuple[str, ...], excluded: list[str]) -> bool:
 
 def _first_child(parts: tuple[str, ...]) -> tuple[str, ...]:
     return parts[:-1] + (f"{Path(parts[-1]).stem}-0001-part.md",)
+
+
+def render_rule(rule: dict) -> str:
+    selector = "folder" if "folder" in rule else "note"
+    return (f"{rule['source']} {selector} {json.dumps(rule[selector])} "
+            f"allow: {', '.join(rule['allow']) or '-'} deny: {', '.join(rule['deny']) or '-'}")
+
+
+def resolve_default(default: str | None, eligible: dict[str, bool | None]) -> str:
+    if default is not None:
+        if eligible[default] is None:
+            raise ValueError("UNCERTAIN")
+        if not eligible[default]:
+            raise ValueError("VAULT_NOT_AVAILABLE")
+        return default
+    accessible = [key for key, status in eligible.items() if status]
+    if len(accessible) > 1:
+        raise ValueError("VAULT_REQUIRED")
+    if None in eligible.values():
+        raise ValueError("UNCERTAIN")
+    if not accessible:
+        raise ValueError("VAULT_NOT_AVAILABLE")
+    return accessible[0]
 
 
 @dataclass(frozen=True)
@@ -251,20 +275,38 @@ class Policy:
 
     def _has_scope(self, rules: tuple[Rule, ...], comparison: Comparison,
                    *, required: frozenset[str] = frozenset(), extension: str = "",
-                   prefix: tuple[str, ...] = (), listed: bool = False) -> bool:
+                   prefix: tuple[str, ...] = (), listed: bool = False, inspect: bool = False) -> bool | None:
+        unknown = False
         for parts in self._witnesses(rules, comparison, extension, prefix):
             try:
                 parts = comparison.canonical(parts)
             except (OSError, ValueError):
+                unknown = True
                 continue
             if not parts and extension:
                 continue
             if listed and not _listed(parts, self.discovery_exclusions):
                 continue
-            effective = _at_path(rules, parts, comparison)
+            if inspect:
+                # Use the same lookups for both bounds. An uncertain match may be immaterial.
+                matches = [_matches(parts, rule, comparison) for rule in rules]
+                effective = _effective(_matching(rules, matches, optimistic=False), root=not parts)
+                if not effective and None in matches:
+                    unknown |= bool(_effective(_matching(rules, matches, optimistic=True), root=not parts))
+            else:
+                effective = _at_path(rules, parts, comparison)
             if (required and required <= effective) or (not required and effective):
                 return True
-        return False
+        return None if inspect and unknown else False
+
+    def inspect_eligibility(self, identity_id: str, vault_id: str, *, root: Path | None = None) -> bool | None:
+        rules = self._rules(identity_id, vault_id)
+        # If no grant survives the unconditional root denials, no path lookup can change the answer.
+        matches = (None if rule.parts else True for rule in rules)
+        if not _effective(_matching(rules, matches, optimistic=True), root=True):
+            return False
+        comparison = Comparison(root) if root is not None else self._comparisons(vault_id)[0]
+        return self._has_scope(rules, comparison, inspect=True)
 
     def eligibility(self, identity_id: str, vault_id: str) -> bool | None:
         rules = self._rules(identity_id, vault_id)
@@ -301,12 +343,9 @@ class Policy:
                 raise ValueError("VAULT_NOT_AVAILABLE")
             return vault
         eligible = {key: self.eligibility(identity_id, key) for key in self.vaults}
-        accessible = [key for key, status in eligible.items() if status]
-        if len(accessible) > 1 or None in eligible.values():
+        if None in eligible.values():
             raise ValueError("VAULT_REQUIRED")
-        if not accessible:
-            raise ValueError("VAULT_NOT_AVAILABLE")
-        return accessible[0]
+        return resolve_default(None, eligible)
 
     def discovery_kinds(self, identity_id: str, vault_id: str) -> set[str]:
         if "list_files" in self.disabled_tools or not self.accessible(identity_id, vault_id):
@@ -442,16 +481,25 @@ class Policy:
                 return True
         return False
 
-    def explain(self, identity_id: str, vault_id: str, rel_path: str) -> dict:
+    def explain(self, identity_id: str, vault_id: str, rel_path: str, *, checked_config=None, prospective=False) -> dict:
         parts = path_parts(rel_path, root=True)
         rules = self._rules(identity_id, vault_id)
         trace = []
-        for comparison in self._comparisons(vault_id):
+        if checked_config is not None:
+            # The operator already verified the canonical file. Require a definite match for every rule.
+            comparisons = (Comparison(Path(checked_config.vault_path)),)
+            canonical = parts
+        else:
+            comparisons = self._comparisons(vault_id)
             try:
-                canonical = comparison.canonical(parts)
+                canonical = comparisons[0].canonical(parts)
             except (OSError, ValueError):
                 canonical = None
-            matching = _matching(canonical, rules, comparison) if canonical is not None else ()
+        for comparison in comparisons:
+            matches = [_matches(canonical, rule, comparison) for rule in rules] if canonical is not None else []
+            if checked_config is not None and None in matches:
+                raise ValueError("Uncertain rule comparison")
+            matching = _matching(rules, matches, optimistic=comparison.optimistic) if canonical is not None else ()
             actions = _effective(matching, root=not canonical)
             granted = frozenset().union(*(rule.allow for rule in matching))
             denied = frozenset().union(*(rule.deny for rule in matching))
@@ -469,12 +517,17 @@ class Policy:
                 "implications": implications,
                 "actions": sorted(actions),
             })
-        actions = self.actions(identity_id, vault_id, rel_path)
+        actions = trace[0]["actions"]
         report = {"identity": identity_id, "vault": vault_id, "path": rel_path,
-                  "actions": sorted(actions), "trace": trace}
+                  "actions": actions, "trace": trace}
         excluded = self.exclusions(identity_id, vault_id)
         if actions and excluded and rel_path.lower().endswith(".md"):
-            privacy = self._explain_privacy(vault_id, rel_path, excluded)
+            if prospective:
+                privacy = "prospective"
+            elif checked_config is not None:
+                privacy = self._classify(checked_config, rel_path, excluded)
+            else:
+                privacy = self._explain_privacy(vault_id, rel_path, excluded)
             report["privacy"] = privacy
             if privacy not in {"visible", "prospective"}:
                 report["actions"] = []
@@ -483,8 +536,7 @@ class Policy:
     def _explain_privacy(self, vault_id: str, rel_path: str, excluded: frozenset[str]) -> str:
         from .config import load_config
         from .core.note_source import EditError
-        from .core.privacy import classify, hidden
-        from .shared_runtime import checked_path, read_bytes
+        from .shared_runtime import checked_path
 
         try:
             root = shared_storage.physical_root(self.vaults[vault_id].path)
@@ -506,7 +558,17 @@ class Policy:
                 if not os.path.samestat(claim, os.stat(root, follow_symlinks=False)):
                     return "unavailable"
                 return "prospective"
-            tags = classify(read_bytes(config, rel_path), self.protected(vault_id))
+            return self._classify(config, rel_path, excluded)
+        except (OSError, ValueError, EditError):
+            return "indeterminate"
+
+    def _classify(self, config, rel_path, excluded):
+        from .core.note_source import EditError
+        from .core.privacy import classify, hidden
+        from .shared_runtime import read_bytes
+
+        try:
+            tags = classify(read_bytes(config, rel_path), self.protected(config.shared_vault))
         except (OSError, ValueError, EditError):
             return "indeterminate"
         if tags is None:
@@ -540,7 +602,7 @@ _StrictLoader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(tru
 def _read_yaml(path: str, label: str) -> dict:
     try:
         data = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_StrictLoader)
-    except (OSError, UnicodeError, ValueError, yaml.YAMLError, RecursionError):
+    except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, yaml.YAMLError, RecursionError):
         raise ValueError(f"Cannot read or parse {label}") from None
     return _mapping(data, label)
 
@@ -632,6 +694,10 @@ def _rules(raw, vaults: dict[str, Vault], source: str) -> dict[str, tuple[Rule, 
             rules.append(Rule(parts, folder, allow, deny, source))
         parsed[vault_id] = tuple(rules)
     return parsed
+
+
+class OverrideError(ValueError):
+    """Identify override errors without printing input values in batch diagnostics."""
 
 
 def _load_shared_overrides() -> tuple[dict[str, ToolOverride], frozenset[str], dict, str | None]:
@@ -774,7 +840,10 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
     if not identities:
         raise ValueError("Configure at least one identity")
 
-    overrides, disabled, validation, override_file = _load_shared_overrides()
+    try:
+        overrides, disabled, validation, override_file = _load_shared_overrides()
+    except ValueError as exc:
+        raise OverrideError(str(exc)) from None
     private_files = [os.path.abspath(path)]
     if override_file:
         private_files.append(override_file)
@@ -805,6 +874,9 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
 
 
 def _run_operator(args) -> None:
+    if args.operation == "test":
+        from .access_check import run_suite
+        raise SystemExit(run_suite(args.file))
     try:
         policy = load_shared(os.environ.get("VAULT_CONFIG", ""))
         if args.command == "config":
@@ -812,6 +884,11 @@ def _run_operator(args) -> None:
                 vault_id: "available" if shared_storage.verify_root(policy, vault_id) else "unavailable"
                 for vault_id in sorted(policy.vaults)
             }}
+        elif args.operation == "list" and args.all:
+            from .access_overview import print_overview
+            return print_overview(policy, args.human)
+        elif args.operation == "list" and args.human:
+            raise ValueError("Use --human with --all")
         else:
             identity = policy.identities.get(args.identity)
             if identity is None:
@@ -819,6 +896,9 @@ def _run_operator(args) -> None:
             if args.operation == "explain":
                 if args.vault not in policy.vaults:
                     raise ValueError("Unknown vault")
+                if args.human:
+                    from .access_check import explain_human
+                    return explain_human(policy, args.identity, args.vault, args.path)
                 output = policy.explain(args.identity, args.vault, args.path)
             else:
                 default = identity.default_vault or policy.default_vault
@@ -846,10 +926,18 @@ def configure_operator_commands(subparsers: argparse._SubParsersAction) -> None:
     validate.set_defaults(func=_run_operator)
     access = subparsers.add_parser("access", help="Inspect effective shared access")
     operations = access.add_subparsers(dest="operation", required=True)
-    for name in ("list", "explain"):
-        parser = operations.add_parser(name)
-        parser.add_argument("--identity", required=True)
-        parser.set_defaults(func=_run_operator)
-        if name == "explain":
-            parser.add_argument("--vault", required=True)
-            parser.add_argument("--path", required=True)
+    listing = operations.add_parser("list")
+    target = listing.add_mutually_exclusive_group(required=True)
+    target.add_argument("--identity")
+    target.add_argument("--all", action="store_true")
+    listing.add_argument("--human", action="store_true", help="Render the all-identity overview")
+    listing.set_defaults(func=_run_operator)
+    explain = operations.add_parser("explain")
+    explain.add_argument("--identity", required=True)
+    explain.add_argument("--vault", required=True)
+    explain.add_argument("--path", required=True)
+    explain.add_argument("--human", action="store_true")
+    explain.set_defaults(func=_run_operator)
+    test = operations.add_parser("test", help="Check a YAML suite of permission expectations")
+    test.add_argument("file")
+    test.set_defaults(func=_run_operator)
