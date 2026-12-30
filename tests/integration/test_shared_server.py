@@ -78,8 +78,9 @@ async def test_identity_note_page_limit(setup):
     data["identities"]["user"].update(max_note_page_bytes=1048576, privacy={"excluded_tags": ["private"]})
     note = work / "Inbox.md"
     text = 'café "quote"\n' * 15000
-    note.write_text(text)
-    (other / "A.md").write_text(text)
+    raw = text.encode("utf-8")
+    note.write_bytes(raw)
+    (other / "A.md").write_bytes(raw)
     with start(budget=12288, max_source_bytes=250000) as service:
         async with (Client(build_shared_server(service, "user")) as user,
                     Client(build_shared_server(service, "viewer")) as viewer):
@@ -106,11 +107,11 @@ async def test_identity_note_page_limit(setup):
             ]:
                 assert (await user.call_tool_mcp("get_note", {"path": "Inbox.md", **args})).is_error
             assert (await user.call_tool_mcp("get_note", {"path": "Hidden.md", "max_bytes": 65536})).is_error
-            note.write_text("#private\n" + text)
+            note.write_bytes(b"#private\n" + raw)
             for args in [{"cursor": cursor}, {"max_bytes": 65536}]:
                 result = await user.call_tool_mcp("get_note", {"path": "Inbox.md", **args})
                 assert result.is_error and json.loads(result.content[0].text)["code"] == "NOT_FOUND"
-            note.write_text("x" * 250001)
+            note.write_bytes(b"x" * 250001)
             assert (await user.call_tool_mcp("get_note", {"path": "Inbox.md", "max_bytes": 1048576})).is_error
 
 
