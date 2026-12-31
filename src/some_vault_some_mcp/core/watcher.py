@@ -181,7 +181,7 @@ class _VaultEventHandler:
                 self._journal.update(paths)
                 self._mode = "buffering"
             try:
-                from some_vault_some_mcp.core.indexer import _update_runtime_state
+                from some_vault_some_mcp.search.generations import _update_runtime_state
                 _update_runtime_state(
                     self.db_path,
                     last_rebuild_error=str(e),

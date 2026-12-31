@@ -4,6 +4,7 @@ import os
 
 import pytest
 
+from some_vault_some_mcp.search import generations
 from some_vault_some_mcp.core import indexer, watcher
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.note_source import EditError, revision
@@ -217,7 +218,7 @@ def test_index_converges_after_burst_of_external_saves(tmp_path):
         handler._on_event(str(obsolete))
         handler._flush()
         assert not handler.is_buffering
-        rows = indexer._get_table(indexer._get_db(db)).to_arrow().to_pylist()
+        rows = generations._get_table(generations._get_db(db)).to_arrow().to_pylist()
         assert [(r["file_path"], r["content"]) for r in rows] == [(note.name, "final")]
     finally:
         handler.stop()

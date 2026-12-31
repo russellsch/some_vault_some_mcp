@@ -250,7 +250,6 @@ def build_single_server(config, provider, gate, navigation_only):
     """Bind the single-vault tool catalog to one local runtime."""
     from pathlib import Path
     from types import SimpleNamespace
-    from ..server import IndexGate
     from ..vault.runtime import Runtime
     from ..tools.split import recover_note_splits
 
@@ -263,11 +262,8 @@ def build_single_server(config, provider, gate, navigation_only):
             config.db_path = config.private_index_path()
         if config.active.lock is None:
             recover_note_splits(config)
-    runtime = Runtime(None, "local", config, provider, navigation_only)
+    runtime = Runtime(None, "local", config, provider, navigation_only, gate)
     runtime.ready = True
-    runtime.gate = gate or IndexGate()
-    if gate is None and (provider is not None or not config.excluded_tags):
-        runtime.gate.set_ready()
     service = SimpleNamespace(policy=None, config=config, navigation_only=navigation_only, runtimes={"local": runtime})
     server = build_shared_server(service, "local")
     server._local_runtime = runtime

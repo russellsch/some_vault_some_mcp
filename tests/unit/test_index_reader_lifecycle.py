@@ -7,8 +7,8 @@ import pandas as pd
 import pytest
 
 from some_vault_some_mcp.core.note_source import NoteLimits
-
-from some_vault_some_mcp.tools import read, search
+from some_vault_some_mcp.search import local
+from some_vault_some_mcp.tools import read
 
 
 class _Query:
@@ -79,7 +79,7 @@ def test_ranked_search_embeds_outside_and_materializes_under_lease(monkeypatch, 
     )
     table = _Table(frame, state)
     monkeypatch.setattr(
-        "some_vault_some_mcp.core.indexer.active_table_reader",
+        "some_vault_some_mcp.search.generations.active_table_reader",
         _reader_for(table, state),
     )
 
@@ -88,10 +88,10 @@ def test_ranked_search_embeds_outside_and_materializes_under_lease(monkeypatch, 
         return [0.0]
 
     (tmp_path / "note.md").write_bytes(b"body")
-    monkeypatch.setattr("some_vault_some_mcp.core.indexer._compatible", lambda *args: True)
+    monkeypatch.setattr("some_vault_some_mcp.search.generations._compatible", lambda *args: True)
     provider = type("Provider", (), {"embed_query": embed_query, "dimensions": 1})()
 
-    results, skipped = search._ranked_compact(
+    results, skipped = local._ranked_compact(
         "body", "db", provider, 10, None, None, str(tmp_path), NoteLimits(), True, hybrid, can_edit=False,
     )
     assert not skipped
@@ -103,7 +103,7 @@ def test_index_filter_materializes_under_generation_lease(monkeypatch):
     state = {"held": False}
     table = _Table(pd.DataFrame([{"file_path": "note.md"}]), state)
     monkeypatch.setattr(
-        "some_vault_some_mcp.core.indexer.active_table_reader",
+        "some_vault_some_mcp.search.generations.active_table_reader",
         _reader_for(table, state),
     )
 

@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 
 from some_vault_some_mcp.core.embeddings import MockProvider, Mock3072Provider
-from some_vault_some_mcp.core.indexer import (
+from some_vault_some_mcp.core.indexer import full_index
+from some_vault_some_mcp.search.generations import (
     _check_dimension_mismatch,
     _get_db,
-    full_index,
     TABLE_NAME,
 )
 
@@ -62,7 +62,7 @@ def test_mismatched_dims_existing_index_untouched(tmp_path):
         pass
 
     # Table should still have original row count
-    from some_vault_some_mcp.core.indexer import _get_table
+    from some_vault_some_mcp.search.generations import _get_table
     table = _get_table(db)
     assert table.count_rows() == initial_count
 

@@ -179,8 +179,8 @@ async def test_shared_index_and_diagnostics_follow_live_classifications(setup):
     (work / "Broken.md").write_bytes(b"hello\xff")
     with start(provider=Provider()) as service:
         for runtime in service.runtimes.values():
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready
         async with (Client(build_shared_server(service, "user")) as user,
                     Client(build_shared_server(service, "local")) as trusted):
             assert await call(user, "vault_index_status") == {"search": "ready", "vault": "work"}

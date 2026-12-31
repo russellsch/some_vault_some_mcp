@@ -16,7 +16,7 @@ def _list_from_index(
 ) -> list[str]:
     """Query LanceDB for file paths matching metadata filters (pre-filter)."""
     try:
-        from some_vault_some_mcp.core.indexer import active_table_reader
+        from some_vault_some_mcp.search.generations import active_table_reader
 
         with active_table_reader(db_path) as (_, table, _, _):
             if table is None:

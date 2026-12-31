@@ -5,7 +5,8 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-from some_vault_some_mcp.tools.search import _rank_table, _score_int
+from some_vault_some_mcp.search.local import _rank_table
+from some_vault_some_mcp.search.ranking import _score_int
 
 
 @pytest.mark.parametrize("hybrid", [False, True])

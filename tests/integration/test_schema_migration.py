@@ -8,12 +8,12 @@ import lancedb
 import pytest
 
 from some_vault_some_mcp.core.embeddings import MockProvider
-from some_vault_some_mcp.core.indexer import (
+from some_vault_some_mcp.core.indexer import full_index
+from some_vault_some_mcp.search.generations import (
     SCHEMA_VERSION,
     _get_db,
     _schema_version_file,
     check_and_maybe_migrate,
-    full_index,
 )
 
 pytestmark = pytest.mark.integration

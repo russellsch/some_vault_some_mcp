@@ -51,7 +51,7 @@ def test_no_double_quoted_sql_literals_in_source():
         src / "core" / "filters.py",
         src / "core" / "indexer.py",
         src / "tools" / "read.py",
-        src / "tools" / "search.py",
+        *sorted((src / "search").glob("*.py")),
     ]
     pattern = re.compile(r'\b(file_path|status|area|tags|projects)\s*=\s*"|LIKE\s*"')
     fstring = re.compile(r"""\bf["']""")

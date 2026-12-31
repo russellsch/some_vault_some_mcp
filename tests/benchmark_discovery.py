@@ -24,7 +24,7 @@ from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.permissions.config import load_shared
 from some_vault_some_mcp.vault.runtime import Service
 from some_vault_some_mcp.mcp.server import build_shared_server
-from some_vault_some_mcp.tools import search
+from some_vault_some_mcp.search import local as local_search
 
 
 async def measure(server, size, mode):
@@ -50,7 +50,7 @@ async def measure(server, size, mode):
     async with Client(server) as client:
         with ExitStack() as stack:
             for module, name in ((shared_view, "read_bytes"), (note_source, "read_snapshot"),
-                                 (search, "read_snapshot")):
+                                 (local_search, "read_snapshot")):
                 stack.enter_context(patch.object(module, name, counted(getattr(module, name))))
             for tool, args in calls:
                 reads = 0
@@ -99,9 +99,9 @@ async def run(base, size):
     start = perf_counter()
     with Service(load_shared(str(policy)), VaultMcpConfig(), provider) as service:
         runtime = service.runtimes["bench"]
-        runtime.worker.join()
-        if not runtime.gate.is_ready:
-            raise RuntimeError(runtime.gate.error)
+        runtime.index.worker.join()
+        if not runtime.index.gate.is_ready:
+            raise RuntimeError(runtime.index.gate.error)
         print(json.dumps(dict(notes=size, shared_startup_s=round(perf_counter()-start, 3))))
         await measure(build_shared_server(service, "reader"), size, "shared")
 

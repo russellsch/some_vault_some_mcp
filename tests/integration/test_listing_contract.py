@@ -24,7 +24,7 @@ async def test_list_notes_contract(tmp_path, monkeypatch):
         def fail(*args):
             raise OSError("disk error")
 
-        monkeypatch.setattr("some_vault_some_mcp.core.indexer.active_table_reader", fail)
+        monkeypatch.setattr("some_vault_some_mcp.search.generations.active_table_reader", fail)
         result = await client.call_tool("list_files", {"tags": ["x"]}, raise_on_error=False)
         assert result.is_error and "Index filter failed" in result.content[0].text
 

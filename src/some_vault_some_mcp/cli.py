@@ -132,12 +132,7 @@ def _serve_shared(args, config, policy):
 
 def _serve_single_vault(args, config) -> None:
     from some_vault_some_mcp.core.embeddings import get_provider
-    from some_vault_some_mcp.core.indexer import (
-        _check_dimension_mismatch, _get_db, _get_table, check_and_maybe_migrate,
-        cleanup_inactive_generations, full_index, incremental_index, has_compatible_index,
-    )
-    from some_vault_some_mcp.core.watcher import start_watcher
-    from some_vault_some_mcp.server import build_server
+    from .server import IndexGate, build_server
 
     from .vault.paths import configure_excluded_dirs
     configure_excluded_dirs(config.excluded_dirs)
@@ -188,89 +183,15 @@ def _serve_single_vault(args, config) -> None:
         logger.error(f"Embedding provider error: {e}")
         sys.exit(1)
 
-    # Step 3: clean only stale owned generations before any reader can open one.
-    cleanup_inactive_generations(config.db_path)
-
-    # Step 4: dimension check. An explicit forced rebuild is the only allowed
-    # dimension migration path.
-    db = _get_db(config.db_path)
-    if not getattr(args, "reindex_force", False):
-        try:
-            _check_dimension_mismatch(db, provider.dimensions)
-        except RuntimeError as e:
-            logger.error(str(e))
-            sys.exit(1)
-
-    # Step 4: initial index + watcher
-    from some_vault_some_mcp.server import IndexGate
-    import threading
-
-    gate = IndexGate()
-    table = _get_table(db)
-    index_options = {"verify_root": config.active.lock.verify}
-    if config.excluded_tags:
-        index_options["shared_config"] = config
-    needs_full_index = table is None or not has_compatible_index(config.db_path, provider, shared=bool(config.excluded_tags))
-    if not needs_full_index and check_and_maybe_migrate(db, config.db_path):
-        logger.warning("Index schema is outdated — rebuilding from scratch (one-time reindex).")
-        needs_full_index = True
-    if getattr(args, "reindex_force", False):
-        logger.info("--reindex-force: rebuilding the index from scratch.")
-        needs_full_index = True
-
-    # Complete startup recovery before watching or scanning the vault.
-    mcp = build_server(config, provider, gate)
-
-    # Capture changes before any scan. Full publication is refused if capture
-    # cannot start, because a scan/cutover gap would otherwise lose changes.
-    watcher = start_watcher(config.vault_path, config.db_path, provider, buffering=True,
-                            index_options=dict(index_options, single_vault_config=config))
-
-    def _background_index():
-        try:
-            with config.active.lock.single_vault(config):
-                _build()
-        except Exception as exc:
-            gate.set_failed(str(exc))
-
-    def _build():
-        try:
-            if needs_full_index:
-                if watcher is None:
-                    raise RuntimeError("filesystem watcher capture is unavailable; refusing full index publication")
-                logger.info("Background full_index started (server is accepting connections)...")
-                result = full_index(config.vault_path, config.db_path, provider, watcher=watcher, **index_options)
-                logger.info(f"Full index complete: {result}")
-            else:
-                logger.info("Background incremental_index started (server is accepting connections)...")
-                result = incremental_index(config.vault_path, config.db_path, provider, startup=True, **index_options)
-                logger.info(f"Incremental index complete: {result}")
-            gate.set_ready()
-        except Exception as e:
-            if watcher is not None:
-                watcher.abort_cutover()
-            logger.error(f"Background indexing failed: {e}")
-            # A compatible published generation remains usable when a staged
-            # rebuild fails. Keep search available in degraded mode; only fail
-            # closed when there is no valid table to serve.
-            if not has_compatible_index(config.db_path, provider, shared=bool(config.excluded_tags)):
-                gate.set_failed(str(e))
-            else:
-                gate.set_ready()
-
-    worker = threading.Thread(target=_background_index, daemon=True, name="background-indexer")
-    worker.start()
-    try:
-        _run_single_vault_transport(config, mcp)
-    finally:
-        worker.join()
-        if watcher is not None:
-            watcher.stop()
+    mcp = build_server(config, provider, IndexGate())
+    _run_single_vault_transport(config, mcp, force=getattr(args, "reindex_force", False))
 
 
-def _run_single_vault_transport(config, mcp):
+def _run_single_vault_transport(config, mcp, *, force=None):
     try:
         if runtime := getattr(mcp, "_local_runtime", None):
+            if force is not None:
+                runtime.index.start(force)
             runtime.start_autosave()
         _run_transport(config, mcp)
     finally:

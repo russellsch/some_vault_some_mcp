@@ -6,7 +6,8 @@ The CLI starts either one local vault or a shared service. FastMCP validates the
 |---|---|---|
 | Service | Service | Configuration, identities, provider and reservations for current and previous roots |
 | Vault | Runtime | Serial I/O executor, disconnect and reconnect |
-| Activation | Runtime | Physical root, lock, activation token, index, watcher and autosave |
+| Activation | Runtime | Physical root, lock, activation token and autosave |
+| Activation | IndexLifecycle | Readiness, rebuilds, watcher and search shutdown |
 | Caller | Gateway | Visible names, per-vault views and up to 4,096 opaque cursors |
 | Request | View and handler | Live authorization, file snapshots, response size and temporary state |
 
@@ -45,3 +46,11 @@ The CLI uses the same path decisions as MCP. [Inspection](src/some_vault_some_mc
 [Transaction handlers](src/some_vault_some_mcp/transactions/handlers.py) enforce ownership, path permissions and redaction. [Link planning](src/some_vault_some_mcp/transactions/rewrites.py) computes edits before the [move journal](src/some_vault_some_mcp/transactions/move.py) records and publishes them. [Recovery](src/some_vault_some_mcp/transactions/recovery.py) checks moves before splits. An unresolved journal blocks unsafe handoff.
 
 To test recovery across releases, install each wheel in a separate environment and run `python tests/cross_version_recovery.py OLD_PYTHON NEW_PYTHON` on Linux. The harness creates disposable vaults and runs both directions. Never point a second binary at real pending work.
+
+## Indexing and search
+
+After recovery, the [index lifecycle](src/some_vault_some_mcp/search/lifecycle.py) starts a buffering watcher before scanning. Navigation-only and exact-only vaults skip this work. A buffered watcher promotes a targeted update to a full rebuild. On disconnect the runtime stops accepting work, drains search and indexing, then releases ownership. Reconnect creates a new lifecycle.
+
+The [builder](src/some_vault_some_mcp/core/indexer.py) scans, embeds and validates a candidate. [Generation management](src/some_vault_some_mcp/search/generations.py) owns locks, reader leases, schema checks, manifest publication and cleanup. An incomplete scan leaves uncertain files in place. A compatible local generation can still serve degraded reads after a failed rebuild.
+
+[Queries](src/some_vault_some_mcp/search/query.py) run on separate per-vault search workers. Exact search scans readable notes. Unfiltered local ranking can read older indexes. [Pooled ranking](src/some_vault_some_mcp/search/pooled.py) checks live visibility and indexed coverage before scoring shared or tag-filtered notes. [Result fitting](src/some_vault_some_mcp/search/results.py) budgets the final hits and locators.

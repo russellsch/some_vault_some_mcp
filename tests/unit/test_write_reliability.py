@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from some_vault_some_mcp.search import generations
 from some_vault_some_mcp.core import atomic_write, indexer, note_navigation
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.frontmatter import parse_frontmatter
@@ -183,7 +184,7 @@ def test_rebuilding_html_note_drops_unsafe_section_ids(tmp_path):
     (vault / "x.md").write_bytes(b"# Work\n<!--\n# Archived\n-->\nLive task\n")
     db = str(tmp_path / "db")
     indexer.full_index(str(vault), db, MockProvider())
-    rows = indexer.resolve_active_table(db)[1].to_arrow().to_pylist()
+    rows = generations.resolve_active_table(db)[1].to_arrow().to_pylist()
     assert rows and all(r["section_id"] is None for r in rows)
 
 

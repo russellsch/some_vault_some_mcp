@@ -6,6 +6,7 @@ import json
 import pytest
 from fastmcp import Client
 
+from some_vault_some_mcp.search import generations
 from some_vault_some_mcp.config import ToolOverride, VaultMcpConfig
 from some_vault_some_mcp.core import indexer
 from some_vault_some_mcp.core.embeddings import MockProvider
@@ -13,7 +14,7 @@ from some_vault_some_mcp.notes.pages import page
 from some_vault_some_mcp.core.note_source import NoteLimits, read_snapshot
 from some_vault_some_mcp.mcp.responses import FORMAT, fits, json_text, wire_size
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_search import _bounded
+from some_vault_some_mcp.search.results import _bounded
 from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_shared_search import Provider
 from tests.integration.test_shared_server import call, setup
@@ -40,8 +41,8 @@ async def test_cr01_cr02_compact_shapes_and_ordering(tmp_path, setup):
 
     with start(provider=Provider()) as service:
         for runtime in service.runtimes.values():
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready
         async with (
             Client(build_shared_server(service, "user")) as editor,
             Client(build_shared_server(service, "viewer")) as viewer,
@@ -297,7 +298,7 @@ async def test_cr02_unfiltered_single_vault_pre_v4_and_deterministic_ties(tmp_pa
     db = str(tmp_path / "db")
     indexer.full_index(str(vault), db, provider)
     # Drop v4 locator columns to simulate pre-v4 single-vault table.
-    conn, active, name, _ = indexer.resolve_active_table(db)
+    conn, active, name, _ = generations.resolve_active_table(db)
     old = active.to_arrow().drop(["source_start_byte", "source_end_byte", "section_id"])
     conn.create_table(name, data=old, mode="overwrite")
     cfg = VaultMcpConfig(vault_path=str(vault), db_path=db)

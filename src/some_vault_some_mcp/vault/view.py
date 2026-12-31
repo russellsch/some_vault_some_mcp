@@ -45,7 +45,7 @@ class VaultView:
 
     @property
     def gate(self):
-        return self.runtime.gate
+        return self.runtime.index.gate
 
     def permits(self, name):
         if self.single_vault or name == "list_vaults":

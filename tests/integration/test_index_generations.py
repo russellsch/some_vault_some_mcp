@@ -7,14 +7,11 @@ from pathlib import Path
 import pytest
 
 from some_vault_some_mcp.core.embeddings import MockProvider
-from some_vault_some_mcp.core.indexer import (
+from some_vault_some_mcp.core.indexer import ScannedFile, VaultScan, full_index, incremental_index
+from some_vault_some_mcp.search.generations import (
     GENERATION_PREFIX,
-    ScannedFile,
-    VaultScan,
     _get_db,
     _read_manifest,
-    full_index,
-    incremental_index,
     resolve_active_table,
 )
 
@@ -58,8 +55,8 @@ def test_failed_rebuild_leaves_manifest_and_active_untouched(tmp_path, monkeypat
     before, before_name = _active_frame(db_path)
     (vault / "note.md").write_text("# Changed\n\nnew body", encoding="utf-8")
 
-    import some_vault_some_mcp.core.indexer as indexer
-    monkeypatch.setattr(indexer, "_publish_manifest", lambda *_: (_ for _ in ()).throw(OSError("publish failed")))
+    from some_vault_some_mcp.search import generations
+    monkeypatch.setattr(generations, "_publish_manifest", lambda *_: (_ for _ in ()).throw(OSError("publish failed")))
     with pytest.raises(OSError, match="publish failed"):
         full_index(str(vault), str(db_path), MockProvider())
 
@@ -160,14 +157,14 @@ def test_visible_manifest_replace_error_never_drops_candidate(tmp_path, monkeypa
     before_name = _read_manifest(str(db_path))["active"]
     (vault / "note.md").write_text("# Note\n\nnew body", encoding="utf-8")
 
-    import some_vault_some_mcp.core.indexer as indexer
-    real_replace = indexer._durable_replace
+    from some_vault_some_mcp.search import generations
+    real_replace = generations._durable_replace
 
     def replace_then_fail(temp_path, target_path):
         real_replace(temp_path, target_path)
         raise OSError("directory fsync failed after replace")
 
-    monkeypatch.setattr(indexer, "_durable_replace", replace_then_fail)
+    monkeypatch.setattr(generations, "_durable_replace", replace_then_fail)
     with pytest.raises(OSError, match="directory fsync failed after replace"):
         if operation == "full":
             full_index(str(vault), str(db_path), MockProvider())
@@ -337,3 +334,26 @@ def test_single_vault_rebuild_refuses_substitution_before_publication(tmp_path, 
     finally:
         lock.close()
     assert _read_manifest(db) == before
+
+
+def test_cleanup_listing_failure_preserves_build_error(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from some_vault_some_mcp.core import indexer
+    from some_vault_some_mcp.search import generations
+
+    vault = _vault(tmp_path, **{"note.md": "content"})
+    path = str(tmp_path / "db.lance")
+    db = _get_db(path)
+    watcher = Mock()
+    monkeypatch.setattr(generations, "_get_db", lambda _: db)
+
+    def fail_validation(*args):
+        monkeypatch.setattr(db, "list_tables", Mock(side_effect=OSError("cleanup failed")))
+        raise ValueError("validation failed")
+
+    monkeypatch.setattr(indexer, "_validate_candidate", fail_validation)
+    with pytest.raises(ValueError, match="validation failed"):
+        full_index(str(vault), path, MockProvider(), watcher=watcher)
+    state = generations._get_runtime_state(path)
+    assert not state.rebuild_in_progress and state.last_rebuild_error == "validation failed"
+    watcher.abort_cutover.assert_called_once_with()

@@ -10,12 +10,11 @@ from pathlib import Path
 import pytest
 
 from some_vault_some_mcp.core.embeddings import MockProvider, Mock3072Provider
-from some_vault_some_mcp.core.indexer import (
+from some_vault_some_mcp.core.indexer import full_index, incremental_index
+from some_vault_some_mcp.search.generations import (
     _check_dimension_mismatch,
     _get_db,
     _get_table,
-    full_index,
-    incremental_index,
     TABLE_NAME,
 )
 

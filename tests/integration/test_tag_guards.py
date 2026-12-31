@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 from contextlib import closing
 
+from some_vault_some_mcp.search import generations
 from some_vault_some_mcp.vault.ownership import RootLock
 
 import pytest
@@ -79,14 +80,13 @@ def test_failed_upgrade_does_not_mark_old_index_ready(tmp_path, monkeypatch):
                             excluded_tags=PRIVATE, protected_tags=PRIVATE)
     provider = Provider()
     indexer.full_index(config.vault_path, config.db_path, provider)
-    assert indexer.has_compatible_index(config.db_path, provider)
-    assert not indexer.has_compatible_index(config.db_path, provider, shared=True)
+    assert generations.has_compatible_index(config.db_path, provider)
+    assert not generations.has_compatible_index(config.db_path, provider, shared=True)
     monkeypatch.setenv("EMBEDDING_PROVIDER", "fastembed")
     monkeypatch.setattr(embeddings, "get_provider", lambda: provider)
     monkeypatch.setattr(watcher, "start_watcher", lambda *a, **kw: None)
     gates = []
-    monkeypatch.setattr(server, "build_server", lambda cfg, provider, gate: gates.append(gate))
-    monkeypatch.setattr(cli, "_run_single_vault_transport", lambda *a: None)
+    monkeypatch.setattr(cli, "_run_transport", lambda cfg, mcp: gates.append(mcp._local_runtime.index.gate))
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
     with closing(RootLock(root, shared=False)) as config.active.lock:
         cli._serve_single_vault(SimpleNamespace(), config)
@@ -110,7 +110,7 @@ def test_filtered_index_uses_the_validated_location(tmp_path, monkeypatch):
         mcp._local_runtime.close()
     monkeypatch.setattr(embeddings, "get_provider", Provider)
     monkeypatch.setattr(watcher, "start_watcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli, "_run_single_vault_transport", lambda *a: None)
+    monkeypatch.setattr(cli, "_run_transport", lambda *a: None)
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
     with closing(RootLock(root, shared=False)) as config.active.lock:
         cli._serve_single_vault(SimpleNamespace(), config)
@@ -224,15 +224,15 @@ async def test_filtered_canvas_read_returns_full_canvas(tmp_path):
 
 def test_missing_scan_entries_do_not_change_filtered_search_coverage(setup, monkeypatch):
     import threading
-    from some_vault_some_mcp import shared_search
+    from some_vault_some_mcp.search import live
     from some_vault_some_mcp.vault.runtime import Runtime
     from some_vault_some_mcp.vault.view import VaultView
 
     root, _, data, start = setup
     data["privacy"] = {"excluded_tags": ["private"]}
     scan = indexer.VaultScan(skipped={"Gone.md", "Inbox.md"}, uncertain_prefixes={"Folder"})
-    monkeypatch.setattr(shared_search, "_scan_vault_complete", lambda *a, **kw: scan)
-    filters = shared_search._Filters("", frozenset())
+    monkeypatch.setattr(live, "_scan_vault_complete", lambda *a, **kw: scan)
+    filters = live._Filters("", frozenset())
     config = VaultMcpConfig(vault_path=str(root), excluded_tags=PRIVATE, protected_tags=PRIVATE)
     local = Runtime(None, "local", config, None, True)
     try:

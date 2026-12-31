@@ -380,8 +380,8 @@ async def test_ranked_runtime_and_distinct_admin_grants(setup):
     provider = Provider()
     with start(provider=provider) as service:
         for runtime in service.runtimes.values():
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready
         async with (Client(build_shared_server(service, "user")) as user,
                     Client(build_shared_server(service, "viewer")) as viewer):
             assert "vault_reindex" not in {t.name for t in await user.list_tools()}
@@ -395,8 +395,8 @@ async def test_ranked_runtime_and_distinct_admin_grants(setup):
             assert (await call(viewer, "vault_reindex", path="A")) == {"accepted": True, "vault": "other"}
     with start(provider=provider) as service:
         for runtime in service.runtimes.values():
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready and not runtime.watcher.is_buffering
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready and not runtime.index.watcher.is_buffering
 
 
 @pytest.mark.asyncio
@@ -424,21 +424,25 @@ async def test_daily_template_permissions_and_edits(setup, folder):
 
 
 @pytest.mark.asyncio
-async def test_restored_drive_restarts_watcher_and_reconciles(setup):
+async def test_restored_drive_restarts_watcher_and_reconciles(setup, monkeypatch):
+    from unittest.mock import Mock
     from tests.integration.test_shared_search import Provider
 
     work, _, data, start = setup
     data["vaults"]["work"]["features"] = {"semantic_search": True}
     with start(provider=Provider()) as service:
         runtime = service.runtimes["work"]
-        runtime.worker.join(30)
-        old = runtime.watcher
-        assert runtime.gate.is_ready
+        runtime.index.worker.join(30)
+        old_index = runtime.index
+        old = old_index.watcher
+        monkeypatch.setattr(old, "stop", Mock(wraps=old.stop))
+        assert old_index.gate.is_ready
+        assert service.runtimes["other"].index.worker is None
         async with Client(build_shared_server(service, "user")) as user:
             original = work.rename(work.parent / "detached")
             work.mkdir()
             assert (await user.call_tool_mcp("get_note", {"path": "Inbox"})).is_error
-            assert not runtime.ready and not runtime.gate.is_ready
+            assert not runtime.ready and not runtime.index.gate.is_ready
             await runtime.io(lambda: None)
             assert old._stopped and runtime.lock is None
             RootLock(original, shared=False).close()
@@ -446,9 +450,16 @@ async def test_restored_drive_restarts_watcher_and_reconciles(setup):
             work.rename(work.parent / "empty")
             original.rename(work)
             assert "restored" in (await call(user, "get_note", path="Inbox"))["content"]
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready and runtime.watcher is not old and old._stopped
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready and runtime.index.watcher is not old and old._stopped
             assert not (await call(user, "search", query="restored")).get("partial")
+            assert old_index.closed and runtime.index is not old_index
+            current = runtime.index.watcher
+            monkeypatch.setattr(current, "stop", Mock(wraps=current.stop))
+    runtime.close()
+    old.stop.assert_called_once_with()
+    current.stop.assert_called_once_with()
+    assert runtime.index.worker is runtime.index.watcher is None
 
 
 @pytest.mark.asyncio
@@ -1165,3 +1176,77 @@ async def test_shared_canvas_links_policy_privacy_symlinks_and_features(setup, t
             assert "Board.canvas" in [r["target_link"] for r in broken["results"]]
             out = await call(user, "get_outlinks", vault="work", path="Private/PublicRef.md")
             assert out["valid"] == []
+
+
+def test_missing_reindex_path_does_not_block_startup(setup, monkeypatch):
+    import threading
+    from some_vault_some_mcp.search import generations
+    from some_vault_some_mcp.vault.view import VaultView
+    from tests.integration.test_shared_search import Provider
+
+    _, _, data, start = setup
+    data["vaults"]["work"]["features"] = {"semantic_search": True}
+    resolving = threading.Event()
+
+    def wait_for_request(*args, **kwargs):
+        assert resolving.wait(15)
+        return False
+
+    monkeypatch.setattr(generations, "has_compatible_index", wait_for_request)
+    with start(provider=Provider()) as service:
+        runtime = service.runtimes["work"]
+        view = VaultView(runtime, "user", {})
+        resolve = view.resolve
+
+        def resolve_during_startup(path):
+            resolving.set()
+            runtime.index.worker.join(15)
+            return resolve(path)
+
+        monkeypatch.setattr(view, "resolve", resolve_during_startup)
+        with pytest.raises(ValueError, match="NOT_FOUND"):
+            runtime.index.reindex(view, "Missing")
+        assert runtime.index.gate.is_ready and not runtime.index.watcher.is_buffering
+
+
+def test_startup_waits_for_manual_reindex_during_watcher_creation(setup, monkeypatch):
+    import threading
+    from unittest.mock import Mock
+    from some_vault_some_mcp.core import watcher
+    from some_vault_some_mcp.vault.view import VaultView
+    from tests.integration.test_shared_search import Provider
+
+    _, _, data, start = setup
+    data["vaults"]["work"]["features"] = {"semantic_search": True}
+    validating, contended = threading.Event(), threading.Event()
+    create = watcher.start_watcher
+
+    def delayed_watcher(*args, **kwargs):
+        assert validating.wait(15)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(watcher, "start_watcher", delayed_watcher)
+    with start(provider=Provider()) as service:
+        runtime = service.runtimes["work"]
+        view = VaultView(runtime, "user", {})
+        index = runtime.index
+        lock, valid = index._lock, runtime.valid
+
+        def acquire(*, blocking):
+            if lock.locked():
+                contended.set()
+            return lock.acquire(blocking=blocking)
+
+        def validate():
+            if threading.current_thread() is not index.worker:
+                validating.set()
+                assert contended.wait(15)
+            return valid()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(index, "_lock", Mock(wraps=lock, acquire=acquire))
+            patch.setattr(runtime, "valid", validate)
+            with pytest.raises(ValueError, match="INDEX_UNAVAILABLE"):
+                index.reindex(view, "Inbox")
+            index.worker.join(15)
+        assert index.gate.is_ready and not index.watcher.is_buffering

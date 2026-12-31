@@ -1,12 +1,14 @@
-"""Search tool — hybrid, semantic, and exact text search."""
+"""Unfiltered local search over compatible index generations."""
 
 import logging
 from collections import defaultdict
-from pathlib import Path
 
-from some_vault_some_mcp.core.note_source import EditError, read_snapshot
-from some_vault_some_mcp.vault.paths import walk_vault
-from some_vault_some_mcp.core.filters import escape_like, like_token
+from ..core.filters import escape_like, like_token
+from ..core.note_source import EditError, read_snapshot
+from ..notes.pages import first_page_end, jump_for
+from ..vault.paths import walk_vault
+from .generations import ranked_table_reader
+from .ranking import _BOOST_FACTOR, _KW_WEIGHT, _SEMANTIC_WEIGHT, _distinct_title, _score_int
 
 logger = logging.getLogger(__name__)
 
@@ -15,24 +17,6 @@ class EmbeddingError(Exception):
     """Raised when the embedding provider call fails — lets the server attribute
     the error to embeddings specifically, instead of blaming Ollama for any
     exception raised anywhere in search."""
-
-# Hybrid scoring weights shared by local and multi-vault ranking.
-_SEMANTIC_WEIGHT = 0.7
-_KW_WEIGHT = 0.3
-_BOOST_FACTOR = 1.2
-
-
-def _distinct_title(path: str, title) -> str | None:
-    if not isinstance(title, str):
-        return None
-    clean = title.strip()
-    if not clean or clean.casefold() == Path(path).stem.strip().casefold():
-        return None
-    return title
-
-
-def _score_int(score: float) -> int:
-    return int(round(min(1.0, max(0.0, float(score))) * 100))
 
 
 def _sort_int(row, key: str) -> int:
@@ -49,9 +33,6 @@ def _sort_int(row, key: str) -> int:
 
 def _ranked_compact(query, db_path, provider, top_k, tags, folder, vault_path, limits, locators,
                     hybrid, *, can_edit: bool):
-    from some_vault_some_mcp.core.indexer import ranked_table_reader
-    from some_vault_some_mcp.notes.pages import first_page_end, jump_for
-
     with ranked_table_reader(db_path, provider) as table:
         if table is None:
             return None, False
@@ -68,6 +49,10 @@ def _ranked_compact(query, db_path, provider, top_k, tags, folder, vault_path, l
             return None, False
         ranked = _rank_table(table, query, query_vector, top_k, tags, folder, hybrid)
 
+    return _qualify_local(ranked, top_k, vault_path, limits, locators, can_edit)
+
+
+def _qualify_local(ranked, top_k, vault_path, limits, locators, can_edit):
     current = set(walk_vault(vault_path))
     candidates = defaultdict(list)
     for rank, (score, row) in enumerate(ranked):
@@ -184,18 +169,3 @@ def _rank_table(table, query, query_vector, top_k, tags, folder, hybrid):
                                   _sort_int(item[1], "chunk_index")))
 
     return ranked
-
-
-def _original_span(line, start, end, sensitive):
-    # lower() can expand a code point (İ). Keep complete original characters.
-    if sensitive or line.isascii():
-        return start, end
-    pos = 0
-    first = None
-    for i, char in enumerate(line):
-        pos += len(char.lower())
-        if first is None and pos > start:
-            first = i
-        if pos >= end:
-            return first, i + 1
-    raise ValueError("Invalid lower-case span")

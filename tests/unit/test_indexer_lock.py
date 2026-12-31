@@ -7,13 +7,14 @@ from pathlib import Path
 import pytest
 
 from some_vault_some_mcp.core.embeddings import MockProvider
-from some_vault_some_mcp.core.indexer import full_index, incremental_index, _get_db, _get_table, TABLE_NAME
+from some_vault_some_mcp.core.indexer import full_index, incremental_index
+from some_vault_some_mcp.search.generations import _get_db, _get_table, TABLE_NAME
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "vault"
 
 
 def _hold_process_lock(db_path, acquired, release):
-    from some_vault_some_mcp.core.indexer import _database_lock
+    from some_vault_some_mcp.search.generations import _database_lock
 
     with _database_lock(db_path):
         acquired.set()
@@ -21,14 +22,14 @@ def _hold_process_lock(db_path, acquired, release):
 
 
 def _report_process_lock(db_path, acquired):
-    from some_vault_some_mcp.core.indexer import _database_lock
+    from some_vault_some_mcp.search.generations import _database_lock
 
     with _database_lock(db_path):
         acquired.set()
 
 
 def _hold_generation_reader(db_path, acquired, release):
-    from some_vault_some_mcp.core.indexer import _generation_cutover_lock
+    from some_vault_some_mcp.search.generations import _generation_cutover_lock
 
     with _generation_cutover_lock(db_path, exclusive=False):
         acquired.set()
@@ -36,7 +37,7 @@ def _hold_generation_reader(db_path, acquired, release):
 
 
 def _report_generation_writer(db_path, acquired):
-    from some_vault_some_mcp.core.indexer import _generation_cutover_lock
+    from some_vault_some_mcp.search.generations import _generation_cutover_lock
 
     with _generation_cutover_lock(db_path, exclusive=True):
         acquired.set()
@@ -44,7 +45,7 @@ def _report_generation_writer(db_path, acquired):
 
 def _crash_with_generation_reader(db_path, acquired):
     import os
-    from some_vault_some_mcp.core.indexer import _generation_cutover_lock
+    from some_vault_some_mcp.search.generations import _generation_cutover_lock
 
     with _generation_cutover_lock(db_path, exclusive=False):
         acquired.set()

@@ -14,13 +14,13 @@ from pathlib import Path
 
 from ..config import ActiveVault
 from .ownership import RootLock
-from ..server import IndexGate
+from ..search.lifecycle import IndexLifecycle
 
 log = logging.getLogger(__name__)
 
 
 class Runtime:
-    def __init__(self, policy, vault, base, provider, navigation_only):
+    def __init__(self, policy, vault, base, provider, navigation_only, gate=None):
         self.policy, self.vault = policy, vault
         self.reservations = {}
         if policy is None:
@@ -49,13 +49,11 @@ class Runtime:
         self.provider = provider
         self.navigation_only = navigation_only
         self.lock = None
-        self.gate = IndexGate()
+        self.index = IndexLifecycle(self, gate)
         # A cancelled request cannot release the mutation gate while its write is running.
         self.operations = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault-io")
         self.closed = False
-        self.index_lock = threading.Lock()
         self.discovery_lock = threading.Lock()
-        self.watcher = self.worker = None
         self.autosave = None
         self.ready = False
         self.offline = False
@@ -111,7 +109,7 @@ class Runtime:
             self._check()
         except (OSError, ValueError):
             self.ready = False
-            self.gate.set_failed("Storage disconnected")
+            self.index.gate.set_failed("Storage disconnected")
             if not self.closed:
                 self.operations.submit(self._stop_disconnected)
             return False
@@ -120,7 +118,6 @@ class Runtime:
     def _stop_disconnected(self):
         if not self.ready:
             self._release()
-            self.gate = IndexGate()
 
     async def io(self, function, *args):
         if self.closed:
@@ -156,9 +153,7 @@ class Runtime:
             self.lock.mark(outstanding(self.config, self.state_dir))
         self.ready = True
         self.start_autosave()
-        if self.features["semantic_search"] and not self.navigation_only:
-            self.worker = threading.Thread(target=self.start_index, args=(force,), daemon=True)
-            self.worker.start()
+        self.index.start(force)
 
     def start_autosave(self):
         if self.navigation_only or not self.config.git_auto_commit_enabled:
@@ -188,63 +183,9 @@ class Runtime:
             return
         self.autosave = worker
 
-    def start_index(self, force):
-        from ..core.watcher import start_watcher
-        from ..core.indexer import has_compatible_index
-        cfg = self.config
-        try:
-            if self.provider is None:
-                raise ValueError("Embedding provider unavailable")
-            self.watcher = start_watcher(cfg.vault_path, cfg.db_path, self.provider, buffering=True,
-                                         index_options=self.index_options())
-            if not self.watcher:
-                raise ValueError("Watcher unavailable")
-            rebuild = force or not has_compatible_index(cfg.db_path, self.provider, shared=True)
-            self.reindex(startup=True, rebuild=rebuild)
-        except Exception:
-            log.exception("Index startup failed for %s", self.vault)
-            self.gate.set_failed("Index unavailable")
-
-    def index_options(self):
-        activation = self.activation
-        return dict(verify_root=lambda: activation == self.activation and self.valid(), shared_config=self.config)
-
-    def reindex(self, path=None, *, startup=False, rebuild=True):
-        from ..core.indexer import full_index, incremental_index
-        if self.policy is None:
-            from ..core.watcher import get_watcher
-            self.watcher = get_watcher(self.config.db_path)
-        if not self.index_lock.acquire(blocking=False):
-            raise ValueError("INDEX_BUSY")
-        try:
-            if not self.valid() or not self.watcher or not self.features["semantic_search"]:
-                raise ValueError("INDEX_UNAVAILABLE")
-            cfg = self.config
-            args = (cfg.vault_path, cfg.db_path, self.provider)
-            if rebuild and (not path or self.watcher.is_buffering):
-                full_index(*args, watcher=self.watcher, **self.index_options())
-            else:
-                incremental_index(*args, only_files={path} if path else None,
-                                  startup=startup, **self.index_options())
-            if not self.valid():
-                raise ValueError("INDEX_UNAVAILABLE")
-            self.gate.reset_to_ready()
-        finally:
-            self.index_lock.release()
-
-    def stop_index(self):
-        if self.lock or self.policy is None:
-            from ..shared_search import drain_search
-            drain_search(self.config.vault_path)
-        if self.worker:
-            self.worker.join()
-            self.worker = None
-        with self.index_lock:
-            if self.watcher and self.policy is not None:
-                self.watcher.stop()
-                self.watcher = None
-
     def close(self):
+        if self.closed:
+            return
         self.closed = True
         self.operations.shutdown(wait=True, cancel_futures=True)
         self._release()
@@ -260,7 +201,7 @@ class Runtime:
         if self.autosave is not None:
             self.autosave.stop()
             self.autosave = None
-        self.stop_index()
+        self.index.close()
         with self.discovery_lock:
             if self.lock:
                 self.lock.close()
@@ -268,12 +209,13 @@ class Runtime:
 
     def connect(self, force=False):
         """Retry a disconnected vault. Failed recovery requires operator attention."""
-        if self.ready or self.offline:
+        if self.closed or self.ready or self.offline:
             return
         try:
             if self.lock:
                 self._release()
-                self.gate = IndexGate()
+            if self.index.closed:
+                self.index = IndexLifecycle(self)
             self.activate(force=force)
         except BlockingIOError:
             self._release()

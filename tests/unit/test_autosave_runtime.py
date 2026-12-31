@@ -178,7 +178,7 @@ def test_shared_autosave_waits_for_recovery_and_stops_before_lock_release(
         assert personal.config.git_auto_commit_enabled is False
         assert personal.config.git_auto_commit_interval_seconds == 300
         assert personal.autosave is None
-        assert work.worker is None
+        assert work.index.worker is None
         lock = work.lock
         if navigation_only:
             assert work.autosave is None

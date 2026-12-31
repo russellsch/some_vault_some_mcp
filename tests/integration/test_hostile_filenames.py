@@ -20,12 +20,8 @@ import pytest
 
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.filters import escape_like, escape_string
-from some_vault_some_mcp.core.indexer import (
-    _get_db,
-    _get_table,
-    full_index,
-    incremental_index,
-)
+from some_vault_some_mcp.core.indexer import full_index, incremental_index
+from some_vault_some_mcp.search.generations import _get_db, _get_table
 
 pytestmark = pytest.mark.integration
 

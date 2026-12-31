@@ -11,70 +11,21 @@ from ..discovery.graph import query_graph
 from ..discovery.tags import get_tags
 from ..images.handlers import create_image, view_image
 from ..notes.handlers import READERS, note_page
-from ..shared_search import search
+from ..search.query import search
 from ..vault.publication import write_file
 from .rules import RULES
 
 SPLITS = {"plan_note_split", "apply_note_split", "get_note_split_status", "undo_note_split", "finalize_note_split"}
 
 
-def _reindex_local(ctx, path):
-    from ..core.indexer import has_compatible_index
-    from ..vault.paths import AmbiguousNoteError
-    from ..tools.index import vault_reindex
-
-    runtime, cfg = ctx.runtime, ctx.config
-    # Shutdown drains this lock even when the request has been cancelled.
-    if not runtime.index_lock.acquire(blocking=False):
-        raise ValueError("INDEX_BUSY")
-    try:
-        if runtime.closed or not ctx.provider or not cfg.db_path:
-            raise ValueError("INDEX_UNAVAILABLE")
-        with ctx.guard():
-            ctx.ensure_available()
-            try:
-                vault_reindex(ctx.root, cfg.db_path, ctx.provider, single_file=path,
-                              verify_root=cfg.active.lock.verify if cfg.active.lock else None)
-            except AmbiguousNoteError:
-                raise
-            except Exception as exc:
-                if not has_compatible_index(cfg.db_path, ctx.provider):
-                    ctx.gate.set_failed(str(exc))
-                raise ValueError("INDEX_UNAVAILABLE") from exc
-            ctx.gate.reset_to_ready()
-    finally:
-        runtime.index_lock.release()
-
-
 async def index_tool(ctx, name, args):
-    runtime = ctx.runtime
+    index = ctx.runtime.index
     if name == "vault_reindex":
         ctx.require("/", "reindex")
-        path = args.get("path")
-        if ctx.single_vault and not ctx.gate.is_ready and not ctx.gate.error:
-            raise ValueError("INDEX_BUSY")
-        if ctx.unfiltered_local:
-            await to_thread.run_sync(_reindex_local, ctx, path)
-        else:
-            await to_thread.run_sync(runtime.reindex, ctx.resolve(path) if path is not None else None)
+        await to_thread.run_sync(index.reindex, ctx, args.get("path"))
         return {"accepted": True}
     ctx.require("/", "diagnostics")
-    if not ctx.features["semantic_search"]:
-        return {"search": "exact_only"}
-    if not ctx.gate.is_ready:
-        return {"search": "unavailable" if ctx.gate.error else "indexing"}
-    if ctx.excluded_tags:
-        return {"search": "ready"}
-    if ctx.unfiltered_local:
-        from ..core.indexer import get_index_status, has_compatible_index
-        if (ctx.provider is None or not ctx.config.db_path
-                or not await to_thread.run_sync(has_compatible_index, ctx.config.db_path, ctx.provider)):
-            return {"search": "unavailable"}
-        status = await to_thread.run_sync(get_index_status, ctx.root, ctx.config.db_path, ctx.provider.dimensions)
-        return {"search": "ready", "files": status["total_files"], "chunks": status["total_chunks"],
-                "pending": status["pending_reindex"], "degraded": status["serving_degraded"]}
-    from ..core.indexer import get_shared_index_status
-    return await to_thread.run_sync(get_shared_index_status, ctx.config, ctx.provider)
+    return await to_thread.run_sync(index.status, ctx)
 
 
 async def transaction(ctx, name, args):

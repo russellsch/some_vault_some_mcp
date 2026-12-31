@@ -86,7 +86,7 @@ async def test_client_filters(tmp_path, setup, mode, variant):
             data["vaults"]["work"]["path"] = str(root)
             service = stack.enter_context(start())
             server = build_shared_server(service, "user")
-            gate = service.runtimes["work"].gate
+            gate = service.runtimes["work"].index.gate
         else:
             db = str(tmp_path / "db.lance")
             gate = IndexGate()
