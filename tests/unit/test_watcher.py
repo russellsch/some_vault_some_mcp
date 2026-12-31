@@ -107,7 +107,7 @@ def test_excluded_dir_events_dropped(tmp_path):
         call_log.append(kwargs.get("only_files"))
         return {"files_indexed": 0, "chunks_created": 0, "files_removed": 0, "duration_seconds": 0.0}
 
-    from some_vault_some_mcp.core.paths import configure_excluded_dirs
+    from some_vault_some_mcp.vault.paths import configure_excluded_dirs
     from some_vault_some_mcp.core.watcher import _VaultEventHandler, DEBOUNCE_SECS
 
     configure_excluded_dirs(["external"])

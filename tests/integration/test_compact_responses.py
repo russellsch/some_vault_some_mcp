@@ -422,7 +422,7 @@ async def test_cr05_r1_wire_revisions_validation_legacy_compat_and_journals(tmp_
         find_in_note(str(vault), "Doc.md", "pad", max_bytes=600, cursor=bad_v1)
     assert exc.value.code == "INVALID_CURSOR"
 
-    # Gate 5 & 6 (via MCP shared_mutations._split AND direct split_tool):
+    # Gate 5 & 6 (via MCP transactions.handlers._split AND direct split_tool):
     # plan_page emits r1. without mutating 256-bit manifest; MCP apply rejects bad_pad even with stale plan_id,
     # accepts legacy sha256:, preserves 256-bit child frontmatter source_revision and journal, and recovers cleanly.
     from some_vault_some_mcp.core import note_split
@@ -448,7 +448,7 @@ async def test_cr05_r1_wire_revisions_validation_legacy_compat_and_journals(tmp_
             path="Big.md", plan_id="stale-plan-id", expected_revision=bad_pad, max_bytes=20,
         ))
         assert bad_apply.is_error and json.loads(bad_apply.content[0].text)["code"] == "INVALID_ARGUMENT"
-        # Apply via MCP using legacy 256-bit sha256: succeeds through shared_mutations.py:145.
+        # Apply via MCP using legacy 256-bit sha256: succeeds through transactions.handlers.
         applied = await _call(client, "apply_note_split", path="Big.md",
                               plan_id=plan_mcp["plan_id"], expected_revision=revision(big_raw), max_bytes=20)
         assert applied["state"] == "HUB_COMMITTED"

@@ -14,7 +14,7 @@ from some_vault_some_mcp.core.canvas import (
     serialize_canvas,
 )
 from some_vault_some_mcp.core.note_source import EditError
-from some_vault_some_mcp.core.paths import (
+from some_vault_some_mcp.vault.paths import (
     VaultPathError,
     check_blocked_suffixes,
     ensure_canvas_extension,

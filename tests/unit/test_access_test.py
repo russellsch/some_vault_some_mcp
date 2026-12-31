@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from some_vault_some_mcp import cli, shared_storage
+from some_vault_some_mcp import cli
+from some_vault_some_mcp.vault import storage as shared_storage
 
 README = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
 

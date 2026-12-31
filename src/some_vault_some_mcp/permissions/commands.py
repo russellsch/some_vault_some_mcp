@@ -5,7 +5,7 @@ import json
 import os
 import sys
 
-from .. import shared_storage
+from ..vault import storage
 from .config import load_shared
 from .inspection import explain, rule_report
 
@@ -18,7 +18,7 @@ def _run_operator(args) -> None:
         policy = load_shared(os.environ.get("VAULT_CONFIG", ""))
         if args.command == "config":
             output = {"configuration": "valid", "storage": {
-                vault_id: "available" if shared_storage.verify_root(policy, vault_id) else "unavailable"
+                vault_id: "available" if storage.verify_root(policy, vault_id) else "unavailable"
                 for vault_id in sorted(policy.vaults)
             }}
         elif args.operation == "list" and args.all:

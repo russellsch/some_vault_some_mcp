@@ -48,7 +48,7 @@ class RootLock:
         return f"{volume:x}-{info.st_ino:x}.lock"
 
     def __init__(self, root, *, shared, state_dir=None, configured=None):
-        from ..shared_storage import root_topology
+        from .storage import root_topology
         self.configured = Path(configured or root).absolute()
         self.root = Path(root).resolve(strict=True)
         self.claim = self.root.stat()
@@ -88,7 +88,7 @@ class RootLock:
             raise ValueError("VAULT_NOT_AVAILABLE")
 
     def verify(self):
-        from ..shared_storage import root_topology
+        from .storage import root_topology
         self.check()
         return self.topology == root_topology(self.root)
 
@@ -139,7 +139,7 @@ class RootLock:
     @contextmanager
     def single_vault(self, config, *, write=False, transaction=False, recover=False):
         from ..core.split_transaction import STABLE, inspect_journals, recover_note_splits
-        from ..shared_mutations import _move_pending, _recover_move
+        from ..transactions.move import move_pending, recover_move
         # Ordinary atomic writes may run during a scan. A multi-file change
         # must also exclude readers until the whole tree is consistent.
         exclusive = transaction or recover
@@ -148,13 +148,13 @@ class RootLock:
             if not self.verify():
                 raise ValueError("VAULT_NOT_AVAILABLE")
             if recover:
-                _recover_move(config, None)
+                recover_move(config, None)
                 recover_note_splits(config)
                 self.reconcile()
             if self.pending or os.path.lexists(self.root / ROOT):
                 owners = {}
                 journals, warning = inspect_journals(config, owners=owners)
-                if (_move_pending(config) or warning or set(journals) != self.ids or any(owners.values())
+                if (move_pending(config) or warning or set(journals) != self.ids or any(owners.values())
                         or any(value[0] not in STABLE for value in journals.values())):
                     raise ValueError("Vault requires writable recovery or inspection")
             yield

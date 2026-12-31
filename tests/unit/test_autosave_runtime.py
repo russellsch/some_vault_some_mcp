@@ -12,7 +12,8 @@ import pytest
 import yaml
 from fastmcp import Client
 
-from some_vault_some_mcp import cli, shared_mutations
+from some_vault_some_mcp import cli
+from some_vault_some_mcp.transactions import recovery
 from some_vault_some_mcp.config import VaultMcpConfig, load_config
 from some_vault_some_mcp.vault.ownership import RootLock
 from some_vault_some_mcp.server import build_server
@@ -162,13 +163,13 @@ def test_shared_autosave_waits_for_recovery_and_stops_before_lock_release(
     monkeypatch.setenv("VAULT_MCP_OVERRIDES", str(override))
     policy = configured(shared_settings)
 
-    recover_shared = shared_mutations.recover_shared
+    recover_shared = recovery.recover_shared
 
     def recover(config, state_dir, vault):
         recover_shared(config, state_dir, vault)
         worker_events.append(("recovered", vault))
 
-    monkeypatch.setattr(shared_mutations, "recover_shared", recover)
+    monkeypatch.setattr(recovery, "recover_shared", recover)
     with Service(policy, VaultMcpConfig(), navigation_only=navigation_only) as service:
         work, personal = (service.runtimes[name] for name in ("work", "personal"))
         assert work.ready and personal.ready

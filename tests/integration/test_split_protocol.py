@@ -9,7 +9,7 @@ from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig, load_config
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp import shared_mutations
+from some_vault_some_mcp.transactions import handlers
 
 
 @pytest.mark.parametrize("key, value", [
@@ -42,7 +42,7 @@ async def test_gate_covers_all_writer_classes(tmp_path, monkeypatch):
     entered = threading.Event()
     proceed = threading.Event()
 
-    mutate = shared_mutations.mutate
+    mutate = handlers.mutate
 
     async def pause(ctx, name, args):
         if name == "apply_note_split":
@@ -51,7 +51,7 @@ async def test_gate_covers_all_writer_classes(tmp_path, monkeypatch):
             return dict(kind="note_split_receipt", state="HUB_COMMITTED")
         return await mutate(ctx, name, args)
 
-    monkeypatch.setattr(shared_mutations, "mutate", pause)
+    monkeypatch.setattr(handlers, "mutate", pause)
     async with asyncio.timeout(10):
         pending = asyncio.create_task(app.call_tool("apply_note_split", dict(
             path="note", plan_id="x", expected_revision="x")))

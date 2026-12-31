@@ -13,8 +13,8 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..shared_storage import physical_root, validate_layout
-from ..core.paths import EXCLUDED_DIRS, redirected
+from .storage import physical_root, validate_layout
+from .paths import EXCLUDED_DIRS, redirected
 from ..core.split_storage import ROOT, Storage
 
 REF = "refs/vault-mcp/autosave"
@@ -188,15 +188,15 @@ class _Capture:
                and self.lock.witness and self.lock.verify(), "vault identity unavailable")
         self.lock.reconcile()
         if self.lock.shared:
-            from ..shared_mutations import needs_recovery
+            from ..transactions.recovery import needs_recovery
             _check(not needs_recovery(self.config, self.worker.state_dir, self.config.shared_vault),
                    "recovery required")
         elif self.lock.pending or os.path.lexists(self.root / ROOT):
-            from ..shared_mutations import _move_pending
+            from ..transactions.move import move_pending
             from ..core.split_transaction import STABLE, inspect_journals
             owners = {}
             journals, warning = inspect_journals(self.config, owners=owners)
-            _check(not warning and not _move_pending(self.config) and set(journals) == self.lock.ids
+            _check(not warning and not move_pending(self.config) and set(journals) == self.lock.ids
                    and not any(owners.values()) and all(v[0] in STABLE for v in journals.values()),
                    "recovery required")
         self.remaining()
@@ -392,7 +392,7 @@ class _Capture:
         return files.items()
 
     def blob(self, store, rel, before, index):
-        from ..shared_mutations import managed_link
+        from ..core.split_transaction import managed_link
         reason = "source changed during capture"
         with store.parent(rel) as (parent, leaf), store._open_at(parent, leaf) as (info, stream):
             _check(os.path.samestat(info, before), reason)

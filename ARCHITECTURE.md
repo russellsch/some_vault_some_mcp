@@ -37,3 +37,11 @@ The CLI uses the same path decisions as MCP. [Inspection](src/some_vault_some_mc
 [Runtime](src/some_vault_some_mcp/vault/runtime.py) keeps the configured path and I/O executor across reconnects. An active vault record carries a root lock, physical identity and token. Replacing a root rotates this record. The service retains prior root reservations until shutdown. [VaultView](src/some_vault_some_mcp/vault/view.py) belongs to one identity and activation. A classification cache can exist for one note read only.
 
 [Note handlers](src/some_vault_some_mcp/notes/handlers.py) resolve daily dates and pages. [Canvas handlers](src/some_vault_some_mcp/canvas/handlers.py) validate nodes and edges. The [publication guard](src/some_vault_some_mcp/vault/publication.py) verifies the original file, current bytes, permissions, size and protected tags. Append retries once only after a pre-publication conflict with an intact prefix. [Images](src/some_vault_some_mcp/images/handlers.py) additionally check attachment placement and decoded size.
+
+## Verified storage and transactions
+
+[Vault paths](src/some_vault_some_mcp/vault/paths.py) define permitted spellings. [Storage](src/some_vault_some_mcp/vault/storage.py) checks native paths, root identity and the opened file before returning bytes. A managed hard link must match its committed split journal and private output.
+
+[Transaction handlers](src/some_vault_some_mcp/transactions/handlers.py) enforce ownership, path permissions and redaction. [Link planning](src/some_vault_some_mcp/transactions/rewrites.py) computes edits before the [move journal](src/some_vault_some_mcp/transactions/move.py) records and publishes them. [Recovery](src/some_vault_some_mcp/transactions/recovery.py) checks moves before splits. An unresolved journal blocks unsafe handoff.
+
+To test recovery across releases, install each wheel in a separate environment and run `python tests/cross_version_recovery.py OLD_PYTHON NEW_PYTHON` on Linux. The harness creates disposable vaults and runs both directions. Never point a second binary at real pending work.

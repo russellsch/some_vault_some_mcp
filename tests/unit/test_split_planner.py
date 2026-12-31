@@ -515,7 +515,7 @@ def test_bom_first_line_anchor_must_stay_in_same_child(vault, tmp_path, text):
     ("Straße", "STRASSE", "x"), ("é", "e\u0301", "x"), ("Long", "Long", ".hidden"),
 ])
 def test_split_keeps_live_wikilink_fallback_candidates(vault, tmp_path, name, other, folder):
-    from some_vault_some_mcp.core.paths import walk_vault
+    from some_vault_some_mcp.vault.paths import walk_vault
     from some_vault_some_mcp.core.wikilinks import resolve_wikilink
 
     (tmp_path / f"{name}.md").write_text("# Topic\n\nBody\n")

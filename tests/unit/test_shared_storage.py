@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from some_vault_some_mcp import shared_storage as storage
+from some_vault_some_mcp.vault import storage
 
 
 def test_mount_chooses_deepest_ancestor_and_preserves_tie_order(tmp_path):

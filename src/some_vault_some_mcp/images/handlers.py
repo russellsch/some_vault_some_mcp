@@ -13,11 +13,11 @@ from mcp.types import ImageContent, TextContent
 from ..core.atomic_write import atomic_create_bytes, file_locks, write_guard, write_root
 from ..core.note_source import EditError
 from ..mcp.responses import json_text, rpc_request_id, wire_result
-from ..core.paths import check_blocked_suffixes
+from ..vault.paths import check_blocked_suffixes
 from ..core.split_storage import Storage
 from ..core.wikilinks import IMAGE_SUFFIXES
-from ..permissions.policy import path_parts
-from ..vault.runtime import logical_path
+from ..vault.paths import path_parts
+from ..vault.storage import logical_path
 
 MAX_UPLOAD_BYTES = 2 * 1024**2
 MAX_IMAGE_SOURCE_BYTES = 16 * 1024**2

@@ -9,10 +9,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .core.paths import EXCLUDED_DIRS, local_entry, valid_component
+from .paths import EXCLUDED_DIRS, local_entry, path_parts, valid_component
 
 if TYPE_CHECKING:
-    from .permissions.policy import Policy
+    from ..permissions.policy import Policy
 
 _MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
 _LOCAL_LINUX = {"ext4", "overlay", "btrfs", "xfs", "tmpfs"}
@@ -501,3 +501,63 @@ def verify_root(policy: "Policy", vault_id: str, *, reservations: Sequence[Path]
         return True
     except (OSError, ValueError, KeyError, AttributeError, RuntimeError):
         return False
+
+
+def logical_path(rel, *, local=False):
+    try:
+        if local:
+            if not all(valid_component(part, literal_backslash=True) for part in rel.split("/")):
+                raise ValueError
+        else:
+            path_parts(rel)
+        if len(rel) > 4096:
+            raise ValueError
+    except ValueError:
+        raise ValueError("NOT_FOUND") from None
+    return rel
+
+
+def checked_path(config, rel, *, prospective=False, managed=False, read_alias=False):
+    local = config.shared_vault is None and not config.excluded_tags
+    logical_path(rel, local=local)
+    root = Path(config.vault_path)
+    if config.active.identity is not None and not os.path.samestat(root.stat(), config.active.identity):
+        raise ValueError("VAULT_NOT_AVAILABLE")
+    rel = canonical_relative(root, rel, prospective=prospective, allow_hardlinks=managed,
+                             allow_file_symlink=local and read_alias, literal_backslash=local)
+    path = root / rel
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if prospective:
+            return path
+        raise
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("NOT_FOUND")
+    if info.st_nlink != 1:
+        from ..core.split_transaction import managed_link
+        if not managed or not managed_link(config, rel):
+            raise ValueError("NOT_FOUND")
+    return path
+
+
+def read_bytes(config, rel):
+    path = checked_path(config, rel, managed=True)
+    before = path.lstat()
+    if before.st_size > config.max_source_bytes:
+        raise OSError("Source limit exceeded")
+    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if (not os.path.samestat(before, opened)
+                or (before.st_size, before.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns)):
+            raise OSError("File replaced during read")
+        raw = stream.read(opened.st_size + 1)
+        # Windows path and handle ctime can mean creation and change time
+        # respectively. Compare each with its own earlier sample.
+        def stamp(info):
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        if (len(raw) != opened.st_size or stamp(os.fstat(stream.fileno())) != stamp(opened)
+                or stamp(path.lstat()) != stamp(before)):
+            raise OSError("File changed during read")
+    return raw

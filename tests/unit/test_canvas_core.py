@@ -13,7 +13,7 @@ from some_vault_some_mcp.core.canvas import (
     remove_dangling_edges,
     serialize_canvas,
 )
-from some_vault_some_mcp.core.paths import ensure_canvas_extension
+from some_vault_some_mcp.vault.paths import ensure_canvas_extension
 from some_vault_some_mcp.models import CanvasData, CanvasEdge, CanvasNode
 
 

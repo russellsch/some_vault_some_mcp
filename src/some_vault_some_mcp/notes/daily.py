@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from some_vault_some_mcp.core.dates import format_moment_date, parse_date_str
-from some_vault_some_mcp.core.paths import resolve_internal, resolve_vault_path, VaultPathError, ensure_md_extension
+from some_vault_some_mcp.vault.paths import resolve_internal, resolve_vault_path, VaultPathError, ensure_md_extension
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +96,7 @@ def _daily_path(config: dict, captured: datetime) -> tuple[str, str]:
 
 
 def _shared_daily_settings(vault_path: str) -> dict:
-    from some_vault_some_mcp.shared_storage import path_is_safe
+    from some_vault_some_mcp.vault.storage import path_is_safe
 
     if not path_is_safe(vault_path, ".obsidian/daily-notes.json", prospective=True):
         raise _daily_path_error()

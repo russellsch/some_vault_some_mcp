@@ -5,9 +5,9 @@ from datetime import datetime
 from itertools import chain
 from pathlib import Path
 
-from .. import shared_storage
+from ..vault import storage
 from ..config import ToolOverride
-from ..core.paths import EXCLUDED_DIRS, valid_component
+from ..vault.paths import path_parts
 from ..core.wikilinks import IMAGE_SUFFIXES
 from ..mcp.rules import RULES
 
@@ -53,26 +53,13 @@ class Comparison:
     optimistic: bool = False
 
     def compare(self, left: tuple[str, ...], right: tuple[str, ...]) -> bool | None:
-        return shared_storage.compare_prefix(self.root, left, right)
+        return storage.compare_prefix(self.root, left, right)
 
     def canonical(self, parts: tuple[str, ...]) -> tuple[str, ...]:
         if not parts or self.root is None:
             return parts
-        rel = shared_storage.canonical_relative(self.root, "/".join(parts), prospective=True, allow_hardlinks=True)
+        rel = storage.canonical_relative(self.root, "/".join(parts), prospective=True, allow_hardlinks=True)
         return tuple(rel.split("/"))
-
-
-def path_parts(path: str, *, root: bool = False) -> tuple[str, ...]:
-    if root and path in ("", "/"):
-        return ()
-    if not isinstance(path, str) or not path:
-        raise ValueError("Invalid vault-relative path")
-    parts = tuple(path.split("/"))
-    if any(not valid_component(part) or part.casefold() in EXCLUDED_DIRS
-           or any(ord(c) < 32 or ord(c) == 127 or c in '\\:*' or 0xD800 <= ord(c) <= 0xDFFF for c in part)
-           for part in parts):
-        raise ValueError("Invalid vault-relative path")
-    return parts
 
 
 def _matches(parts: tuple[str, ...], rule: Rule, comparison: Comparison) -> bool | None:
@@ -176,7 +163,7 @@ class Policy:
 
     def _comparisons(self, vault_id: str) -> tuple[Comparison, ...]:
         try:
-            root = shared_storage.physical_root(self.vaults[vault_id].path)
+            root = storage.physical_root(self.vaults[vault_id].path)
         except (OSError, ValueError, KeyError, RuntimeError):
             root = None
         return Comparison(root), Comparison(root, optimistic=True)
@@ -404,10 +391,10 @@ class Policy:
     def _permits_daily(self, identity_id: str, vault_id: str, required: frozenset[str]) -> bool:
         from ..notes.daily import _daily_path, _daily_rule_dates, _shared_daily_settings
 
-        if not shared_storage.verify_root(self, vault_id):
+        if not storage.verify_root(self, vault_id):
             return False
         try:
-            config = _shared_daily_settings(str(shared_storage.physical_root(self.vaults[vault_id].path)))
+            config = _shared_daily_settings(str(storage.physical_root(self.vaults[vault_id].path)))
         except (OSError, ValueError):
             return False
         rules = self._rules(identity_id, vault_id)

@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import stat
 import threading
 from itertools import chain
 from concurrent.futures import ThreadPoolExecutor
@@ -18,69 +17,6 @@ from .ownership import RootLock
 from ..server import IndexGate
 
 log = logging.getLogger(__name__)
-
-
-def logical_path(rel, *, local=False):
-    from ..permissions.policy import path_parts
-    try:
-        if local:
-            from ..core.paths import valid_component
-            if not all(valid_component(part, literal_backslash=True) for part in rel.split("/")):
-                raise ValueError
-        else:
-            path_parts(rel)
-        if len(rel) > 4096:
-            raise ValueError
-    except ValueError:
-        raise ValueError("NOT_FOUND") from None
-    return rel
-
-
-def checked_path(config, rel, *, prospective=False, managed=False, read_alias=False):
-    from ..shared_storage import canonical_relative
-    local = config.shared_vault is None and not config.excluded_tags
-    logical_path(rel, local=local)
-    root = Path(config.vault_path)
-    if config.active.identity is not None and not os.path.samestat(root.stat(), config.active.identity):
-        raise ValueError("VAULT_NOT_AVAILABLE")
-    rel = canonical_relative(root, rel, prospective=prospective, allow_hardlinks=managed,
-                             allow_file_symlink=local and read_alias, literal_backslash=local)
-    path = root / rel
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        if prospective:
-            return path
-        raise
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("NOT_FOUND")
-    if info.st_nlink != 1:
-        from ..shared_mutations import managed_link
-        if not managed or not managed_link(config, rel):
-            raise ValueError("NOT_FOUND")
-    return path
-
-
-def read_bytes(config, rel):
-    path = checked_path(config, rel, managed=True)
-    before = path.lstat()
-    if before.st_size > config.max_source_bytes:
-        raise OSError("Source limit exceeded")
-    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if (not os.path.samestat(before, opened)
-                or (before.st_size, before.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns)):
-            raise OSError("File replaced during read")
-        raw = stream.read(opened.st_size + 1)
-        # Windows path and handle ctime can mean creation and change time
-        # respectively. Compare each with its own earlier sample.
-        def stamp(info):
-            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-        if (len(raw) != opened.st_size or stamp(os.fstat(stream.fileno())) != stamp(opened)
-                or stamp(path.lstat()) != stamp(before)):
-            raise OSError("File changed during read")
-    return raw
 
 
 class Runtime:
@@ -129,7 +65,7 @@ class Runtime:
         return self.config.active.token or None
 
     def _verified(self):
-        from ..shared_storage import verify_root
+        from .storage import verify_root
         peers = [item for (other, _), item in self.reservations.copy().items() if other != self.vault]
         if not verify_root(self.policy, self.vault, reservations=[p for p, _ in peers]):
             return False
@@ -159,7 +95,7 @@ class Runtime:
             return False
 
     def _check(self):
-        from ..shared_storage import physical_root
+        from .storage import physical_root
         if self.policy is None:
             if (not os.path.samestat(self.config.active.identity, os.stat(self.config.vault_path))
                     or self.config.active.lock and not self.config.active.lock.verify()):
@@ -192,8 +128,8 @@ class Runtime:
         return await asyncio.get_running_loop().run_in_executor(self.operations, copy_context().run, function, *args)
 
     def activate(self, *, force=False):
-        from ..shared_storage import physical_root
-        from ..shared_mutations import needs_recovery, recover_shared, outstanding
+        from .storage import physical_root
+        from ..transactions.recovery import needs_recovery, recover_shared, outstanding
         if not self._verified():
             return
         root = physical_root(self.configured)

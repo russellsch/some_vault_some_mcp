@@ -2,14 +2,14 @@
 
 import json
 
-from .. import shared_storage
+from ..vault import storage as vault_storage
 from .inspection import render_rule, rule_report
 from .policy import Policy, resolve_default
 
 
 def print_overview(policy: Policy, human: bool) -> None:
     storage = {
-        key: "available" if shared_storage.verify_root(policy, key) else "unavailable"
+        key: "available" if vault_storage.verify_root(policy, key) else "unavailable"
         for key in sorted(policy.vaults)
     }
     reports = []

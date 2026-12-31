@@ -11,7 +11,7 @@ from some_vault_some_mcp.core import atomic_write, indexer, note_navigation
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.frontmatter import parse_frontmatter
 from some_vault_some_mcp.core.note_source import EditError, read_snapshot
-from some_vault_some_mcp.core.paths import walk_vault
+from some_vault_some_mcp.vault.paths import walk_vault
 from some_vault_some_mcp.core.split_storage import Storage
 from some_vault_some_mcp.discovery import links
 from some_vault_some_mcp.notes import edit
@@ -400,15 +400,16 @@ async def test_self_rewrite_refuses_duplicate_yaml_keys(tmp_path):
     ("réf", "re\u0301f", 0),
 ])
 def test_shared_target_with_different_spellings(alias, actual, inode):
-    note = write._ScannedNote
+    from some_vault_some_mcp.transactions.rewrites import ScannedNote, plan_links
+
     scanned = {
-        "A/old.md": note("/v/A/old.md", b"A", (1, 1, 1, 1)),
-        "A/ref.md": note(f"/v/B/{alias}.md", b"[[old]]", (1, inode, 1, 1)),
-        "B/old.md": note("/v/B/old.md", b"B", (1, 3, 1, 1)),
-        f"B/{actual}.md": note(f"/v/B/{actual}.md", b"[[old]]", (1, inode, 1, 1)),
+        "A/old.md": ScannedNote("/v/A/old.md", b"A", (1, 1, 1, 1)),
+        "A/ref.md": ScannedNote(f"/v/B/{alias}.md", b"[[old]]", (1, inode, 1, 1)),
+        "B/old.md": ScannedNote("/v/B/old.md", b"B", (1, 3, 1, 1)),
+        f"B/{actual}.md": ScannedNote(f"/v/B/{actual}.md", b"[[old]]", (1, inode, 1, 1)),
     }
     with pytest.raises(ValueError, match="shared"):
-        write._plan_links("/v", scanned, "B/old.md", "B/new.md", [], [])
+        plan_links("/v", scanned, "B/old.md", "B/new.md", [], [])
 
 
 async def test_move_refuses_unresolvable_note(tmp_path, monkeypatch):
@@ -449,7 +450,7 @@ async def test_move_checks_directory_spelling_before_projecting_aliases(tmp_path
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX named pipes only")
 def test_move_scan_ignores_nonregular_files(tmp_path):
-    from some_vault_some_mcp.core.paths import walk_vault
+    from some_vault_some_mcp.vault.paths import walk_vault
 
     os.mkfifo(tmp_path / "pipe.md")
     (tmp_path / "folder").mkdir()

@@ -6,7 +6,7 @@ from heapq import merge
 from operator import itemgetter
 
 from some_vault_some_mcp.mcp.responses import json_text, wire_size
-from some_vault_some_mcp.core.paths import resolve_note_path
+from some_vault_some_mcp.vault.paths import resolve_note_path
 from some_vault_some_mcp.core.wikilinks import (
     CanvasIndex,
     ImageIndex,

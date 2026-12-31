@@ -20,7 +20,7 @@ SPLITS = {"plan_note_split", "apply_note_split", "get_note_split_status", "undo_
 
 def _reindex_local(ctx, path):
     from ..core.indexer import has_compatible_index
-    from ..core.paths import AmbiguousNoteError
+    from ..vault.paths import AmbiguousNoteError
     from ..tools.index import vault_reindex
 
     runtime, cfg = ctx.runtime, ctx.config
@@ -79,7 +79,8 @@ async def index_tool(ctx, name, args):
 
 async def transaction(ctx, name, args):
     runtime = ctx.runtime
-    from ..shared_mutations import mutate, outstanding, needs_recovery
+    from ..transactions.handlers import mutate
+    from ..transactions.recovery import outstanding, needs_recovery
     writes = not ctx.single_vault and RULES[name].execution.transaction
     if writes:
         try:

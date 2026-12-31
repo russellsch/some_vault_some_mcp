@@ -15,7 +15,7 @@ import yaml
 from .frontmatter import frontmatter_boundary
 from .note_source import EditError, NoteLimits, read_snapshot, revision, wire_revision
 from ..mcp.responses import fits
-from .paths import EXCLUDED_DIRS, check_blocked_suffixes, ensure_md_extension, is_index_excluded
+from ..vault.paths import EXCLUDED_DIRS, check_blocked_suffixes, ensure_md_extension, is_index_excluded
 from .privacy import classify, hidden
 from .split_references import TRANSACTIONS, hub_target, key, linked, metadata, parse_note, scan
 

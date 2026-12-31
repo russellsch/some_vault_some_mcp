@@ -624,6 +624,30 @@ def recover_note_splits(config, vault=None):
         confined(config, recover)
 
 
+def managed_link(config, rel, *, opened=None):
+    """Verify that a live hard link is paired with the recorded private output."""
+    with suppress(OSError, EditError, ValueError, KeyError, TypeError, IndexError):
+        with Storage(config.vault_path, config.active.identity) as store:
+            live = store.stat(rel)
+            if not live or live.st_nlink != 2 or not store.stat(ROOT):
+                return False
+            if opened is not None and (opened.st_nlink != 2 or not os.path.samestat(opened, live)):
+                return False
+            for split_id in store.entries(ROOT):
+                if not ID.fullmatch(split_id):
+                    continue
+                with suppress(OSError, EditError, ValueError, KeyError, TypeError, IndexError):
+                    tx = Transaction(store, config, split_id).load()
+                    if not ((tx.d.get("owner") or [None])[0] == config.shared_vault and tx.d["state"] == "HUB_COMMITTED" and
+                            not tx.pending_update and rel in tx.paths):
+                        continue
+                    slot = f"o{tx.paths.index(rel)}"
+                    private = store.stat(tx.private(slot))
+                    if private and private.st_nlink == 2 and identity(live) == identity(private) == tx.files[slot]["inode"]:
+                        return True
+    return False
+
+
 def inspect_journals(config, *, owners=None, visible=None):
     result = {}
     warning = False

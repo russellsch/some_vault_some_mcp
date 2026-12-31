@@ -13,7 +13,7 @@ from some_vault_some_mcp import cli
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import embeddings, indexer, watcher
 from some_vault_some_mcp.core.embeddings import MockProvider
-from some_vault_some_mcp.core.paths import configure_excluded_dirs
+from some_vault_some_mcp.vault.paths import configure_excluded_dirs
 from some_vault_some_mcp.server import IndexGate, build_server
 
 

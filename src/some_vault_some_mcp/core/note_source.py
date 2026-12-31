@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..mcp.responses import MAX_RESPONSE, MIN_RESPONSE
 from .frontmatter import MAX_FRONTMATTER_BYTES, frontmatter_boundary
-from .paths import redirected, AmbiguousNoteError, VaultPathError, ensure_md_extension, resolve_note_reference, resolve_vault_path
+from ..vault.paths import redirected, AmbiguousNoteError, VaultPathError, ensure_md_extension, resolve_note_reference, resolve_vault_path
 
 MAX_SOURCE = 8 * 1024 * 1024
 MAX_ARGUMENT_BYTES = 8 * 1024 * 1024

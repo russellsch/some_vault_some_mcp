@@ -700,7 +700,7 @@ async def test_started_undo_scan_failure_is_sticky(vault, monkeypatch):
 
 @pytest.mark.parametrize("exclude_on_restart", [False, True])
 async def test_recovery_isolates_recreated_directories(vault, monkeypatch, exclude_on_restart):
-    from some_vault_some_mcp.core.paths import configure_excluded_dirs
+    from some_vault_some_mcp.vault.paths import configure_excluded_dirs
     from some_vault_some_mcp.core import split_transaction as tx
 
     root, config, _ = vault
@@ -797,7 +797,7 @@ async def test_unsupported_anonymous_files_leave_no_journal(vault, monkeypatch):
 
 
 async def test_existing_journal_survives_index_exclusions(vault):
-    from some_vault_some_mcp.core.paths import configure_excluded_dirs
+    from some_vault_some_mcp.vault.paths import configure_excluded_dirs
 
     root, config, _ = vault
     (root / "notes").mkdir()

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
 import some_vault_some_mcp
-from some_vault_some_mcp.shared_storage import root_topology
+from some_vault_some_mcp.vault.storage import root_topology
 
 required = [
     "test_clients_have_independent_access", "test_mcp_split_restart_ownership_and_move",

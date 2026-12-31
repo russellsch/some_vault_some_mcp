@@ -120,7 +120,7 @@ def _check_excluded(rel: str) -> None:
 def _single_vault_link(root, rel, info):
     if info.st_nlink == 1 or not stat.S_ISREG(info.st_mode):
         return True
-    from ..shared_mutations import managed_link
+    from ..core.split_transaction import managed_link
     from ..config import VaultMcpConfig
     return managed_link(VaultMcpConfig(vault_path=str(root)), rel)
 
@@ -147,7 +147,7 @@ def resolve_vault_path(vault_path: str, relative_path: str, *, allow_file_symlin
         raise VaultPathError("Path traversal detected")
     relative_path = "/".join(part for part in relative_path.split("/") if part not in ("", "."))
 
-    from ..shared_storage import canonical_relative, physical_root
+    from .storage import canonical_relative, physical_root
 
     try:
         vault = physical_root(vault_path)
@@ -156,7 +156,7 @@ def resolve_vault_path(vault_path: str, relative_path: str, *, allow_file_symlin
                                  literal_backslash=True)
     except (ValueError, RuntimeError) as exc:
         raise VaultPathError(str(exc)) from exc
-    from .atomic_write import write_root
+    from ..core.atomic_write import write_root
     config = write_root.get()
     if config is not None and config.shared_vault is None:
         try:
@@ -196,7 +196,7 @@ def walk_vault(vault_path: str) -> list[str]:
     """Return vault-relative paths of all .md files, excluding index-excluded
     folders (see is_index_excluded) and any file whose real path escapes the
     vault (symlink boundary)."""
-    from ..shared_storage import canonical_relative, physical_root
+    from .storage import canonical_relative, physical_root
 
     try:
         root = physical_root(vault_path)
@@ -289,7 +289,7 @@ def resolve_note_reference(vault_path: str, path: str) -> str | None:
         # Keep the alias for snapshot editability. The snapshot reports its resolved target.
         if (Path(vault_path) / candidate).is_symlink():
             return candidate
-        from ..shared_storage import physical_root
+        from .storage import physical_root
         return Path(full_path).relative_to(physical_root(vault_path)).as_posix()
     return resolve_note_path(candidate, walk_vault(vault_path))
 
@@ -299,3 +299,16 @@ def ensure_canvas_extension(path: str) -> str:
     if not path.lower().endswith(".canvas"):
         return path + ".canvas"
     return path
+
+
+def path_parts(path: str, *, root: bool = False) -> tuple[str, ...]:
+    if root and path in ("", "/"):
+        return ()
+    if not isinstance(path, str) or not path:
+        raise ValueError("Invalid vault-relative path")
+    parts = tuple(path.split("/"))
+    if any(not valid_component(part) or part.casefold() in EXCLUDED_DIRS
+           or any(ord(c) < 32 or ord(c) == 127 or c in '\\:*' or 0xD800 <= ord(c) <= 0xDFFF for c in part)
+           for part in parts):
+        raise ValueError("Invalid vault-relative path")
+    return parts

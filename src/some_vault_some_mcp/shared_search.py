@@ -117,7 +117,7 @@ class _Filters:
 
     def inventory(self, ctx, cancelled):
         if getattr(ctx, "unfiltered_local", False):
-            from .core.paths import walk_vault
+            from .vault.paths import walk_vault
             # The local walker also admits safe file aliases and literal POSIX backslashes.
             paths = [path for path in walk_vault(ctx.root) if ctx.listed(path) and self.file(ctx, path)]
             return paths, set(), set()
@@ -308,7 +308,7 @@ def _status(ctx, cancelled, ranked):
 def _prepare(ctx, cancelled, ranked, folder, tags):
     reason = _status(ctx, cancelled, ranked)
     if not reason and folder:
-        from .shared_storage import canonical_relative
+        from .vault.storage import canonical_relative
         try:
             folder = canonical_relative(ctx.config.vault_path, folder, prospective=True,
                                         literal_backslash=getattr(ctx, "unfiltered_local", False))

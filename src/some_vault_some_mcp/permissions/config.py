@@ -6,12 +6,12 @@ from pathlib import Path
 
 import yaml
 
-from .. import shared_storage
+from ..vault import storage
 from ..config import ToolOverride, validate_auto_commit, validate_listing_overrides
-from ..core.paths import valid_component
+from ..vault.paths import path_parts, valid_component
 from ..core.privacy import normalize_tag
 from ..mcp.rules import RULES
-from .policy import ACTIONS, ADMIN_ACTIONS, FEATURES, Identity, Policy, Rule, Vault, path_parts
+from .policy import ACTIONS, ADMIN_ACTIONS, FEATURES, Identity, Policy, Rule, Vault
 
 _ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\Z")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -291,18 +291,18 @@ def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
     if override_file:
         private_files.append(override_file)
     vault_paths = [vault.path for vault in vaults.values()]
-    shared_storage.validate_layout(index_root, vault_paths, private_files)
+    storage.validate_layout(index_root, vault_paths, private_files)
     lock_path = _absolute(os.getenv("VAULT_LOCK_DIR", str(Path.home() / ".local/state/some-vault-mcp/locks")),
                           "VAULT_LOCK_DIR")
     try:
-        shared_storage.validate_layout(index_root, [lock_path])
+        storage.validate_layout(index_root, [lock_path])
     except ValueError:
         raise ValueError("VAULT_LOCK_DIR and index_root must use separate storage paths") from None
     try:
-        shared_storage.validate_layout(lock_path, vault_paths)
+        storage.validate_layout(lock_path, vault_paths)
     except ValueError:
         raise ValueError("VAULT_LOCK_DIR must stay outside all vaults") from None
-    index_root = str(shared_storage.resolved_storage_path(index_root))
+    index_root = str(storage.resolved_storage_path(index_root))
     exclusions = validation.get("excluded_dirs", [
         name.strip().lower() for name in os.getenv("VAULT_EXCLUDED_DIRS", "").split(",") if name.strip()
     ])

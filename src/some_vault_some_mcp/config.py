@@ -75,7 +75,7 @@ class VaultMcpConfig:
 
     def private_index_path(self) -> str:
         from urllib.parse import urlsplit
-        from .shared_storage import validate_layout
+        from .vault.storage import validate_layout
 
         # LanceDB accepts URIs, but generation manifests use local filesystem paths.
         raw = Path(self.db_path)

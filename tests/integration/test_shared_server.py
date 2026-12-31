@@ -455,7 +455,7 @@ async def test_restored_drive_restarts_watcher_and_reconciles(setup):
 async def test_slow_root_verification_does_not_hold_mcp_event_loop(setup, monkeypatch):
     import asyncio
     import threading
-    from some_vault_some_mcp import shared_storage
+    from some_vault_some_mcp.vault import storage as shared_storage
 
     _, _, _, start = setup
     with start() as service:
@@ -570,7 +570,7 @@ async def test_suffix_resolution_stays_stable_after_move(setup):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux bind mount table")
 def test_reconnected_bind_mount_overlap_is_rejected(setup, monkeypatch):
-    from some_vault_some_mcp import shared_storage
+    from some_vault_some_mcp.vault import storage as shared_storage
 
     work, other, _, start = setup
     with start() as service:
@@ -834,13 +834,13 @@ async def test_daily_discovery_on_first_owned_activation(setup):
 
 @pytest.mark.asyncio
 async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monkeypatch):
-    from some_vault_some_mcp import shared_mutations
+    from some_vault_some_mcp.transactions import recovery
 
     work, _, _, start = setup
     (work / "Project.md").write_text("".join(f"# Part {i}\n\nBody.\n\n" for i in range(4)))
     params = dict(path="Project.md", max_bytes=14)
     detached = work.parent / "detached"
-    outstanding = shared_mutations.outstanding
+    outstanding = recovery.outstanding
 
     def disconnect(*args):
         work.rename(detached)
@@ -850,7 +850,7 @@ async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monke
     with start() as service:
         async with Client(build_shared_server(service, "user")) as user:
             plan = await call(user, "plan_note_split", **params)
-            monkeypatch.setattr(shared_mutations, "outstanding", disconnect)
+            monkeypatch.setattr(recovery, "outstanding", disconnect)
             result = await user.call_tool_mcp("apply_note_split", {
                 **params, "plan_id": plan["plan_id"], "expected_revision": plan["revision"]})
             assert result.is_error
@@ -1011,7 +1011,7 @@ async def test_detached_peer_cannot_enter_another_vault(setup):
 
 async def test_unmanaged_links_are_excluded_from_single_vault_reads(setup):
     from some_vault_some_mcp.server import build_server
-    from some_vault_some_mcp.core.paths import walk_vault
+    from some_vault_some_mcp.vault.paths import walk_vault
     work, other, _, _ = setup
     (work / "Alias.md").hardlink_to(other / "A.md")
     assert "Alias.md" not in walk_vault(str(work))
@@ -1047,7 +1047,7 @@ async def test_discovery_rechecks_changed_roots(setup):
 
 
 def test_windows_local_entries_reject_offline_and_redirects():
-    from some_vault_some_mcp.core.paths import local_entry
+    from some_vault_some_mcp.vault.paths import local_entry
 
     assert local_entry(0x400, 0x9000301A)
     assert not local_entry(0x400, 0xA0000003)

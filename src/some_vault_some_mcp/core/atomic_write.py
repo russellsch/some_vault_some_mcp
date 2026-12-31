@@ -116,7 +116,7 @@ def _publish(full_path, raw, *, create=False, verify=None):
                 if not stat.S_ISREG(before.st_mode):
                     raise ValueError("Only regular files can be edited.")
                 if before.st_nlink != 1 and config is not None:
-                    from ..shared_mutations import managed_link
+                    from .split_transaction import managed_link
                     if not managed_link(config, rel):
                         raise ValueError("Only verified files can be edited.")
                 metadata = store.metadata_at(dst, leaf)

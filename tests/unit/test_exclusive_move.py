@@ -14,6 +14,7 @@ from some_vault_some_mcp.core.exclusive_move import (
     exclusive_move,
 )
 from some_vault_some_mcp.tools import write
+from some_vault_some_mcp.transactions import rewrites
 
 
 def test_native_move_works_on_supported_host(tmp_path):
@@ -358,9 +359,11 @@ async def test_move_windows_handle_and_path_timestamps(tmp_path, monkeypatch, ch
             st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns + 100,
         )
 
-    monkeypatch.setattr(write, "os", SimpleNamespace(**{**vars(os), "name": "nt", "fstat": handle_stat}))
+    windows = SimpleNamespace(**{**vars(os), "name": "nt", "fstat": handle_stat})
+    monkeypatch.setattr(write, "os", windows)
+    monkeypatch.setattr(rewrites, "os", windows)
     if changed:
-        plan = write._plan_links
+        plan = write.plan_links
 
         def edit_after_scan(*args):
             rewrites = plan(*args)
@@ -369,7 +372,7 @@ async def test_move_windows_handle_and_path_timestamps(tmp_path, monkeypatch, ch
             os.utime(ref, ns=(stamp, stamp))
             return rewrites
 
-        monkeypatch.setattr(write, "_plan_links", edit_after_scan)
+        monkeypatch.setattr(write, "plan_links", edit_after_scan)
         with pytest.raises(ValueError, match="changed during link scan"):
             await write.move_note(str(tmp_path), "source", "destination")
         assert source.exists() and not (tmp_path / "destination.md").exists()

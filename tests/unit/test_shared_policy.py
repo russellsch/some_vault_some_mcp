@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from some_vault_some_mcp import shared_storage
+from some_vault_some_mcp.vault import storage as shared_storage
 from some_vault_some_mcp.permissions.commands import configure_operator_commands
 from some_vault_some_mcp.permissions.config import load_shared
 
@@ -57,7 +57,7 @@ def configured(settings):
 
 def test_systemd_example_permissions(settings):
     data, path = settings
-    example = Path(shared_storage.__file__).parent / "systemd" / "vaults.example.yaml"
+    example = Path(shared_storage.__file__).parents[1] / "systemd" / "vaults.example.yaml"
     policy_data = yaml.safe_load(example.read_text(encoding="utf-8"))
     policy_data["index_root"] = data["index_root"]
     for name, vault in policy_data["vaults"].items():

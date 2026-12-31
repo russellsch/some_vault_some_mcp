@@ -2,11 +2,11 @@
 import json
 
 from ..core.canvas import find_edge, find_node, parse_canvas
-from ..core.paths import ensure_canvas_extension
+from ..vault.paths import ensure_canvas_extension
 from ..core.text_pages import text_page
 from ..mcp.responses import json_text, wire_size
 from . import mutations
-from ..vault.runtime import logical_path
+from ..vault.storage import logical_path
 
 
 def read_canvas(ctx, name, args, uri):

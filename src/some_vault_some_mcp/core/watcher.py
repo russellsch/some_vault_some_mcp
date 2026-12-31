@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from some_vault_some_mcp.core.indexer import incremental_index
-from some_vault_some_mcp.core.paths import is_index_excluded
+from some_vault_some_mcp.vault.paths import is_index_excluded
 
 logger = logging.getLogger(__name__)
 

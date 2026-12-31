@@ -379,7 +379,7 @@ def test_unsafe_links_and_aliases(worker, repo):
 
 async def test_stable_split_binds_open_descriptor(worker, repo):
     from some_vault_some_mcp.core.note_split import build_plan
-    from some_vault_some_mcp.shared_mutations import managed_link
+    from some_vault_some_mcp.core.split_transaction import managed_link
     from some_vault_some_mcp.tools.split import apply_note_split
 
     config = worker.config

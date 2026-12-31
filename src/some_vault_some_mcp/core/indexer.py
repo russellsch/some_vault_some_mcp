@@ -500,8 +500,8 @@ def _arrow_schema(dimensions: int):
 def _scan_vault_complete(vault_path: str, *, discoverable_only: bool = False,
                          excluded_dirs=None, may_visit=None, may_read=None,
                          check_cancelled=None) -> VaultScan:
-    from some_vault_some_mcp.core.paths import discoverable_note_path, is_index_excluded, _single_vault_link, redirected
-    from ..shared_storage import canonical_relative
+    from some_vault_some_mcp.vault.paths import discoverable_note_path, is_index_excluded, _single_vault_link, redirected
+    from ..vault.storage import canonical_relative
 
     vault = Path(vault_path)
     vault_root = vault.resolve()
@@ -583,7 +583,7 @@ def scan_vault(vault_path: str) -> list[tuple[str, float]]:
 
 
 def _read_note_bytes(vault_path: str, rel_path: str) -> tuple[bytes, float]:
-    from some_vault_some_mcp.core.paths import resolve_vault_path
+    from some_vault_some_mcp.vault.paths import resolve_vault_path
 
     full_path = Path(resolve_vault_path(vault_path, rel_path))
     raw = full_path.read_bytes()
@@ -914,7 +914,7 @@ def _sync_table_to_scan(table, vault_path: str, scan: VaultScan, provider, batch
 
 def _sync_shared_table_to_scan(table, config, scan, provider, batch_size, previous, *,
                                only_files=None, force=False):
-    from ..vault.runtime import read_bytes
+    from ..vault.storage import read_bytes
     from .chunker import chunk_markdown
 
     files = dict(previous.get("files", {}))
@@ -1090,7 +1090,7 @@ def cleanup_inactive_generations(db_path: str) -> None:
 
 
 def get_shared_index_status(config, provider) -> dict:
-    from ..vault.runtime import read_bytes
+    from ..vault.storage import read_bytes
 
     with shared_generation_reader(config.db_path, provider) as (table, _, coverage):
         if table is None:

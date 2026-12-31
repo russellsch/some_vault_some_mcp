@@ -74,7 +74,7 @@ async def test_lookup_continues_with_resolved_path(tmp_path, monkeypatch):
         def fail(*args):
             raise AssertionError("Literal reads should not walk the vault")
 
-        monkeypatch.setattr("some_vault_some_mcp.core.paths.walk_vault", fail)
+        monkeypatch.setattr("some_vault_some_mcp.vault.paths.walk_vault", fail)
         args.update(path=page["resolved_path"], cursor=page["next_cursor"])
         result = await client.call_tool("find_in_note", args)
         assert json.loads(result.content[0].text)["matches"]

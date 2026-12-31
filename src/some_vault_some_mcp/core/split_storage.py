@@ -16,7 +16,7 @@ from pathlib import Path
 from .atomic_write import mark_mutation
 from .exclusive_move import exclusive_move_at
 from .note_source import EditError
-from .paths import local_entry, valid_component
+from ..vault.paths import local_entry, valid_component
 
 ROOT = ".vault-mcp-transactions"
 

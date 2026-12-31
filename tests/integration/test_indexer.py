@@ -91,7 +91,7 @@ def test_vector_dimensions(tmp_path):
 
 def test_excluded_dirs_not_indexed(tmp_path):
     import shutil
-    from some_vault_some_mcp.core.paths import configure_excluded_dirs
+    from some_vault_some_mcp.vault.paths import configure_excluded_dirs
     vault = tmp_path / "vault"
     shutil.copytree(str(FIXTURES), str(vault))
     (vault / ".claude" / "worktrees" / "w").mkdir(parents=True)

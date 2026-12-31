@@ -6,10 +6,10 @@ from pathlib import Path
 from ..canvas.handlers import write_canvas
 from ..core.atomic_write import write_guard, write_root
 from ..core.note_source import EditError
-from ..core.paths import check_blocked_suffixes, ensure_canvas_extension, ensure_md_extension
+from .paths import check_blocked_suffixes, ensure_canvas_extension, ensure_md_extension
 from ..mcp.responses import json_text, wire_size
 from ..notes.handlers import daily_create_args, write_note
-from .runtime import logical_path
+from .storage import logical_path
 
 
 async def write_file(ctx, name, args, *, retry_from=None):
@@ -70,7 +70,7 @@ async def write_file(ctx, name, args, *, retry_from=None):
     token = write_guard.set(check)
     try:
         if deleting:
-            from ..shared_mutations import delete_shared
+            from ..transactions.handlers import delete_shared
             await delete_shared(ctx, rel, (original, before), permanent)
             return result
         if is_canvas:

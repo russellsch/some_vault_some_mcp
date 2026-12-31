@@ -4,13 +4,14 @@ import json
 import os
 import sys
 
-from .. import shared_storage
+from ..vault import storage
 from ..config import VaultMcpConfig, note_limits
 from ..core.note_source import EditError
 from . import inspection
 from .config import OverrideError, _mapping, _read_yaml, _strings, load_shared
-from .policy import ACTIONS, path_parts
-from ..vault.runtime import checked_path, logical_path
+from ..vault.paths import path_parts
+from .policy import ACTIONS
+from ..vault.storage import checked_path, logical_path
 
 
 def _suite(filename, policy):
@@ -50,13 +51,13 @@ def _suite(filename, policy):
 def _decision(policy, identity, vault, path, limit, *, explain=False):
     try:
         configured = policy.vaults[vault].path
-        root = shared_storage.physical_root(configured)
+        root = storage.physical_root(configured)
         claim = root.lstat()
-        if not shared_storage.verify_root(policy, vault, expected=claim):
+        if not storage.verify_root(policy, vault, expected=claim):
             return {}, "Storage unavailable"
 
         def unchanged():
-            return shared_storage.physical_root(configured) == root and os.path.samestat(claim, root.lstat())
+            return storage.physical_root(configured) == root and os.path.samestat(claim, root.lstat())
 
         eligible = policy.inspect_eligibility(identity, vault, root=root)
         if eligible is None:

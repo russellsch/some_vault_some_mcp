@@ -9,8 +9,8 @@ from pathlib import Path
 
 from ..core.note_source import EditError, NoteLimits
 from ..mcp.responses import json_text, wire_size
-from ..core.paths import ensure_md_extension, is_index_excluded, resolve_note_path
-from .runtime import checked_path, logical_path, read_bytes
+from .paths import ensure_md_extension, is_index_excluded, resolve_note_path
+from .storage import checked_path, logical_path, read_bytes
 
 
 def can_edit_path(ctx, path: str) -> bool:

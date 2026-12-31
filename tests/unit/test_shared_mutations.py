@@ -12,11 +12,12 @@ from some_vault_some_mcp.core.note_source import EditError
 from some_vault_some_mcp.mcp.responses import fits
 from some_vault_some_mcp.vault.ownership import RootLock
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
-from some_vault_some_mcp.shared_mutations import (
-    _start_move, delete_shared, managed_link, mutate, needs_recovery, outstanding, recover_shared,
-)
+from some_vault_some_mcp.core.split_transaction import managed_link
+from some_vault_some_mcp.transactions.handlers import delete_shared, mutate
+from some_vault_some_mcp.transactions.move import start_move
+from some_vault_some_mcp.transactions.recovery import needs_recovery, outstanding, recover_shared
 from some_vault_some_mcp.tools.split import durable_call
-from some_vault_some_mcp.vault.runtime import checked_path, logical_path
+from some_vault_some_mcp.vault.storage import checked_path, logical_path
 from some_vault_some_mcp.tools.write import move_note
 
 
@@ -290,7 +291,7 @@ async def test_move_preserves_case_temporary_when_referrer_diverged(view, monkey
 
     with monkeypatch.context() as patch, pytest.raises(Crash):
         patch.setattr(Storage, "move", crash_after_temporary)
-        await durable_call(view.config, _start_move, "A.md", "a.md", True, True, view.vault)
+        await durable_call(view.config, start_move, "A.md", "a.md", True, True, view.vault)
     ref.write_bytes(b"external change")
     with pytest.raises(EditError):
         recover_shared(view.config, view.state_dir)

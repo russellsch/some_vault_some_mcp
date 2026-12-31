@@ -5,11 +5,11 @@ from ..core.frontmatter import parse_frontmatter
 from ..core.note_navigation import find_in_note
 from .pages import page, parse_cursor
 from ..core.note_source import EditError, revision, verify_revision
-from ..core.paths import ensure_md_extension
+from ..vault.paths import ensure_md_extension
 from ..mcp.responses import wire_size
 from . import daily, edit
 from ..tools import write
-from ..vault.runtime import logical_path
+from ..vault.storage import logical_path
 from ..vault.view import can_edit_path
 
 READERS = {"get_note": "note", "get_note_outline": "outline", "get_note_section": "section",
@@ -17,7 +17,7 @@ READERS = {"get_note": "note", "get_note_outline": "outline", "get_note_section"
 
 
 def daily_target(ctx, date=None, clock=None):
-    from ..permissions.policy import path_parts
+    from ..vault.paths import path_parts
 
     captured = daily.datetime.strptime(clock, "%Y%m%d%H%M%S") if clock else (
         daily.parse_date_str(date) if date else daily.datetime.now())

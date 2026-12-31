@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from some_vault_some_mcp import shared_storage
+from some_vault_some_mcp.vault import storage as shared_storage
 from some_vault_some_mcp.permissions.commands import configure_operator_commands
 
 

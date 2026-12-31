@@ -5,7 +5,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from some_vault_some_mcp.core.note_source import EditError, read_snapshot
-from some_vault_some_mcp.core.paths import walk_vault
+from some_vault_some_mcp.vault.paths import walk_vault
 from some_vault_some_mcp.core.filters import escape_like, like_token
 
 logger = logging.getLogger(__name__)

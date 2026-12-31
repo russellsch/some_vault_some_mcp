@@ -20,7 +20,7 @@ from ..core.note_source import EditError
 from .responses import FORMAT, json_text, response_overhead, wire_size
 from .arguments import NoteArguments, _bound_sdk, _OptionalText
 from .catalog import tool_catalog
-from ..core.paths import AmbiguousNoteError
+from ..vault.paths import AmbiguousNoteError
 from ..images.handlers import ImageResult
 from .rules import RULES
 from .dispatch import HANDLERS, execute

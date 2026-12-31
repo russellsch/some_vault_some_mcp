@@ -78,7 +78,7 @@ def serve(args) -> None:
     if not config.vault_path or not os.path.isdir(config.vault_path):
         raise SystemExit("Set VAULT_PATH to an existing vault directory.")
     try:
-        from .shared_storage import physical_root, validate_layout, root_topology
+        from .vault.storage import physical_root, validate_layout, root_topology
         root = physical_root(config.vault_path)
         root_topology(root)
         if not args.navigation_only:
@@ -139,7 +139,7 @@ def _serve_single_vault(args, config) -> None:
     from some_vault_some_mcp.core.watcher import start_watcher
     from some_vault_some_mcp.server import build_server
 
-    from .core.paths import configure_excluded_dirs
+    from .vault.paths import configure_excluded_dirs
     configure_excluded_dirs(config.excluded_dirs)
     logger.info(f"Vault path: {config.vault_path}")
     if getattr(args, "navigation_only", False):
