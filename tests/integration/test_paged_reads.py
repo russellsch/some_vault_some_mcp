@@ -39,6 +39,22 @@ async def call(client, name, budget=12288, *, error=None, **kwargs):
     return data
 
 
+async def test_created_note_lookup_and_resource(tmp_path):
+    async with Client(server(tmp_path)) as client:
+        for path, body, refs in (
+            ("todo.md", "Things.", ("todo.md", "todo")),
+            ("projects/alpha/deep-note.md", "Nested.", ("projects/alpha/deep-note", "deep-note")),
+        ):
+            await client.call_tool("create_note", {"path": path, "content": body})
+            for ref in refs:
+                note = await call(client, "get_note", path=ref)
+                assert note["resolved_path"] == path and note["content"] == body
+            resource, = await client.read_resource("obsidian://note/" + quote(path, safe=""))
+            assert resource.text == body
+        await call(client, "get_note", path="phantom", error="NOT_FOUND")
+        await call(client, "get_note", path="../secret", error="INVALID_PATH")
+
+
 @pytest.mark.parametrize("strict", [True, False])
 @pytest.mark.parametrize("mode", ["legacy", "auto"])
 async def test_strict_errors_renames_and_literal_json(tmp_path, monkeypatch, strict, mode):
@@ -253,9 +269,13 @@ async def test_nullable_inputs_and_single_vault_tags_resource(tmp_path):
         notes = await call(client, "list_files", status=None)
         assert notes["files"][0]["path"] == "a.md"
         await call(client, "get_note", path="a", cursor=None, error="INVALID_ARGUMENT")
+        await call(client, "create_note", path="b", content="#example #Example #alpha",
+                   frontmatter='{"tags":["Example"]}')
         tags = await call(client, "get_tags")
         resource, = await client.read_resource("obsidian://tags")
-        assert json.loads(resource.text) == tags["tags"] == [{"tag": "example", "count": 1}]
+        assert json.loads(resource.text) == tags["tags"] == [
+            {"tag": "example", "count": 2}, {"tag": "alpha", "count": 1}]
+        assert (await call(client, "get_tags", sort_by="name"))["tags"] == tags["tags"][::-1]
 
 
 async def test_single_vault_file_alias_read_only(tmp_path):

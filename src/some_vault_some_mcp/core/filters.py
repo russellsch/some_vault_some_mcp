@@ -48,11 +48,6 @@ def store_tokens(vals) -> str:
     return "," + ",".join(items) + "," if items else ""
 
 
-def split_tokens(stored: str) -> list[str]:
-    """Inverse of :func:`store_tokens` — strip the sentinel commas and empties."""
-    return [t for t in stored.strip(",").split(",") if t] if stored else []
-
-
 def like_token(col: str, val: str) -> str:
     """Whole-token LIKE condition for a sentinel-wrapped column (tags/projects)."""
     return f"{col} LIKE '%,{escape_like(val.strip().lower())},%'"

@@ -16,12 +16,10 @@ required = [
     "test_both_transports_isolate_sessions_and_dispatch", "test_native_crash_recovery",
     "test_native_process_ownership", "test_native_split_crash_transitions",
     "test_native_unbound_journal_preserved",
+    "test_shared_privacy_overrides_path_permissions_and_blind_append",
+    "test_single_vault_privacy_preserves_split_ownership_and_hidden_maintenance",
+    "test_restart_uses_recorded_renderer_after_handoff",
 ]
-
-if Path("tests/integration/test_tag_server.py").is_file():
-    required.extend(["test_shared_privacy_overrides_path_permissions_and_blind_append",
-                     "test_single_vault_privacy_preserves_split_ownership_and_hidden_maintenance",
-                     "test_restart_uses_recorded_renderer_after_handoff"])
 
 with TemporaryDirectory() as folder:
     path = Path(folder).resolve()

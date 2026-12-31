@@ -192,7 +192,10 @@ def resolve_internal(vault_path: str, relative_path: str) -> str:
     return str(candidate)
 
 
-def _walk_files(vault_path: str, suffix: str, *, allow_file_symlink: bool = True) -> list[str]:
+def walk_vault(vault_path: str) -> list[str]:
+    """Return vault-relative paths of all .md files, excluding index-excluded
+    folders (see is_index_excluded) and any file whose real path escapes the
+    vault (symlink boundary)."""
     from ..shared_storage import canonical_relative, physical_root
 
     try:
@@ -214,27 +217,20 @@ def _walk_files(vault_path: str, suffix: str, *, allow_file_symlink: bool = True
             allowed.append(name)
         dirs[:] = allowed
         for name in files:
-            if not name.lower().endswith(suffix):
+            if not name.lower().endswith(".md"):
                 continue
             rel = (folder / name).as_posix()
             if is_index_excluded(rel):
                 continue
             try:
                 actual = canonical_relative(root, rel, allow_hardlinks=True,
-                                            allow_file_symlink=allow_file_symlink,
+                                            allow_file_symlink=True,
                                             literal_backslash=True)
                 if (root / actual).is_file() and _single_vault_link(root, actual, (root / actual).stat()):
                     results.append(rel)
             except (OSError, ValueError):
                 continue
     return sorted(results)
-
-
-def walk_vault(vault_path: str) -> list[str]:
-    """Return vault-relative paths of all .md files, excluding index-excluded
-    folders (see is_index_excluded) and any file whose real path escapes the
-    vault (symlink boundary)."""
-    return _walk_files(vault_path, ".md")
 
 
 def check_blocked_suffixes(path: str, blocked: list[str], message: str = "") -> None:
@@ -303,10 +299,3 @@ def ensure_canvas_extension(path: str) -> str:
     if not path.lower().endswith(".canvas"):
         return path + ".canvas"
     return path
-
-
-def walk_canvas(vault_path: str) -> list[str]:
-    """Return vault-relative paths of all .canvas files, excluding
-    index-excluded folders (see is_index_excluded) and symlinked .canvas files
-    (matching MCP list_canvases)."""
-    return _walk_files(vault_path, ".canvas", allow_file_symlink=False)

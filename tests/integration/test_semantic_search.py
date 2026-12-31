@@ -4,13 +4,14 @@ Uses FastEmbedProvider (nomic-embed-text-v1.5-Q) to validate the full pipeline:
 chunking, embedding, LanceDB storage, vector search.
 """
 
-from pathlib import Path
-
 import pytest
+from fastmcp import Client
 
+from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core.embeddings import FastEmbedProvider
-from some_vault_some_mcp.core.indexer import full_index, _get_db
-from some_vault_some_mcp.tools.search import semantic_search
+from some_vault_some_mcp.core.indexer import full_index
+from some_vault_some_mcp.server import build_server
+from tests.integration.test_search_navigation import _search
 
 
 @pytest.fixture(scope="session")
@@ -47,39 +48,19 @@ THEME_DOCS = {
 }
 
 
-@pytest.fixture()
-def themed_vault(tmp_path, fastembed_provider):
+@pytest.mark.parametrize("query,title", [
+    ("list comprehension decorator", "Python Programming"),
+    ("how to make pasta sauce", "Italian Cooking"),
+    ("chord progressions and scales", "Music Theory"),
+    ("growing tomatoes in pots", "Container Gardening"),
+])
+async def test_semantic_search_finds_top_document(tmp_path, fastembed_provider, query, title):
     vault = tmp_path / "vault"
     vault.mkdir()
     for name, content in THEME_DOCS.items():
         (vault / name).write_text(content, encoding="utf-8")
-
-    db_path = str(tmp_path / "vault.lance")
-    full_index(str(vault), db_path, fastembed_provider)
-    return db_path, str(vault)
-
-
-def _top_title(results):
-    if not results:
-        return None
-    return results[0].title
-
-
-def test_python_query_finds_python_doc(themed_vault, fastembed_provider):
-    results = semantic_search("list comprehension decorator", themed_vault[0], fastembed_provider, top_k=4, vault_path=themed_vault[1])
-    assert _top_title(results) == "Python Programming"
-
-
-def test_cooking_query_finds_cooking_doc(themed_vault, fastembed_provider):
-    results = semantic_search("how to make pasta sauce", themed_vault[0], fastembed_provider, top_k=4, vault_path=themed_vault[1])
-    assert _top_title(results) == "Italian Cooking"
-
-
-def test_music_query_finds_music_doc(themed_vault, fastembed_provider):
-    results = semantic_search("chord progressions and scales", themed_vault[0], fastembed_provider, top_k=4, vault_path=themed_vault[1])
-    assert _top_title(results) == "Music Theory"
-
-
-def test_gardening_query_finds_gardening_doc(themed_vault, fastembed_provider):
-    results = semantic_search("growing tomatoes in pots", themed_vault[0], fastembed_provider, top_k=4, vault_path=themed_vault[1])
-    assert _top_title(results) == "Container Gardening"
+    config = VaultMcpConfig(vault_path=str(vault), db_path=str(tmp_path / "vault.lance"))
+    full_index(config.vault_path, config.db_path, fastembed_provider)
+    async with Client(build_server(config, fastembed_provider)) as client:
+        data = await _search(client, "semantic", query, top_k=4)
+        assert data["hits"][0]["title"] == title

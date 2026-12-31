@@ -367,11 +367,3 @@ def jump_for(snapshot: Snapshot, path: str, start: int, end: int, first_end: int
     except EditError:
         return None
     return start, opened["revision"]
-
-
-def can_open_page(snapshot: Snapshot, start_byte: int) -> bool:
-    try:
-        page(snapshot, start_byte=start_byte, expected_revision=snapshot.revision)
-    except EditError:
-        return False
-    return True

@@ -1,6 +1,5 @@
-"""Canvas tools: list, read, create, add/update/remove nodes, add/update/remove edges."""
+"""Create canvases and modify their nodes and edges."""
 
-import logging
 import os
 from pathlib import Path
 
@@ -21,35 +20,9 @@ from some_vault_some_mcp.core.paths import (
     ensure_canvas_extension,
     resolve_note_path,
     resolve_vault_path,
-    walk_canvas,
     walk_vault,
 )
 from some_vault_some_mcp.models import CanvasData, CanvasEdge, CanvasNode
-
-logger = logging.getLogger(__name__)
-
-
-def list_canvases(vault_path: str, folder: str | None = None) -> list[str]:
-    paths = walk_canvas(vault_path)
-    if folder:
-        prefix = folder.rstrip("/") + "/"
-        paths = [p for p in paths if p.startswith(prefix) or p == folder]
-    return paths
-
-
-def read_canvas(vault_path: str, path: str) -> CanvasData | None:
-    resolved_path = ensure_canvas_extension(path)
-    try:
-        full_path = resolve_vault_path(vault_path, resolved_path)
-    except VaultPathError:
-        return None
-
-    p = Path(full_path)
-    if not p.exists():
-        return None
-
-    raw = p.read_text(encoding="utf-8", errors="replace")
-    return parse_canvas(raw)
 
 
 async def create_canvas(

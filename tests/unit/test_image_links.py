@@ -1,4 +1,4 @@
-from some_vault_some_mcp.tools.links import find_broken_links, get_outlinks
+from some_vault_some_mcp.tools.links import iter_broken_links, get_outlinks
 
 
 def test_image_links_resolve_only_discoverable_paths_and_keep_existing_links():
@@ -33,7 +33,7 @@ def test_image_links_resolve_only_discoverable_paths_and_keep_existing_links():
     assert out["embeds"][1]["display_text"] == "600x400"
     assert out["broken"][0]["candidates"] == ["assets/overview.png", "other/overview.png"]
     assert "candidates" not in out["broken"][1]
-    assert find_broken_links(vault, **options) == [
+    assert list(iter_broken_links(vault, **options)) == [
         {
             "source_path": source,
             "target_link": "overview.png",
@@ -63,11 +63,11 @@ def test_image_references_ignore_code_external_urls_and_paths_outside_the_vault(
 
 ![Outside](../elsewhere.png)
 """})
-    assert find_broken_links(vault, images=["elsewhere.png"]) == [
+    assert list(iter_broken_links(vault, images=["elsewhere.png"])) == [
         {"source_path": source, "target_link": "missing.jpeg", "line": 12},
         {"source_path": source, "target_link": "../elsewhere.png", "line": 16},
     ]
-    assert not find_broken_links(vault)
+    assert not list(iter_broken_links(vault))
 
 
 def test_bom_fence_and_mixed_same_line_order():
@@ -80,7 +80,7 @@ def test_bom_fence_and_mixed_same_line_order():
 """})
     out = get_outlinks(vault, source, images=[])
     assert [entry["target"] for entry in out["embeds"]] == ["first.png", "second.png", "third.png"]
-    assert [entry["line"] for entry in find_broken_links(vault, images=[])] == [5, 5, 5]
+    assert [entry["line"] for entry in iter_broken_links(vault, images=[])] == [5, 5, 5]
 
 
 def test_ambiguous_candidates_are_capped_and_rooted_missing_target_stays_unresolved():
@@ -93,7 +93,7 @@ def test_ambiguous_candidates_are_capped_and_rooted_missing_target_stays_unresol
     assert candidate_info["candidates_truncated"]
     assert out["embeds"][0]["resolved_path"] is None
     assert "candidates" not in out["embeds"][0]
-    assert find_broken_links(vault, images=paths)[0]["candidates"] == paths[:16]
+    assert next(iter_broken_links(vault, images=paths))["candidates"] == paths[:16]
 
 
 def test_rooted_nested_embed_never_resolves_to_a_different_visible_file():
@@ -101,4 +101,4 @@ def test_rooted_nested_embed_never_resolves_to_a_different_visible_file():
     vault = ([source], {source: "![[/private/photo.png]]"})
     visible = ["elsewhere/private/photo.png", "private/Photo.png"]
     assert get_outlinks(vault, source, images=visible)["embeds"][0]["resolved_path"] is None
-    assert find_broken_links(vault, images=visible)[0]["target_link"] == "/private/photo.png"
+    assert next(iter_broken_links(vault, images=visible))["target_link"] == "/private/photo.png"

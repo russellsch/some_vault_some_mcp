@@ -58,6 +58,16 @@ async def _open(client, loc):
     return page["content"].encode()
 
 
+async def test_exact_search_folder_no_prefix_collision(settings):
+    vault, config = settings
+    for folder in ("notes", "notes-archive"):
+        (vault / folder).mkdir()
+        (vault / folder / "a.md").write_text("hello world", encoding="utf-8")
+    async with Client(build_server(config, None)) as client:
+        data = await _search(client, "exact", "hello", folder="notes")
+        assert [hit["path"] for hit in data["hits"]] == ["notes/a.md"]
+
+
 async def test_exact_unicode_caps_and_long_line(settings):
     vault, config = settings
     config.max_read_response_bytes = 1024
@@ -338,24 +348,25 @@ async def test_small_budget_prioritizes_hit_and_omits_unusable_line_locator(sett
 
 
 async def test_ranked_search_warns_when_stale_candidates_hide_live_results(settings):
-    from some_vault_some_mcp.tools.search import semantic_search
-
     vault, config = settings
-    config.max_read_response_bytes = 512
     provider = MockProvider()
     for i in range(5):
         (vault / f"note{i}.md").write_text("needle")
     indexer.full_index(str(vault), config.db_path, provider)
-    ranked = semantic_search("needle", config.db_path, provider, 5, vault_path=str(vault))
-    for row in ranked[:4]:
-        (vault / row.file_path).unlink()
+    async with Client(build_server(config, provider)) as client:
+        initial = await _search(client, "semantic", top_k=5)
+        ranked = [hit["path"] for hit in initial["hits"]]
+        assert ranked == [f"note{i}.md" for i in range(5)]
+    for path in ranked[:4]:
+        (vault / path).unlink()
+    config.max_read_response_bytes = 512
     async with Client(build_server(config, provider)) as client:
         for mode in ("semantic", "hybrid"):
             data = await _search(client, mode, top_k=1, budget=512)
             assert data["partial"]
-            assert all(row.file_path not in str(data) for row in ranked[:4])
+            assert all(path not in str(data) for path in ranked[:4])
             data = await _search(client, mode, top_k=2, budget=512)
-            assert data["hits"][0]["path"] == ranked[-1].file_path
+            assert data["hits"][0]["path"] == ranked[-1]
 
 
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])

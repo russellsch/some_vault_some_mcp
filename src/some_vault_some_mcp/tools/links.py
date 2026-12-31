@@ -1,19 +1,16 @@
 """Link/graph tools: backlinks, outlinks, orphans, broken links, graph neighbors."""
 
-import logging
 from collections import deque
 from collections.abc import Sequence
 from heapq import merge
-from itertools import islice
 from operator import itemgetter
-from pathlib import Path
 
-from some_vault_some_mcp.core.frontmatter import extract_aliases
 from some_vault_some_mcp.core.note_source import json_text, wire_size
-from some_vault_some_mcp.core.paths import resolve_note_path, walk_canvas
+from some_vault_some_mcp.core.paths import resolve_note_path
 from some_vault_some_mcp.core.wikilinks import (
     CanvasIndex,
     ImageIndex,
+    build_alias_map,
     build_canvas_index,
     extract_wikilinks,
     image_target,
@@ -22,26 +19,9 @@ from some_vault_some_mcp.core.wikilinks import (
     resolve_wikilink,
 )
 
-logger = logging.getLogger(__name__)
 _MAX_IMAGE_CANDIDATES = 16
-
-
-def _load_vault(vault_path: str) -> tuple[list[str], dict[str, str]]:
-    """Load all notes and their content (mtime-cached — see core.vault_cache)."""
-    if isinstance(vault_path, tuple):
-        return vault_path  # prefiltered (discoverable paths, readable contents)
-    from some_vault_some_mcp.core.vault_cache import read_all
-    return read_all(vault_path)
-
-
-def _build_alias_map(all_notes: list[str], contents: dict[str, str]) -> dict[str, str]:
-    """Build {alias_lower: note_path}."""
-    amap: dict[str, str] = {}
-    for rel in all_notes:
-        content = contents.get(rel, "")
-        for alias in extract_aliases(content):
-            amap[alias.lower()] = rel
-    return amap
+# Discoverable Markdown paths and the subset whose contents the caller can read.
+_GraphInput = tuple[list[str], dict[str, str]]
 
 
 def _located_links(content: str):
@@ -56,10 +36,10 @@ def _located_links(content: str):
         yield (line, offset - line_start), link
 
 
-def get_backlinks(vault_path: str, path: str) -> list[dict]:
+def get_backlinks(graph: _GraphInput, path: str) -> list[dict]:
     """Return list of {source, line, context} for notes linking to path."""
-    all_notes, contents = _load_vault(vault_path)
-    alias_map = _build_alias_map(all_notes, contents)
+    all_notes, contents = graph
+    alias_map = build_alias_map(all_notes, contents)
     target = resolve_note_path(path, all_notes)
     if target is None:
         return []
@@ -85,8 +65,8 @@ def _is_canvas_target(target_base: str) -> bool:
     return target_base.split("^", 1)[0].strip().lower().endswith(".canvas")
 
 
-def _canvas_loader(vault_path, all_notes: Sequence[str], canvases: Sequence[str] | None):
-    if canvases is None and isinstance(vault_path, tuple):
+def _canvas_loader(all_notes: Sequence[str], canvases: Sequence[str] | None):
+    if canvases is None:
         return lambda _target_base: None
     index: CanvasIndex | None = None
 
@@ -95,8 +75,7 @@ def _canvas_loader(vault_path, all_notes: Sequence[str], canvases: Sequence[str]
         if not _is_canvas_target(target_base):
             return None
         if index is None:
-            raw = canvases if canvases is not None else walk_canvas(vault_path)
-            index = build_canvas_index(raw, all_notes)
+            index = build_canvas_index(canvases, all_notes)
         return index
 
     return get
@@ -132,7 +111,7 @@ def _outbound_links(content, note, all_notes, alias_map, canvas_for, image_index
 
 
 def get_outlinks(
-    vault_path: str,
+    graph: _GraphInput,
     path: str,
     *,
     canvases: Sequence[str] | None = None,
@@ -140,15 +119,15 @@ def get_outlinks(
     budget: int | None = None,
 ) -> dict:
     """Return outgoing links; optional image paths must already be discoverable."""
-    all_notes, contents = _load_vault(vault_path)
-    alias_map = _build_alias_map(all_notes, contents)
+    all_notes, contents = graph
+    alias_map = build_alias_map(all_notes, contents)
 
     target = resolve_note_path(path, all_notes)
     if target is None:
         raise FileNotFoundError(f"Note not found: {path}")
 
     content = contents.get(target, "")
-    canvas_for = _canvas_loader(vault_path, all_notes, canvases)
+    canvas_for = _canvas_loader(all_notes, canvases)
     image_index = ImageIndex(images) if images is not None else None
 
     result = {"valid": [], "broken": [], "embeds": []}
@@ -178,13 +157,13 @@ def get_outlinks(
 
 
 def find_orphans(
-    vault_path: str,
+    graph: _GraphInput,
     include_outlinks_check: bool = True,
     max_results: int = 200,
 ) -> dict:
     """Find notes with no connections."""
-    all_notes, contents = _load_vault(vault_path)
-    alias_map = _build_alias_map(all_notes, contents)
+    all_notes, contents = graph
+    alias_map = build_alias_map(all_notes, contents)
 
     outlinks_map: dict[str, set[str]] = {n: set() for n in all_notes}
     backlinks_map: dict[str, set[str]] = {n: set() for n in all_notes}
@@ -234,36 +213,21 @@ def find_orphans(
     }
 
 
-def find_broken_links(
-    vault_path: str,
-    folder: str | None = None,
-    max_results: int = 200,
-    *,
-    canvases: Sequence[str] | None = None,
-    images: Sequence[str] | None = None,
-) -> list[dict]:
-    """Find unresolved wikilinks and links to supported local images."""
-    return list(islice(
-        iter_broken_links(vault_path, folder, canvases=canvases, images=images),
-        max(0, max_results),
-    ))
-
-
 def iter_broken_links(
-    vault_path: str,
+    graph: _GraphInput,
     folder: str | None = None,
     *,
     canvases: Sequence[str] | None = None,
     images: Sequence[str] | None = None,
 ):
-    all_notes, contents = _load_vault(vault_path)
-    alias_map = _build_alias_map(all_notes, contents)
+    all_notes, contents = graph
+    alias_map = build_alias_map(all_notes, contents)
 
     scan_notes = all_notes
     if folder:
         scan_notes = [n for n in all_notes if n.startswith(folder.rstrip("/") + "/") or n == folder]
 
-    canvas_for = _canvas_loader(vault_path, all_notes, canvases)
+    canvas_for = _canvas_loader(all_notes, canvases)
     image_index = ImageIndex(images) if images is not None else None
     for note in scan_notes:
         content = contents.get(note, "")
@@ -276,14 +240,14 @@ def iter_broken_links(
 
 
 def get_graph_neighbors(
-    vault_path: str,
+    graph: _GraphInput,
     path: str,
     depth: int = 1,
     direction: str = "both",
 ) -> list[dict]:
     """BFS traversal of the wikilink graph from a starting note."""
-    all_notes, contents = _load_vault(vault_path)
-    alias_map = _build_alias_map(all_notes, contents)
+    all_notes, contents = graph
+    alias_map = build_alias_map(all_notes, contents)
 
     start = resolve_note_path(path, all_notes)
     if start is None:

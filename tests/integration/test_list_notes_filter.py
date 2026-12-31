@@ -1,4 +1,4 @@
-"""Exercise legacy list_notes and client list_files with live and indexed filters."""
+"""Exercise list_files with live and indexed filters."""
 
 from contextlib import ExitStack
 from pathlib import Path
@@ -11,73 +11,25 @@ from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.indexer import full_index
 from some_vault_some_mcp.server import IndexGate, build_server
 from some_vault_some_mcp.shared_server import build_shared_server
-from some_vault_some_mcp.tools.read import list_notes
 from tests.integration.test_file_discovery import listing
 from tests.integration.test_shared_server import setup
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "vault"
 
 
-@pytest.fixture()
-def indexed_vault(tmp_path):
-    """Index the fixture vault and return (vault_path, db_path)."""
-    db_path = str(tmp_path / "vault.lance")
-    provider = MockProvider()
-    full_index(str(FIXTURES), db_path, provider)
-    return str(FIXTURES), db_path
+async def test_indexed_fixture_filters(tmp_path):
+    config = VaultMcpConfig(vault_path=str(FIXTURES), db_path=str(tmp_path / "db.lance"))
+    full_index(config.vault_path, config.db_path, MockProvider())
+    async with Client(build_server(config, None)) as client:
+        await check_pages(client, ["linked-note.md", "simple.md"], tags=["reference"])
+        await check_pages(client, ["projects/alpha/deep-note.md", "simple.md"], projects=["testproject"])
+        await check_pages(client, ["projects/alpha/deep-note.md"], status="draft")
+        await check_pages(client, ["simple.md"], area="Testing")
+        await check_pages(client, [], tags=["nonexistent-tag-xyz"])
 
 
-def test_list_notes_filter_by_tag(indexed_vault):
-    """Filter by tags=['reference'] returns only notes tagged 'reference'."""
-    vault_path, db_path = indexed_vault
-    results, total = list_notes(vault_path, db_path=db_path, tags=["reference"])
-    assert total > 0, "Expected at least one note with tag 'reference'"
-    paths = [r.file_path for r in results]
-    # simple.md and linked-note.md both have tags: [reference]
-    assert "simple.md" in paths
-    assert "linked-note.md" in paths
-
-
-def test_list_notes_filter_by_project(indexed_vault):
-    """Filter by projects=['testproject'] returns matching notes."""
-    vault_path, db_path = indexed_vault
-    results, total = list_notes(vault_path, db_path=db_path, projects=["testproject"])
-    assert total > 0
-    paths = [r.file_path for r in results]
-    # simple.md and projects/alpha/deep-note.md have projects: [testproject]
-    assert "simple.md" in paths
-
-
-def test_list_notes_filter_by_status(indexed_vault):
-    """Filter by status='draft' returns notes with that status."""
-    vault_path, db_path = indexed_vault
-    results, total = list_notes(vault_path, db_path=db_path, status="draft")
-    assert total > 0
-    paths = [r.file_path for r in results]
-    # projects/alpha/deep-note.md has status: draft
-    assert "projects/alpha/deep-note.md" in paths
-
-
-def test_list_notes_filter_by_area(indexed_vault):
-    """Filter by area='Testing' returns notes in that area."""
-    vault_path, db_path = indexed_vault
-    results, total = list_notes(vault_path, db_path=db_path, area="Testing")
-    assert total > 0
-    paths = [r.file_path for r in results]
-    # simple.md has area: Testing
-    assert "simple.md" in paths
-
-
-def test_list_notes_filter_no_match(indexed_vault):
-    """Filter with non-existent tag returns empty results."""
-    vault_path, db_path = indexed_vault
-    results, total = list_notes(vault_path, db_path=db_path, tags=["nonexistent-tag-xyz"])
-    assert total == 0
-    assert results == []
-
-
-async def test_index_candidates_are_vault_walk_intersection_before_total_and_limit(tmp_path, monkeypatch):
-    """Poisoned DB paths cannot escape, inflate totals, or consume the limit."""
+async def test_index_candidates_intersect_vault_walk_before_paging(tmp_path, monkeypatch):
+    """Poisoned DB paths cannot escape the vault or consume a result slot."""
     vault = tmp_path / "vault"
     vault.mkdir()
     (vault / "a.md").write_text("---\ntags: [picked]\n---\nA", encoding="utf-8")
@@ -93,11 +45,6 @@ async def test_index_candidates_are_vault_walk_intersection_before_total_and_lim
         ".hidden/secret.md", "missing.md", "escape.md", 42, None, "b.md", "a.md", "b.md",
     ]
     monkeypatch.setattr("some_vault_some_mcp.tools.read._list_from_index", lambda *args, **kwargs: poisoned)
-
-    results, total = list_notes(str(vault), db_path="unused", tags=["picked"], limit=1)
-
-    assert total == 2
-    assert [result.file_path for result in results] == ["a.md"]
 
     cfg = VaultMcpConfig(vault_path=str(vault), db_path=str(tmp_path / "db"))
     async with Client(build_server(cfg, None)) as client:
