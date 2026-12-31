@@ -100,7 +100,7 @@ async def test_shared_discover_only_kinds_reported_per_vault(tmp_path, monkeypat
 def test_clean_final_listing_fits_minimum_wire_budget_exactly():
     from types import SimpleNamespace
     from some_vault_some_mcp.core.note_source import json_text, wire_size
-    from some_vault_some_mcp.shared_tools import list_files
+    from some_vault_some_mcp.discovery.files import list_files
 
     path = "folder/image.png"
     expected = {"files": [{"path": path, "type": "image"}], "next_cursor": None}

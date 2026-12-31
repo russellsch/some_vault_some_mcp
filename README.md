@@ -6,6 +6,8 @@ Built on FastMCP + LanceDB. Embeds notes locally with fastembed (nomic-embed-tex
 
 Warning: This is a hot vibe coded mess, user beware
 
+[Architecture and request flow](ARCHITECTURE.md)
+
 ## What it does
 
 - Hybrid search - vector similarity (70%) + full-text keyword (30%), with overlap boost

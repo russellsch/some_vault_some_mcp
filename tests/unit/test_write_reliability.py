@@ -13,14 +13,16 @@ from some_vault_some_mcp.core.frontmatter import parse_frontmatter
 from some_vault_some_mcp.core.note_source import EditError, read_snapshot
 from some_vault_some_mcp.core.paths import walk_vault
 from some_vault_some_mcp.core.split_storage import Storage
-from some_vault_some_mcp.tools import edit, links, write
+from some_vault_some_mcp.discovery import links
+from some_vault_some_mcp.tools import edit, write
 
 
 def valid_targets(vault, source="ref"):
     # Match move's replacement decoding even when a note has an invalid UTF-8 body.
     paths = walk_vault(vault)
     contents = {p: (Path(vault) / p).read_text(encoding="utf-8", errors="replace") for p in paths}
-    return [entry["resolved_path"] for entry in links.get_outlinks((paths, contents), source)["valid"]]
+    graph = links.GraphSnapshot(paths, contents)
+    return [entry["resolved_path"] for entry in links.get_outlinks(graph, source)["valid"]]
 
 
 async def test_trash_never_replaces_a_previous_copy(tmp_path, monkeypatch):

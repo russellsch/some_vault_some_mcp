@@ -5,11 +5,11 @@ from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.tools.links import get_backlinks, iter_broken_links
+from some_vault_some_mcp.discovery.links import GraphSnapshot, get_backlinks, iter_broken_links
 
 
 def test_matching_source_lines():
-    graph = (["A.md", "source.md"], {
+    graph = GraphSnapshot(["A.md", "source.md"], {
         "A.md": "",
         "source.md": "[[AB]]\n`[[A]]`\n中 ![[ A#h|x ]] [[A]]\n[[A]]\n[[AB]] [[AB]]",
     })
