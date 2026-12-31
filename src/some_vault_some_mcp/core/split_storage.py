@@ -63,7 +63,7 @@ def _confine(fd):
 
 def confined(config, action, *args):
     def run():
-        with Storage(config.vault_path, config.root_identity) as store:
+        with Storage(config.vault_path, config.active.identity) as store:
             try:
                 store.anonymous = _confine(store.fd)
                 store.sync(store.fd)

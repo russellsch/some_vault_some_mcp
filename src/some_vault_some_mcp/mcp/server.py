@@ -21,10 +21,10 @@ from .responses import FORMAT, json_text, response_overhead, wire_size
 from .arguments import NoteArguments, _bound_sdk, _OptionalText
 from .catalog import tool_catalog
 from ..core.paths import AmbiguousNoteError
-from ..shared_images import ImageResult
+from ..images.handlers import ImageResult
 from .rules import RULES
 from .dispatch import HANDLERS, execute
-from ..shared_view import View
+from ..vault.view import VaultView
 
 log = logging.getLogger(__name__)
 _MIXED_READERS = {"get_note", "get_daily_note"}
@@ -51,7 +51,7 @@ class Gateway:
         snapshot = tuple((v, r.activation, r.ready) for v, r in runtimes.items())
         if self._snapshot == snapshot:
             return
-        self.views = {v: View(r, self.identity, self.names) for v, r in runtimes.items()
+        self.views = {v: VaultView(r, self.identity, self.names) for v, r in runtimes.items()
                       if self.single_vault or self.policy.accessible(self.identity, v)}
         self.partial = not self.single_vault and any(self.policy.eligibility(self.identity, v) is None for v in runtimes)
         self._snapshot = snapshot
@@ -251,15 +251,17 @@ def build_single_server(config, provider, gate, navigation_only):
     from pathlib import Path
     from types import SimpleNamespace
     from ..server import IndexGate
-    from ..shared_runtime import Runtime
+    from ..vault.runtime import Runtime
     from ..tools.split import recover_note_splits
 
+    active = replace(config.active)
     config = replace(config, vault_path=str(Path(config.vault_path).resolve()),
                      protected_tags=config.excluded_tags)
+    config.active = active
     if not navigation_only:
         if config.excluded_tags:
             config.db_path = config.private_index_path()
-        if config.root_lock is None:
+        if config.active.lock is None:
             recover_note_splits(config)
     runtime = Runtime(None, "local", config, provider, navigation_only)
     runtime.ready = True

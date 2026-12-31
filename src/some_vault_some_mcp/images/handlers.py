@@ -10,14 +10,14 @@ from dataclasses import dataclass
 from fastmcp.tools import ToolResult
 from mcp.types import ImageContent, TextContent
 
-from .core.atomic_write import atomic_create_bytes, file_locks, write_guard, write_root
-from .core.note_source import EditError
-from .mcp.responses import json_text, rpc_request_id, wire_result
-from .core.paths import check_blocked_suffixes
-from .core.split_storage import Storage
-from .core.wikilinks import IMAGE_SUFFIXES
-from .permissions.policy import path_parts
-from .shared_runtime import logical_path
+from ..core.atomic_write import atomic_create_bytes, file_locks, write_guard, write_root
+from ..core.note_source import EditError
+from ..mcp.responses import json_text, rpc_request_id, wire_result
+from ..core.paths import check_blocked_suffixes
+from ..core.split_storage import Storage
+from ..core.wikilinks import IMAGE_SUFFIXES
+from ..permissions.policy import path_parts
+from ..vault.runtime import logical_path
 
 MAX_UPLOAD_BYTES = 2 * 1024**2
 MAX_IMAGE_SOURCE_BYTES = 16 * 1024**2
@@ -60,7 +60,7 @@ def _read_at(store, parent, leaf, limit):
 
 
 def _settings(ctx):
-    with Storage(ctx.root, ctx.config.root_identity) as store:
+    with Storage(ctx.root, ctx.config.active.identity) as store:
         if store.stat(".obsidian") is None:
             return "/"
         with store.parent(_SETTINGS) as (parent, leaf):
@@ -173,7 +173,7 @@ def view_image(ctx, path):
         target = ctx.path(rel)
         canonical = target.relative_to(ctx.root).as_posix()
         ctx.require(canonical, "read")
-        with Storage(ctx.root, ctx.config.root_identity) as store:
+        with Storage(ctx.root, ctx.config.active.identity) as store:
             with store.parent(canonical) as (parent, leaf):
                 raw = _read_at(store, parent, leaf, MAX_IMAGE_SOURCE_BYTES)
     except EditError as exc:

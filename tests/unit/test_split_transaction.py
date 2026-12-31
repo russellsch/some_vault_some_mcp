@@ -14,7 +14,7 @@ from some_vault_some_mcp.core import split_storage as storage, split_transaction
 from some_vault_some_mcp.core.note_source import EditError, read_snapshot
 from some_vault_some_mcp.mcp.responses import fits
 from some_vault_some_mcp.core.note_split import _build_plan, build_plan
-from some_vault_some_mcp.core.ownership import RootLock
+from some_vault_some_mcp.vault.ownership import RootLock
 from some_vault_some_mcp.core.split_transaction import Transaction
 from some_vault_some_mcp.tools.split import (
     apply_note_split, finalize_note_split, get_note_split_status,
@@ -513,7 +513,7 @@ async def test_read_only_recovery_visible(vault, monkeypatch):
 
 async def test_single_vault_detachment_lookup_preview_and_finalize(vault):
     from some_vault_some_mcp.core.note_navigation import find_in_note
-    from some_vault_some_mcp.tools.edit import edit_note
+    from some_vault_some_mcp.notes.edit import edit_note
     from some_vault_some_mcp.tools.write import append_to_note
 
     root, config, plan = vault
@@ -741,7 +741,7 @@ async def test_recovery_isolates_recreated_directories(vault, monkeypatch, exclu
 async def test_split_mkdir_failure_retires_only_proven_empty_intent(vault, tmp_path, monkeypatch, failure):
     root, config, plan = vault
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
-    config.root_identity = root.stat()
+    config.active.identity = root.stat()
     mkdir = storage.Storage.mkdir
 
     def fail(store, path):
@@ -754,7 +754,7 @@ async def test_split_mkdir_failure_retires_only_proven_empty_intent(vault, tmp_p
         mkdir(store, path)
 
     with closing(RootLock(root, shared=False)) as lock:
-        config.root_lock = lock
+        config.active.lock = lock
         with lock.operation(write=True), monkeypatch.context() as patch:
             patch.setattr(storage.Storage, "mkdir", fail)
             with pytest.raises(Crash if failure == "crash" else EditError):
@@ -762,7 +762,7 @@ async def test_split_mkdir_failure_retires_only_proven_empty_intent(vault, tmp_p
     assert (root / plan.path).read_bytes() == ORIGINAL
     assert not any((root / path).exists() for path in plan.children)
     with closing(RootLock(root, shared=False)) as lock:
-        config.root_lock = lock
+        config.active.lock = lock
         if failure == "crash":
             with pytest.raises(ValueError, match="ownership"):
                 with lock.operation(write=True):
@@ -1020,7 +1020,7 @@ async def test_terminal_only_recovery_retires_pending_owner_after_evidence(vault
                 self.pending = None
                 raise Crash
 
-    config.root_lock = Owner()
+    config.active.lock = Owner()
     sid = (await apply(vault))["split_id"]
     with pytest.raises(Crash):
         await finalize_note_split(config, sid)
@@ -1076,7 +1076,7 @@ async def test_terminal_sync_failure_preserves_owner(vault, monkeypatch, folder_
             assert self.pending == split_id
             self.pending = None
 
-    config.root_lock = Owner()
+    config.active.lock = Owner()
     sid = (await apply(vault))["split_id"]
     marker = transactions / f".done-{sid}"
 
@@ -1099,9 +1099,9 @@ async def test_terminal_sync_failure_preserves_owner(vault, monkeypatch, folder_
     with monkeypatch.context() as patch:
         patch.setattr(storage.Storage, "sync", staticmethod(fail_sync))
         recover_note_splits(config)
-        assert marker.is_file() and config.root_lock.pending == sid
+        assert marker.is_file() and config.active.lock.pending == sid
     recover_note_splits(config)
-    assert not marker.exists() and config.root_lock.pending is None
+    assert not marker.exists() and config.active.lock.pending is None
 
 
 @pytest.mark.parametrize("operation", ["move-source", "move-destination", "remove"])

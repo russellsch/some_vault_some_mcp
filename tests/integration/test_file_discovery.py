@@ -55,7 +55,7 @@ async def test_shared_discover_only_kinds_reported_per_vault(tmp_path, monkeypat
     import yaml
 
     from some_vault_some_mcp.permissions.config import load_shared
-    from some_vault_some_mcp.shared_runtime import Service
+    from some_vault_some_mcp.vault.runtime import Service
     from some_vault_some_mcp.mcp.server import build_shared_server
 
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))

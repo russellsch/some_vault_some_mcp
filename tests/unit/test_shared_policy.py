@@ -269,7 +269,7 @@ def test_daily_discovery_respects_configured_folder(settings):
     policy = configured(settings)
     assert policy.permits_tool("bot", "personal", "get_daily_note")
     assert policy.permits_tool("bot", "personal", "create_daily_note")
-    from some_vault_some_mcp.mcp.dispatch import daily_target
+    from some_vault_some_mcp.notes.handlers import daily_target
 
     assert daily_target(SimpleNamespace(root=str(root)), "1984-02-29")[:2] == (
         "Daily/1984-02-29.md", "1984-02-29",
@@ -381,7 +381,7 @@ def test_strict_blocked_suffixes_take_precedence_and_env_is_loaded_once(settings
     ({"folder": "Daily/1984/02/"}, True),
 ])
 def test_daily_custom_historical_grants_match_reachable_dates(settings, selector, allowed):
-    from some_vault_some_mcp.mcp.dispatch import daily_target
+    from some_vault_some_mcp.notes.handlers import daily_target
 
     data, _ = settings
     data["identities"]["bot"]["access"]["personal"] = [

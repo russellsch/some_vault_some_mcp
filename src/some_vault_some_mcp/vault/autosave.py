@@ -14,8 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..shared_storage import physical_root, validate_layout
-from .paths import EXCLUDED_DIRS, redirected
-from .split_storage import ROOT, Storage
+from ..core.paths import EXCLUDED_DIRS, redirected
+from ..core.split_storage import ROOT, Storage
 
 REF = "refs/vault-mcp/autosave"
 BUDGET = 5
@@ -53,7 +53,7 @@ class AutosaveWorker:
         self.state_dir = state_dir
         self.verify_root = verify_root
         self.private_paths = tuple(private_paths)
-        self.lock = config.root_lock
+        self.lock = config.active.lock
         self.activation = self.lock.activation if self.lock else None
         self._stop = threading.Event()
         self._thread = None
@@ -184,7 +184,7 @@ class _Capture:
     def verify(self):
         if self.worker.verify_root:
             _check(self.worker.verify_root() is not False, "vault unavailable")
-        _check(self.config.root_lock is self.lock and self.lock.activation == self.worker.activation
+        _check(self.config.active.lock is self.lock and self.lock.activation == self.worker.activation
                and self.lock.witness and self.lock.verify(), "vault identity unavailable")
         self.lock.reconcile()
         if self.lock.shared:
@@ -193,7 +193,7 @@ class _Capture:
                    "recovery required")
         elif self.lock.pending or os.path.lexists(self.root / ROOT):
             from ..shared_mutations import _move_pending
-            from .split_transaction import STABLE, inspect_journals
+            from ..core.split_transaction import STABLE, inspect_journals
             owners = {}
             journals, warning = inspect_journals(self.config, owners=owners)
             _check(not warning and not _move_pending(self.config) and set(journals) == self.lock.ids

@@ -13,17 +13,18 @@ from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
 
-from .core.ownership import RootLock
-from .server import IndexGate
+from ..config import ActiveVault
+from .ownership import RootLock
+from ..server import IndexGate
 
 log = logging.getLogger(__name__)
 
 
 def logical_path(rel, *, local=False):
-    from .permissions.policy import path_parts
+    from ..permissions.policy import path_parts
     try:
         if local:
-            from .core.paths import valid_component
+            from ..core.paths import valid_component
             if not all(valid_component(part, literal_backslash=True) for part in rel.split("/")):
                 raise ValueError
         else:
@@ -36,11 +37,11 @@ def logical_path(rel, *, local=False):
 
 
 def checked_path(config, rel, *, prospective=False, managed=False, read_alias=False):
-    from .shared_storage import canonical_relative
+    from ..shared_storage import canonical_relative
     local = config.shared_vault is None and not config.excluded_tags
     logical_path(rel, local=local)
     root = Path(config.vault_path)
-    if config.root_identity is not None and not os.path.samestat(root.stat(), config.root_identity):
+    if config.active.identity is not None and not os.path.samestat(root.stat(), config.active.identity):
         raise ValueError("VAULT_NOT_AVAILABLE")
     rel = canonical_relative(root, rel, prospective=prospective, allow_hardlinks=managed,
                              allow_file_symlink=local and read_alias, literal_backslash=local)
@@ -54,7 +55,7 @@ def checked_path(config, rel, *, prospective=False, managed=False, read_alias=Fa
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("NOT_FOUND")
     if info.st_nlink != 1:
-        from .shared_mutations import managed_link
+        from ..shared_mutations import managed_link
         if not managed or not managed_link(config, rel):
             raise ValueError("NOT_FOUND")
     return path
@@ -86,14 +87,16 @@ class Runtime:
     def __init__(self, policy, vault, base, provider, navigation_only):
         self.policy, self.vault = policy, vault
         self.reservations = {}
-        self.activation = None
         if policy is None:
-            from .permissions.policy import FEATURES
+            from ..permissions.policy import FEATURES
             self.features = dict.fromkeys(FEATURES, True) | {"images": base.enable_images}
             import secrets
-            self.activation = base.root_lock.activation if base.root_lock else secrets.token_hex(16)
-            self.config = replace(base, root_identity=base.root_identity or os.stat(base.vault_path),
-                                  activation=self.activation)
+            self.config = replace(base)
+            self.config.active = ActiveVault(
+                lock=base.active.lock,
+                identity=base.active.identity or os.stat(base.vault_path),
+                token=base.active.lock.activation if base.active.lock else secrets.token_hex(16),
+            )
             self.state_dir = None
         else:
             spec = policy.vaults[vault]
@@ -121,8 +124,12 @@ class Runtime:
         self.ready = False
         self.offline = False
 
+    @property
+    def activation(self):
+        return self.config.active.token or None
+
     def _verified(self):
-        from .shared_storage import verify_root
+        from ..shared_storage import verify_root
         peers = [item for (other, _), item in self.reservations.copy().items() if other != self.vault]
         if not verify_root(self.policy, self.vault, reservations=[p for p, _ in peers]):
             return False
@@ -152,10 +159,10 @@ class Runtime:
             return False
 
     def _check(self):
-        from .shared_storage import physical_root
+        from ..shared_storage import physical_root
         if self.policy is None:
-            if (not os.path.samestat(self.config.root_identity, os.stat(self.config.vault_path))
-                    or self.config.root_lock and not self.config.root_lock.verify()):
+            if (not os.path.samestat(self.config.active.identity, os.stat(self.config.vault_path))
+                    or self.config.active.lock and not self.config.active.lock.verify()):
                 raise ValueError("VAULT_NOT_AVAILABLE")
             return
         if not self._verified() or physical_root(self.configured) != self.lock.root or not self.lock.verify():
@@ -185,21 +192,21 @@ class Runtime:
         return await asyncio.get_running_loop().run_in_executor(self.operations, copy_context().run, function, *args)
 
     def activate(self, *, force=False):
-        from .shared_storage import physical_root
-        from .shared_mutations import needs_recovery, recover_shared, outstanding
+        from ..shared_storage import physical_root
+        from ..shared_mutations import needs_recovery, recover_shared, outstanding
         if not self._verified():
             return
         root = physical_root(self.configured)
         self.lock = RootLock(root, shared=True, state_dir=self.state_dir, configured=self.configured)
         self._check()
-        self.reservations[self.vault, self.lock.witness or self.activation] = (root, self.lock.claim)
-        self.activation = self.lock.activation
-        namespace = self.lock.witness or self.activation
+        namespace = self.lock.witness or self.lock.activation
+        self.reservations[self.vault, namespace] = (root, self.lock.claim)
         database = self.state_dir.parent / ("index-" + namespace + ".lance")
         if database.is_symlink() or database.resolve() != database:
             raise ValueError("Invalid index location")
-        self.config = replace(self.config, vault_path=str(root), root_identity=self.lock.claim,
-                              root_lock=self.lock, db_path=str(database))
+        config = replace(self.config, vault_path=str(root), db_path=str(database))
+        config.active = ActiveVault(lock=self.lock, identity=self.lock.claim, token=self.lock.activation)
+        self.config = config
         self.lock.reconcile()
         if self.navigation_only:
             if needs_recovery(self.config, self.state_dir, self.vault):
@@ -233,7 +240,7 @@ class Runtime:
                                  if (value := os.getenv(name)))
         worker = None
         try:
-            from .core.autosave import AutosaveWorker
+            from .autosave import AutosaveWorker
 
             worker = AutosaveWorker(self.config, state_dir=self.state_dir, verify_root=self._check,
                                     private_paths=private_paths)
@@ -246,8 +253,8 @@ class Runtime:
         self.autosave = worker
 
     def start_index(self, force):
-        from .core.watcher import start_watcher
-        from .core.indexer import has_compatible_index
+        from ..core.watcher import start_watcher
+        from ..core.indexer import has_compatible_index
         cfg = self.config
         try:
             if self.provider is None:
@@ -267,9 +274,9 @@ class Runtime:
         return dict(verify_root=lambda: activation == self.activation and self.valid(), shared_config=self.config)
 
     def reindex(self, path=None, *, startup=False, rebuild=True):
-        from .core.indexer import full_index, incremental_index
+        from ..core.indexer import full_index, incremental_index
         if self.policy is None:
-            from .core.watcher import get_watcher
+            from ..core.watcher import get_watcher
             self.watcher = get_watcher(self.config.db_path)
         if not self.index_lock.acquire(blocking=False):
             raise ValueError("INDEX_BUSY")
@@ -291,7 +298,7 @@ class Runtime:
 
     def stop_index(self):
         if self.lock or self.policy is None:
-            from .shared_search import drain_search
+            from ..shared_search import drain_search
             drain_search(self.config.vault_path)
         if self.worker:
             self.worker.join()

@@ -12,7 +12,7 @@ from PIL import Image, PngImagePlugin
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp import shared_images
+from some_vault_some_mcp.images import handlers as shared_images
 
 
 def fixture_image(color="red", fmt="PNG"):
@@ -126,7 +126,7 @@ async def test_shared_exact_image_grants_and_private_destinations(tmp_path, monk
     import yaml
 
     from some_vault_some_mcp.permissions.config import load_shared
-    from some_vault_some_mcp.shared_runtime import Service
+    from some_vault_some_mcp.vault.runtime import Service
     from some_vault_some_mcp.mcp.server import build_shared_server
 
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))

@@ -12,7 +12,8 @@ from fastmcp import Client
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.permissions.config import load_shared
-from some_vault_some_mcp.shared_runtime import RootLock, Service
+from some_vault_some_mcp.vault.ownership import RootLock
+from some_vault_some_mcp.vault.runtime import Service
 from some_vault_some_mcp.mcp.server import build_shared_server
 
 
@@ -500,7 +501,7 @@ async def test_read_error_during_exact_search_marks_coverage_partial(setup, monk
     work, _, _, start = setup
     with start() as service:
         async with Client(build_shared_server(service, "user")) as user:
-            from some_vault_some_mcp import shared_view
+            from some_vault_some_mcp.vault import view as shared_view
             original = shared_view.read_bytes
 
             def read(config, rel):
@@ -914,7 +915,7 @@ import asyncio, os, sys
 from some_vault_some_mcp.core.split_storage import Storage
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.permissions.config import load_shared
-from some_vault_some_mcp.shared_runtime import Service
+from some_vault_some_mcp.vault.runtime import Service
 from some_vault_some_mcp.mcp.server import Gateway
 from some_vault_some_mcp.config import VaultMcpConfig
 
@@ -960,6 +961,8 @@ async def test_clean_replacement_requires_fresh_handles(setup):
     with start() as service:
         runtime = service.runtimes["work"]
         old_index = runtime.config.db_path
+        old_active = runtime.config.active
+        executor = runtime.operations
         async with Client(build_shared_server(service, "user"), mode="legacy") as user:
             page = await call(user, "get_note", path="Long.md")
             plan = await call(user, "plan_note_split", path="Project.md", max_bytes=19)
@@ -969,6 +972,10 @@ async def test_clean_replacement_requires_fresh_handles(setup):
             assert (await user.call_tool_mcp("get_note", {"path": "Inbox"})).is_error
             assert (await call(user, "get_note", path="Inbox"))["vault"] == "work"
             assert old_index != runtime.config.db_path
+            assert runtime.operations is executor
+            assert runtime.config.active is not old_active
+            assert runtime.config.active.token != old_active.token
+            assert old_active.lock.file.closed
             assert (await user.call_tool_mcp("get_note", {
                 "path": "Long.md", "cursor": page["next_cursor"]})).is_error
             assert (await user.call_tool_mcp("append_to_note", {"path": "Inbox", "content": "old"})).is_error
@@ -1056,7 +1063,8 @@ async def test_single_vault_scan_allows_atomic_edits_and_retries_after_transacti
 
     root, *_ = setup
     with closing(RootLock(root, shared=False)) as lock, closing(RootLock(root, shared=False)) as peer:
-        config = VaultMcpConfig(vault_path=str(root), root_lock=lock)
+        config = VaultMcpConfig(vault_path=str(root))
+        config.active.lock = lock
         with peer.single_vault(config):
             async with Client(build_server(config, None)) as client:
                 await client.call_tool("append_to_note", {"path": "Inbox.md", "content": "captured"})

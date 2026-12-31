@@ -8,8 +8,8 @@ import stat
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from .storage_identity import root_witness
-from .split_storage import ROOT
+from ..core.storage_identity import root_witness
+from ..core.split_storage import ROOT
 
 
 def _acquire(path, exclusive):
@@ -138,7 +138,7 @@ class RootLock:
 
     @contextmanager
     def single_vault(self, config, *, write=False, transaction=False, recover=False):
-        from .split_transaction import STABLE, inspect_journals, recover_note_splits
+        from ..core.split_transaction import STABLE, inspect_journals, recover_note_splits
         from ..shared_mutations import _move_pending, _recover_move
         # Ordinary atomic writes may run during a scan. A multi-file change
         # must also exclude readers until the whole tree is consistent.

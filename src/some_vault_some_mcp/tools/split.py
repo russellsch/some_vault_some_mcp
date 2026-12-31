@@ -107,7 +107,7 @@ async def apply_note_split(config, path, plan_id, expected_revision, max_bytes=N
         raise EditError("DISABLED", "Split status must be enabled before applying a split.")
     plan = await anyio.to_thread.run_sync(build_plan, config, path, max_bytes)
     verify_revision(expected_revision, plan.revision, stale_code="STALE_PLAN")
-    if config.activation:
+    if config.active.token:
         if plan_id != public_plan_id(config, plan):
             raise EditError("STALE_PLAN", "Request a fresh plan for this vault.")
         plan_id = plan.plan_id

@@ -179,7 +179,7 @@ async def delete_note(vault_path: str, path: str, permanent: bool = False) -> No
         root = Path(vault_path).resolve()
         rel = Path(full_path).relative_to(root).as_posix()
         config = write_root.get()
-        with Storage(root, config.root_identity if config else None) as store:
+        with Storage(root, config.active.identity if config else None) as store:
             before = store.stat(rel)
             if before is None:
                 raise FileNotFoundError(f"Note not found: {resolved_path}")
@@ -515,7 +515,7 @@ async def _move_guarded(config, source, destination, before, reviewed=None):
         await durable_call(config, _start_move, old, new, False, True, None, verify_case_source)
         return
 
-    with Storage(root, config.root_identity) as store:
+    with Storage(root, config.active.identity) as store:
         ensure_parents(store, new)
 
         def verify(parent, leaf):

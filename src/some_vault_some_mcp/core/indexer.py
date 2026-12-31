@@ -914,7 +914,7 @@ def _sync_table_to_scan(table, vault_path: str, scan: VaultScan, provider, batch
 
 def _sync_shared_table_to_scan(table, config, scan, provider, batch_size, previous, *,
                                only_files=None, force=False):
-    from ..shared_runtime import read_bytes
+    from ..vault.runtime import read_bytes
     from .chunker import chunk_markdown
 
     files = dict(previous.get("files", {}))
@@ -1090,7 +1090,7 @@ def cleanup_inactive_generations(db_path: str) -> None:
 
 
 def get_shared_index_status(config, provider) -> dict:
-    from ..shared_runtime import read_bytes
+    from ..vault.runtime import read_bytes
 
     with shared_generation_reader(config.db_path, provider) as (table, _, coverage):
         if table is None:

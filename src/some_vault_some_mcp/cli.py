@@ -43,7 +43,7 @@ def _wait_for_ollama(url: str, timeout: int = 60) -> bool:
 
 def serve(args) -> None:
     from .config import load_config
-    from .shared_runtime import RootLock
+    from .vault.ownership import RootLock
     from .permissions.config import load_shared
 
     shared = "VAULT_CONFIG" in os.environ
@@ -90,8 +90,8 @@ def serve(args) -> None:
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Vault unavailable: {exc}") from None
     try:
-        config.root_identity = lock.claim
-        config.root_lock = lock
+        config.active.identity = lock.claim
+        config.active.lock = lock
         config.vault_path = str(root)
         config.db_path = str(Path(config.db_path).expanduser().resolve() / (lock.witness or lock.activation))
         with lock.single_vault(config, write=not args.navigation_only, recover=not args.navigation_only):
@@ -103,7 +103,7 @@ def serve(args) -> None:
 
 def _serve_shared(args, config, policy):
     from .core.embeddings import get_provider
-    from .shared_runtime import Service
+    from .vault.runtime import Service
     from .permissions.config import token_values
     from .mcp.server import build_shared_server
 
@@ -207,7 +207,7 @@ def _serve_single_vault(args, config) -> None:
 
     gate = IndexGate()
     table = _get_table(db)
-    index_options = {"verify_root": config.root_lock.verify}
+    index_options = {"verify_root": config.active.lock.verify}
     if config.excluded_tags:
         index_options["shared_config"] = config
     needs_full_index = table is None or not has_compatible_index(config.db_path, provider, shared=bool(config.excluded_tags))
@@ -228,7 +228,7 @@ def _serve_single_vault(args, config) -> None:
 
     def _background_index():
         try:
-            with config.root_lock.single_vault(config):
+            with config.active.lock.single_vault(config):
                 _build()
         except Exception as exc:
             gate.set_failed(str(exc))
@@ -382,7 +382,7 @@ def main():
 
     from .permissions.commands import configure_operator_commands
     configure_operator_commands(sub)
-    from .image_upload import configure_upload
+    from .images.upload import configure_upload
     configure_upload(sub)
     args = parser.parse_args()
     if hasattr(args, "func"):

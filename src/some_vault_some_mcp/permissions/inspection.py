@@ -75,7 +75,7 @@ def explain(policy, identity_id: str, vault_id: str, rel_path: str, *, checked_c
 def _explain_privacy(policy, vault_id: str, rel_path: str, excluded: frozenset[str]) -> str:
     from ..config import load_config
     from ..core.note_source import EditError
-    from ..shared_runtime import checked_path
+    from ..vault.runtime import checked_path
 
     try:
         root = shared_storage.physical_root(policy.vaults[vault_id].path)
@@ -88,7 +88,7 @@ def _explain_privacy(policy, vault_id: str, rel_path: str, excluded: frozenset[s
     config = load_config()
     config.vault_path = str(root)
     config.shared_vault = vault_id
-    config.root_identity = claim
+    config.active.identity = claim
     try:
         path = checked_path(config, rel_path, prospective=True, managed=True)
         try:
@@ -105,7 +105,7 @@ def _explain_privacy(policy, vault_id: str, rel_path: str, excluded: frozenset[s
 def _classify(policy, config, rel_path, excluded):
     from ..core.note_source import EditError
     from ..core.privacy import classify, hidden
-    from ..shared_runtime import read_bytes
+    from ..vault.runtime import read_bytes
 
     try:
         tags = classify(read_bytes(config, rel_path), policy.protected(config.shared_vault))

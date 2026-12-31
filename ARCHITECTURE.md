@@ -31,3 +31,9 @@ The gateway checks activation using the execution rule. Client hints describe th
 [Configuration](src/some_vault_some_mcp/permissions/config.py) parses shared YAML, overrides and token references. The [policy evaluator](src/some_vault_some_mcp/permissions/policy.py) matches rules and resolves defaults, including uncertain comparisons. A tool being visible for one vault never grants access in another.
 
 The CLI uses the same path decisions as MCP. [Inspection](src/some_vault_some_mcp/permissions/inspection.py) reports the rule trace and verifies privacy separately. A missing prospective path can be inspected before creation. Unavailable storage and inconclusive lookups cannot prove denial. Live handlers recheck permissions and protected tags at publication.
+
+## Vault lifetime and publication
+
+[Runtime](src/some_vault_some_mcp/vault/runtime.py) keeps the configured path and I/O executor across reconnects. An active vault record carries a root lock, physical identity and token. Replacing a root rotates this record. The service retains prior root reservations until shutdown. [VaultView](src/some_vault_some_mcp/vault/view.py) belongs to one identity and activation. A classification cache can exist for one note read only.
+
+[Note handlers](src/some_vault_some_mcp/notes/handlers.py) resolve daily dates and pages. [Canvas handlers](src/some_vault_some_mcp/canvas/handlers.py) validate nodes and edges. The [publication guard](src/some_vault_some_mcp/vault/publication.py) verifies the original file, current bytes, permissions, size and protected tags. Append retries once only after a pre-publication conflict with an intact prefix. [Images](src/some_vault_some_mcp/images/handlers.py) additionally check attachment placement and decoded size.

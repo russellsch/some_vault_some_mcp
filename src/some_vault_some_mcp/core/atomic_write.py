@@ -98,7 +98,7 @@ def _publish(full_path, raw, *, create=False, verify=None):
 
     target = Path(os.path.abspath(full_path))
     config = write_root.get()
-    root, expected = (config.vault_path, config.root_identity) if config else (target.parent, None)
+    root, expected = (config.vault_path, config.active.identity) if config else (target.parent, None)
     rel = target.relative_to(root).as_posix()
     if config is None and create and not target.parent.exists():
         # Direct library callers have no vault configuration. Open an existing

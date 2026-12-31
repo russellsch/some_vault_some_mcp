@@ -167,7 +167,7 @@ async def test_lookup_seek_outline_edit(tmp_path):
 
 
 async def test_daily_continuation_uses_original_clock_and_checks_remap(tmp_path, monkeypatch):
-    from some_vault_some_mcp.tools import daily
+    from some_vault_some_mcp.notes import daily
 
     class Clock(datetime):
         now_value = datetime(2026, 1, 1, 23, 59, 59)

@@ -13,7 +13,8 @@ from some_vault_some_mcp.core import atomic_write as atomic, note_navigation as 
 from some_vault_some_mcp.core.split_storage import Storage
 from some_vault_some_mcp.core.note_source import EditError, NoteLimits
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.tools import edit, write
+from some_vault_some_mcp.notes import edit
+from some_vault_some_mcp.tools import write
 
 
 @pytest.mark.parametrize("writer", ["edit_note", "patch_note"])

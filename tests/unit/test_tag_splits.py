@@ -13,7 +13,7 @@ from some_vault_some_mcp.core.split_storage import ROOT, Storage
 from some_vault_some_mcp.core.split_transaction import Transaction, recover_note_splits
 from some_vault_some_mcp.shared_mutations import mutate
 from some_vault_some_mcp.permissions.policy import ACTIONS
-from some_vault_some_mcp.shared_view import View
+from some_vault_some_mcp.vault.view import VaultView
 
 NAMES = {key: key for key in (
     "plan_note_split", "apply_note_split", "get_note_split_status", "undo_note_split", "finalize_note_split"
@@ -39,7 +39,7 @@ def view(root, *, protected=frozenset({"private"}), excluded=frozenset(), single
     runtime = SimpleNamespace(policy=policy, vault="local" if single_vault else "work", config=config,
                               state_dir=None, features={}, provider=None, ready=True,
                               activation="test", valid=root.is_dir)
-    return View(runtime, "owner", NAMES)
+    return VaultView(runtime, "owner", NAMES)
 
 
 def apply_args(args, plan):
@@ -54,7 +54,7 @@ async def test_inline_classification_is_propagated_and_authorized_undo_restores_
     ).encode()
     source.write_bytes(original)
     owner = view(tmp_path)
-    guest = View(owner.runtime, "guest", NAMES)
+    guest = VaultView(owner.runtime, "guest", NAMES)
     args = {"path": source.name, "max_bytes": 36}
     plan = await mutate(owner, "plan_note_split", args)
     assert plan["applicable"] and plan["child_count"] > 1
@@ -118,7 +118,7 @@ def test_tag_merge_refuses_to_change_aliased_unrelated_metadata(tmp_path):
 
 
 async def test_incomplete_tag_inspection_warns_and_blocks_apply(tmp_path, monkeypatch):
-    from some_vault_some_mcp import shared_view
+    from some_vault_some_mcp.vault import view as shared_view
 
     owner = view(tmp_path, excluded=frozenset({"private"}))
     first = tmp_path / "First.md"

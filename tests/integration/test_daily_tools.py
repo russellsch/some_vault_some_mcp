@@ -6,7 +6,7 @@ from datetime import datetime
 import pytest
 from fastmcp import Client
 
-from some_vault_some_mcp.tools import daily
+from some_vault_some_mcp.notes import daily
 from tests.integration.test_paged_reads import call, server
 
 

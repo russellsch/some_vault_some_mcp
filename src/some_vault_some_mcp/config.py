@@ -34,6 +34,13 @@ class ToolOverride:
 
 
 @dataclass
+class ActiveVault:
+    lock: object | None = None
+    identity: os.stat_result | None = None
+    token: str = ""
+
+
+@dataclass
 class VaultMcpConfig:
     vault_path: str = ""
     db_path: str = ""
@@ -62,9 +69,7 @@ class VaultMcpConfig:
     split_scan_max_files: int = 50_000
     # Server-owned activation state, never supplied by a client.
     shared_vault: str | None = None
-    activation: str = field(default='', repr=False, compare=False)
-    root_lock: object | None = field(default=None, repr=False, compare=False)
-    root_identity: os.stat_result | None = field(default=None, repr=False, compare=False)
+    active: ActiveVault = field(default_factory=ActiveVault, init=False, repr=False, compare=False)
     excluded_tags: frozenset[str] = frozenset()
     protected_tags: frozenset[str] = frozenset()
 

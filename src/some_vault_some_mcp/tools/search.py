@@ -50,7 +50,7 @@ def _sort_int(row, key: str) -> int:
 def _ranked_compact(query, db_path, provider, top_k, tags, folder, vault_path, limits, locators,
                     hybrid, *, can_edit: bool):
     from some_vault_some_mcp.core.indexer import ranked_table_reader
-    from some_vault_some_mcp.core.note_pages import first_page_end, jump_for
+    from some_vault_some_mcp.notes.pages import first_page_end, jump_for
 
     with ranked_table_reader(db_path, provider) as table:
         if table is None:

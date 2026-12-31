@@ -10,7 +10,7 @@ from some_vault_some_mcp.core.note_source import EditError
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
 from some_vault_some_mcp.shared_mutations import _move, needs_recovery, recover_shared
 from some_vault_some_mcp.permissions.policy import ACTIONS
-from some_vault_some_mcp.shared_view import View
+from some_vault_some_mcp.vault.view import VaultView
 from some_vault_some_mcp.tools import write
 
 TAGS = frozenset({"private"})
@@ -28,7 +28,7 @@ def _view(root, *, single_vault=False, protected=TAGS, trusted=False):
     runtime = SimpleNamespace(config=config, vault="work", policy=policy, features={},
                               state_dir=root.parent / "work" / "state", provider=None, ready=True,
                               activation="test", valid=root.is_dir)
-    return View(runtime, "owner", {})
+    return VaultView(runtime, "owner", {})
 
 
 @pytest.mark.parametrize("single_vault", [False, True])

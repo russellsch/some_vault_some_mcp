@@ -1,239 +1,21 @@
 """Authorized adapters for the existing tool schemas."""
 import asyncio
-import json
-import os
-from pathlib import Path
 
 from anyio import to_thread
 
-from ..shared_images import create_image, view_image
-from ..shared_search import search
-from ..core.atomic_write import write_guard, write_root
-from ..core.canvas import find_edge, find_node, parse_canvas
-from ..core.frontmatter import parse_frontmatter
-from ..core.note_navigation import find_in_note
-from ..core.note_pages import page, parse_cursor
-from ..core.note_source import EditError, revision, verify_revision
-from .responses import json_text, wire_size
-from ..core.paths import check_blocked_suffixes, ensure_canvas_extension, ensure_md_extension
-from ..core.text_pages import text_page
+from ..canvas.handlers import read_canvas
+from ..core.note_source import EditError
 from ..core.storage_identity import cursor_root
 from ..discovery.files import list_files
 from ..discovery.graph import query_graph
 from ..discovery.tags import get_tags
-from ..tools import canvas, daily, edit, write
-from ..shared_runtime import logical_path
-from ..shared_view import can_edit_path
+from ..images.handlers import create_image, view_image
+from ..notes.handlers import READERS, note_page
+from ..shared_search import search
+from ..vault.publication import write_file
 from .rules import RULES
 
-READERS = {"get_note": "note", "get_note_outline": "outline", "get_note_section": "section",
-           "get_daily_note": "daily", "find_in_note": "lookup"}
 SPLITS = {"plan_note_split", "apply_note_split", "get_note_split_status", "undo_note_split", "finalize_note_split"}
-
-
-def daily_target(ctx, date=None, clock=None):
-    from ..permissions.policy import path_parts
-
-    captured = daily.datetime.strptime(clock, "%Y%m%d%H%M%S") if clock else (
-        daily.parse_date_str(date) if date else daily.datetime.now())
-    if clock and date and daily.parse_date_str(date).date() != captured.date():
-        raise ValueError("INVALID_CURSOR")
-    config = (daily._get_daily_note_config(ctx.root) if getattr(ctx, "single_vault", False)
-              else daily._shared_daily_settings(ctx.root))
-    path, formatted = daily._daily_path(config, captured)
-    if getattr(ctx, "unfiltered_local", False):
-        path = daily._validated_daily_relpath(ctx.root, path)
-    else:
-        path_parts(path)
-        logical_path(path)
-    return path, formatted, f"{captured.year:04d}" + captured.strftime("%m%d%H%M%S")
-
-
-def note_page(ctx, name, args, uri):
-    mode = READERS[name]
-    if name == "get_note":
-        ctx = ctx.for_note_read()
-    if mode == "lookup":
-        rel = ctx.resolve(args.pop("path"), fallback=not args.get("cursor"))
-        note = ctx.snapshot(rel)
-        return find_in_note(ctx.root, rel, snapshot=note, limits=ctx.limits, **args)
-    parsed = parse_cursor(args.pop("cursor", None))
-    clock = date = None
-    literal = True
-    if mode == "daily":
-        rel, date, clock = daily_target(ctx, args.get("date"), parsed[4] if parsed else None)
-        args.pop("date", None)
-    else:
-        fallback = not parsed and not args.get("expected_revision") and args.get("start_byte") is None
-        path = args.pop("path")
-        rel = ctx.resolve(path, fallback=fallback and mode != "section")
-        literal = rel == ensure_md_extension(path)
-    note = ctx.snapshot(rel)
-    if uri and ctx.single_vault and literal:
-        text = note.raw.decode().replace("\r\n", "\n").replace("\r", "\n")
-        _, body = parse_frontmatter(text)
-        if wire_size(body, uri=uri) <= ctx.budget:
-            return body
-    if uri and mode == "daily" and "get_daily_note" not in ctx.names:
-        mode, date, clock = "note", None, None
-    reader = "get_daily_note" if mode == "daily" else "get_note"
-    hints = [ctx.names[k] for k in (reader, "find_in_note") if k in ctx.names]
-    result = page(note, mode=mode, parsed=parsed, clock=clock, date=date, read_tools=hints, uri=uri,
-                  descendants=args.pop("include_descendants", False),
-                  can_edit=can_edit_path(ctx, note.path), **args)
-    if uri and reader not in ctx.names and result.get("next_cursor"):
-        raise EditError("NAVIGATION_DISABLED", "No enabled tool can continue this resource.")
-    return result
-
-
-def read_canvas(ctx, name, args, uri):
-    rel = ensure_canvas_extension(logical_path(args["path"], local=ctx.unfiltered_local))
-    data = parse_canvas(ctx.read(rel).decode())
-    node, edge = args.get("node_id"), args.get("edge_id")
-    if node is not None and edge is not None:
-        raise ValueError("INVALID_ARGUMENT")
-    scope = [name, rel, node, edge]
-    item = find_node(data, node) if node is not None else find_edge(data, edge) if edge is not None else data
-    if item is None:
-        raise ValueError("NOT_FOUND")
-    key = "node" if node is not None else "edge" if edge is not None else "canvas"
-    report = json_text({key: item.model_dump(mode="json", by_alias=True, exclude_unset=True)})
-    return json.loads(text_page(report, args.get("cursor"), ctx.budget, scope))
-
-
-def _json(value, expected):
-    parsed = json.loads(value)
-    if not isinstance(parsed, expected):
-        raise ValueError("INVALID_ARGUMENT")
-    return parsed
-
-
-async def write_file(ctx, name, args, *, retry_from=None):
-    if name == "create_daily_note":
-        if args.get("content") is not None and args.get("template_path") is not None:
-            raise EditError("INVALID_ARGUMENT", "Supply only one of content and template_path.")
-        rel, formatted, _ = daily_target(ctx, args.get("date"))
-        ctx.require(rel, "create")
-        content = args.get("content") or ""
-        if args.get("template_path") is not None:
-            template = ensure_md_extension(logical_path(args["template_path"], local=ctx.unfiltered_local))
-            content = ctx.read(template).decode().replace("{{date}}", formatted)
-        name, args = "create_note", dict(path=rel, content=content)
-
-    is_canvas = "canvas" in name
-    key = "canvas_path" if "canvas_path" in args else "path"
-    input_path = logical_path(args[key], local=ctx.unfiltered_local)
-    rel = (ensure_canvas_extension if is_canvas else ensure_md_extension)(input_path)
-    creating = name in ("create_canvas", "create_note")
-    deleting = name == "delete_note"
-    permanent = deleting and args.get("permanent", False)
-    required = (("create",) if creating else ("append",) if name == "append_to_note"
-                else ("read", "delete_soft") if deleting else ("read", "edit"))
-    if permanent:
-        required += ("delete_hard",)
-    ctx.require(rel, *required)
-    if creating:
-        try:
-            check_blocked_suffixes(input_path, ctx.config.blocked_path_suffixes, ctx.config.blocked_suffix_message)
-        except ValueError as exc:
-            raise EditError("INVALID_ARGUMENT", str(exc)) from None
-    managed = not creating and not deleting
-    target = ctx.path(rel, prospective=creating, managed=managed)
-    rel = target.relative_to(ctx.root).as_posix()
-    args = {**args, key: rel}
-    original = None if creating else target.lstat()
-    before = None if creating or (deleting and ctx.unfiltered_local) else ctx.read_for_write(rel)
-    if retry_from is not None and not before.startswith(retry_from):
-        raise ValueError("STALE_REVISION")
-    result = {"kind": "created" if creating else "updated", "path": rel}
-    if name == "append_to_note":
-        result = {"appended": True}
-    if deleting:
-        if ctx.config.soft_delete_is_permanent and not permanent:
-            raise ValueError("PERMANENT_REQUIRED")
-        result["kind"] = "deleted"
-    if name not in ("edit_note", "patch_note") and wire_size(json_text(result)) > ctx.budget:
-        raise ValueError("LIMIT_EXCEEDED")
-
-    def check(path, raw):
-        ctx.ensure_available()
-        ctx.require(rel, *required)
-        if (Path(path).relative_to(ctx.root).as_posix() != rel or
-                ctx.path(rel, prospective=creating, managed=managed).relative_to(ctx.root).as_posix() != rel):
-            raise ValueError("NOT_FOUND")
-        if len(raw) > ctx.config.max_source_bytes:
-            raise ValueError("LIMIT_EXCEEDED")
-        if not creating:
-            current = target.lstat()
-            if (not os.path.samestat(current, original) or current.st_ctime_ns != original.st_ctime_ns
-                    or ctx.read_for_write(rel) != before):
-                raise EditError("STALE_REVISION", "The note changed before saving.")
-        ctx.check_change(rel, before, raw)
-
-    root_token = write_root.set(ctx.config)
-    token = write_guard.set(check)
-    try:
-        if name in ("edit_note", "patch_note"):
-            if ctx.excluded_tags:
-                # A section ordinal needs the caller's revision even when we pin the preview.
-                if args.get("section_id") is not None and args.get("expected_revision") is None:
-                    raise ValueError("INVALID_ARGUMENT")
-                expected = revision(before)
-                if args.get("expected_revision") is not None:
-                    try:
-                        verify_revision(args["expected_revision"], expected)
-                    except EditError as exc:
-                        if exc.code == "STALE_REVISION":
-                            return {"kind": "error", "code": "STALE_REVISION",
-                                    "message": str(exc), **exc.extras}
-                        raise
-                args["expected_revision"] = expected
-            return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits,
-                                             protected_tags=ctx.config.protected_tags)
-        if deleting:
-            from ..shared_mutations import delete_shared
-            await delete_shared(ctx, rel, (original, before), permanent)
-        elif is_canvas:
-            for field in ("nodes", "edges", "node_ids", "edge_ids"):
-                if args.get(field) is not None:
-                    args[field] = _json(args[field], list)
-                    if field.endswith("_ids") and (not args[field] or
-                            any(not isinstance(v, str) or not v.strip() for v in args[field])):
-                        raise ValueError("INVALID_ARGUMENT")
-                    if field.endswith("_ids"):
-                        for value in args[field]:
-                            value.encode("utf-8")
-            if name in {"create_canvas", "add_canvas_node", "update_canvas_node"}:
-                args["resolve_target"] = ctx.attachment
-            if creating:
-                args["blocked_suffixes"] = ctx.config.blocked_path_suffixes
-            changed = await getattr(canvas, name)(ctx.root, **args)
-            if isinstance(changed, dict) and "id" in changed:
-                result["id"] = changed["id"]
-            if name == "add_canvas_edge":
-                result["id"] = changed
-            if wire_size(json_text(result)) > ctx.budget:
-                result.pop("id", None)
-        elif name == "create_note":
-            if args.get("frontmatter") is not None:
-                args["frontmatter"] = _json(args["frontmatter"], dict)
-            await write.create_note(ctx.root, **args, blocked_suffixes=ctx.config.blocked_path_suffixes)
-        elif name == "update_frontmatter":
-            await write.update_note_frontmatter(ctx.root, input_path, _json(args["properties"], dict))
-        elif name in ("append_to_note", "prepend_to_note"):
-            await getattr(write, name)(ctx.root, **args)
-        else:
-            raise ValueError("NOT_FOUND")
-        return result
-    except EditError as exc:
-        # Only a pre-publication conflict is safe to replay. Recheck access and
-        # the protected tags against the new bytes before appending once.
-        if name != "append_to_note" or exc.code != "STALE_REVISION" or retry_from is not None or not before:
-            raise
-    finally:
-        write_guard.reset(token)
-        write_root.reset(root_token)
-    return await write_file(ctx, name, args, retry_from=before)
 
 
 def _reindex_local(ctx, path):
@@ -252,7 +34,7 @@ def _reindex_local(ctx, path):
             ctx.ensure_available()
             try:
                 vault_reindex(ctx.root, cfg.db_path, ctx.provider, single_file=path,
-                              verify_root=cfg.root_lock.verify if cfg.root_lock else None)
+                              verify_root=cfg.active.lock.verify if cfg.active.lock else None)
             except AmbiguousNoteError:
                 raise
             except Exception as exc:

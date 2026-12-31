@@ -10,7 +10,7 @@ from ..core.note_source import EditError
 from . import inspection
 from .config import OverrideError, _mapping, _read_yaml, _strings, load_shared
 from .policy import ACTIONS, path_parts
-from ..shared_runtime import checked_path, logical_path
+from ..vault.runtime import checked_path, logical_path
 
 
 def _suite(filename, policy):
@@ -65,8 +65,8 @@ def _decision(policy, identity, vault, path, limit, *, explain=False):
             if not unchanged():
                 return {}, "Vault root changed"
             return {"accessible": eligible}, None
-        config = VaultMcpConfig(vault_path=str(root), shared_vault=vault, root_identity=claim,
-                                max_source_bytes=limit)
+        config = VaultMcpConfig(vault_path=str(root), shared_vault=vault, max_source_bytes=limit)
+        config.active.identity = claim
         before = None
         prospective = False
         if path in ("", "/"):

@@ -8,7 +8,7 @@ import pytest
 
 from some_vault_some_mcp.core.note_source import EditError, MAX_SOURCE, revision, wire_revision
 from some_vault_some_mcp.mcp.responses import fits
-from some_vault_some_mcp.tools import edit
+from some_vault_some_mcp.notes import edit
 
 
 @pytest.mark.parametrize("raw,old,new,options,expected", [

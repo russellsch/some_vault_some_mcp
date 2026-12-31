@@ -194,7 +194,7 @@ async def _split(ctx, name, args):
 def managed_link(config, rel, *, opened=None):
     """Verify that a live hard link is paired with the recorded private output."""
     with suppress(OSError, EditError, ValueError, KeyError, TypeError, IndexError):
-        with Storage(config.vault_path, config.root_identity) as store:
+        with Storage(config.vault_path, config.active.identity) as store:
             live = store.stat(rel)
             if not live or live.st_nlink != 2 or not store.stat(ROOT):
                 return False
@@ -245,7 +245,7 @@ async def mutate(ctx, name, args):
 
 
 async def delete_shared(ctx, rel, before, permanent):
-    if ctx.config.root_identity is None:
+    if ctx.config.active.identity is None:
         raise ValueError("VAULT_NOT_AVAILABLE")
     await durable_call(ctx.config, _delete, rel, before, permanent)
 
@@ -274,7 +274,7 @@ class _MoveJournal:
     def __init__(self, store, config, vault):
         self.s = store
         self.config = config
-        self.lock = getattr(config, "root_lock", None)
+        self.lock = config.active.lock
         self.owner = [vault, self.lock.owner if self.lock and vault else None]
 
     def _load(self, path):

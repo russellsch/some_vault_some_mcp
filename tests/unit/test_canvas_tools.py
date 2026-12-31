@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from some_vault_some_mcp.tools.canvas import (
+from some_vault_some_mcp.canvas.mutations import (
     add_canvas_edge,
     add_canvas_node,
     create_canvas,

@@ -16,7 +16,7 @@ import yaml
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.permissions.config import load_shared
-from some_vault_some_mcp.shared_runtime import Service
+from some_vault_some_mcp.vault.runtime import Service
 from some_vault_some_mcp.mcp.transport import build_app, serve_network
 
 
@@ -319,7 +319,7 @@ async def test_upload_helper_and_native_image_over_http(network_policy, tmp_path
     from io import BytesIO
     from fastmcp import Client
     from PIL import Image
-    from some_vault_some_mcp.image_upload import upload_image
+    from some_vault_some_mcp.images.upload import upload_image
 
     path, tokens = network_policy
     config = yaml.safe_load(path.read_text())

@@ -9,7 +9,7 @@ from fastmcp import Client
 from some_vault_some_mcp.config import ToolOverride, VaultMcpConfig
 from some_vault_some_mcp.core import indexer
 from some_vault_some_mcp.core.embeddings import MockProvider
-from some_vault_some_mcp.core.note_pages import page
+from some_vault_some_mcp.notes.pages import page
 from some_vault_some_mcp.core.note_source import NoteLimits, read_snapshot
 from some_vault_some_mcp.mcp.responses import FORMAT, fits, json_text, wire_size
 from some_vault_some_mcp.server import build_server
@@ -181,7 +181,7 @@ def test_cr06_bounded_packing_truncation_reserve_and_preview_refit():
 
 
 def test_cr06_long_line_continuation_progress_and_section_worst(tmp_path):
-    from some_vault_some_mcp.core.note_pages import first_page_end, jump_for, parse_cursor
+    from some_vault_some_mcp.notes.pages import first_page_end, jump_for, parse_cursor
 
     vault = tmp_path / "v"
     vault.mkdir()
@@ -314,11 +314,12 @@ async def test_cr05_r1_wire_revisions_validation_legacy_compat_and_journals(tmp_
     import re
     from some_vault_some_mcp.core import split_transaction
     from some_vault_some_mcp.core.note_navigation import find_in_note, section_range
-    from some_vault_some_mcp.core.note_pages import parse_cursor
+    from some_vault_some_mcp.notes.pages import parse_cursor
     from some_vault_some_mcp.core.note_source import (
         EditError, revision, verify_revision, wire_revision,
     )
-    from some_vault_some_mcp.tools import edit, split as split_tool
+    from some_vault_some_mcp.notes import edit
+    from some_vault_some_mcp.tools import split as split_tool
 
     raw = b"# Travel\nThe train leaves at noon.\n"
     full_rev = revision(raw)

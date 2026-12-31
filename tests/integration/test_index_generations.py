@@ -313,7 +313,7 @@ def test_non_finite_vector_never_publishes(tmp_path):
 
 
 def test_single_vault_rebuild_refuses_substitution_before_publication(tmp_path, monkeypatch):
-    from some_vault_some_mcp.core.ownership import RootLock
+    from some_vault_some_mcp.vault.ownership import RootLock
     from some_vault_some_mcp.tools.index import vault_reindex
 
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))

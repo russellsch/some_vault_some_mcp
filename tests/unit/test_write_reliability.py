@@ -14,7 +14,8 @@ from some_vault_some_mcp.core.note_source import EditError, read_snapshot
 from some_vault_some_mcp.core.paths import walk_vault
 from some_vault_some_mcp.core.split_storage import Storage
 from some_vault_some_mcp.discovery import links
-from some_vault_some_mcp.tools import edit, write
+from some_vault_some_mcp.notes import edit
+from some_vault_some_mcp.tools import write
 
 
 def valid_targets(vault, source="ref"):
@@ -144,7 +145,7 @@ async def test_ambiguous_metadata_refused(tmp_path, original):
     "- <!--\n  # Archived\n  -->", "> 1. <!--\n  # Archived\n  -->",
 ])
 async def test_html_never_authorizes_a_section_edit(tmp_path, block):
-    from some_vault_some_mcp.core.note_pages import page
+    from some_vault_some_mcp.notes.pages import page
 
     path = tmp_path / "x.md"
     raw = ("# Work\n" + block + "\nLive task\n# Next\n").replace("\n", "\r\n").encode()

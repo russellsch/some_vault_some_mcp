@@ -165,7 +165,7 @@ class _VaultEventHandler:
             with ExitStack() as stack:
                 if config:
                     try:
-                        stack.enter_context(config.root_lock.single_vault(config))
+                        stack.enter_context(config.active.lock.single_vault(config))
                     except BlockingIOError:
                         self._queue(paths)
                         return

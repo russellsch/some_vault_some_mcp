@@ -14,10 +14,10 @@ from fastmcp import Client
 
 from some_vault_some_mcp import cli, shared_mutations
 from some_vault_some_mcp.config import VaultMcpConfig, load_config
-from some_vault_some_mcp.core.ownership import RootLock
+from some_vault_some_mcp.vault.ownership import RootLock
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.permissions.config import load_shared
-from some_vault_some_mcp.shared_runtime import Runtime, Service
+from some_vault_some_mcp.vault.runtime import Runtime, Service
 from some_vault_some_mcp.mcp.server import build_shared_server
 
 
@@ -83,7 +83,7 @@ def worker_events(monkeypatch, request):
             self.verify_root()
             events.append(("stop", self.config.shared_vault))
 
-    module = ModuleType("some_vault_some_mcp.core.autosave")
+    module = ModuleType("some_vault_some_mcp.vault.autosave")
     module.AutosaveWorker = Worker
     monkeypatch.setitem(sys.modules, module.__name__, module)
     return events
@@ -217,7 +217,8 @@ def test_single_vault_transport_cleans_up_on_failure_without_changing_mcp_surfac
         monkeypatch.setenv(name, str(path))
     lock = RootLock(root, shared=False)
     try:
-        config = VaultMcpConfig(vault_path=str(root), db_path=str(tmp_path / "index"), root_lock=lock)
+        config = VaultMcpConfig(vault_path=str(root), db_path=str(tmp_path / "index"))
+        config.active.lock = lock
         disabled = build_server(config, None)
         try:
             expected = asyncio.run(mcp_surface(disabled))
@@ -225,6 +226,7 @@ def test_single_vault_transport_cleans_up_on_failure_without_changing_mcp_surfac
             disabled._local_runtime.close()
 
         config = replace(config, git_auto_commit_enabled=True)
+        config.active.lock = lock
         server = build_server(config, None)
         runtime = server._local_runtime
 
@@ -328,7 +330,7 @@ def test_single_startup_failure_leaves_transport_serving_and_releases_lock(
     def transport(config, server):
         runtime = server._local_runtime
         assert runtime.ready and runtime.autosave is None
-        assert config.root_lock.verify()
+        assert config.active.lock.verify()
         asyncio.run(read_live_note(server))
         served.append(runtime)
 
@@ -337,6 +339,6 @@ def test_single_startup_failure_leaves_transport_serving_and_releases_lock(
     cli.serve(SimpleNamespace(transport="stdio", host=None, port=None, navigation_only=False, reindex_force=False))
 
     runtime, = served
-    assert runtime.closed and runtime.config.root_lock.file.closed
+    assert runtime.closed and runtime.config.active.lock.file.closed
     assert worker_events == [(stage, None) for stage in stages]
     assert "Git autosave vault=local state=paused/error reason=start-failed" in caplog.messages

@@ -402,7 +402,7 @@ class Policy:
         return permitted()
 
     def _permits_daily(self, identity_id: str, vault_id: str, required: frozenset[str]) -> bool:
-        from ..tools.daily import _daily_path, _daily_rule_dates, _shared_daily_settings
+        from ..notes.daily import _daily_path, _daily_rule_dates, _shared_daily_settings
 
         if not shared_storage.verify_root(self, vault_id):
             return False

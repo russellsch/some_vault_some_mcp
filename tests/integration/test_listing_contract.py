@@ -41,7 +41,7 @@ async def test_listing_without_configured_index(tmp_path):
 
 
 async def test_listing_read_failure_respects_privacy(tmp_path, monkeypatch):
-    from some_vault_some_mcp import shared_view
+    from some_vault_some_mcp.vault import view as shared_view
     from tests.integration.test_file_discovery import listing
 
     root = tmp_path / "notes"

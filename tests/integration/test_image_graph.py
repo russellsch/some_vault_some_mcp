@@ -8,7 +8,7 @@ from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.permissions.config import load_shared
-from some_vault_some_mcp.shared_runtime import Service
+from some_vault_some_mcp.vault.runtime import Service
 from some_vault_some_mcp.mcp.server import build_shared_server
 
 

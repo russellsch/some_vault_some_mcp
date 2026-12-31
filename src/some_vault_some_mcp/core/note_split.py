@@ -377,9 +377,9 @@ def check_restore(config, path, original, children, *, hub=b"", ranges=()):
 
 
 def public_plan_id(config, plan):
-    if not config.activation:
+    if not config.active.token:
         return plan.plan_id
-    return hashlib.sha256((config.activation + plan.plan_id).encode()).hexdigest()
+    return hashlib.sha256((config.active.token + plan.plan_id).encode()).hexdigest()
 
 
 def plan_note_split(config, path, max_bytes=None, cursor=None):

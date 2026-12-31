@@ -9,7 +9,7 @@ from fastmcp import Client
 
 
 async def upload_image(args):
-    from .shared_images import MAX_UPLOAD_BYTES
+    from .handlers import MAX_UPLOAD_BYTES
 
     endpoint = os.environ.get("VAULT_UPLOAD_URL", "")
     parsed = urlsplit(endpoint)

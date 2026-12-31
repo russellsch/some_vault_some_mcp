@@ -7,10 +7,10 @@ from copy import copy
 from functools import lru_cache
 from pathlib import Path
 
-from .core.note_source import EditError, NoteLimits
-from .mcp.responses import json_text, wire_size
-from .core.paths import ensure_md_extension, is_index_excluded, resolve_note_path
-from .shared_runtime import checked_path, logical_path, read_bytes
+from ..core.note_source import EditError, NoteLimits
+from ..mcp.responses import json_text, wire_size
+from ..core.paths import ensure_md_extension, is_index_excluded, resolve_note_path
+from .runtime import checked_path, logical_path, read_bytes
 
 
 def can_edit_path(ctx, path: str) -> bool:
@@ -23,7 +23,7 @@ def can_edit_path(ctx, path: str) -> bool:
     return "edit" in policy.actions(ctx.identity, ctx.vault, path)
 
 
-class View:
+class VaultView:
     def __init__(self, runtime, identity, names):
         self.runtime = runtime
         self.activation = runtime.activation
@@ -36,7 +36,7 @@ class View:
                               self.policy.exclusions(self.identity, self.vault))
         self.unfiltered_local = self.single_vault and not self.excluded_tags
         if self.unfiltered_local:
-            from .core.storage_identity import root_witness
+            from ..core.storage_identity import root_witness
             self.binding = root_witness(self.root) or self.activation
         self.names = {k: v for k, v in names.items() if self.permits(k)}
         self.budget = self.config.max_read_response_bytes
@@ -64,15 +64,15 @@ class View:
             raise ValueError("VAULT_NOT_AVAILABLE")
 
     def guard(self, *, write=False, transaction=False):
-        if self.single_vault and self.config.root_lock:
-            return self.config.root_lock.single_vault(self.config, write=write, transaction=transaction)
+        if self.single_vault and self.config.active.lock:
+            return self.config.active.lock.single_vault(self.config, write=write, transaction=transaction)
         return nullcontext()
 
     def path(self, rel, *, prospective=False, managed=False):
         return checked_path(self.config, rel, prospective=prospective, managed=managed)
 
     def actions(self, rel, *, strict_read=False):
-        from .permissions.policy import ACTIONS
+        from ..permissions.policy import ACTIONS
         if rel != "/":
             logical_path(rel, local=self.unfiltered_local)
         grants = ACTIONS if self.single_vault else self.policy.actions(self.identity, self.vault, rel)
@@ -97,7 +97,7 @@ class View:
     def for_note_read(self):
         if not self.excluded_tags:
             return self
-        from .core.privacy import classify
+        from ..core.privacy import classify
         # Gateway views outlive requests. Keep only this read's last classification.
         view = copy(self)
         view._classify = lru_cache(maxsize=1)(classify)
@@ -105,7 +105,7 @@ class View:
 
     def check_visible(self, rel, raw):
         if self.excluded_tags and rel.lower().endswith(".md"):
-            from .core.privacy import classify, hidden
+            from ..core.privacy import classify, hidden
             classify_tags = getattr(self, "_classify", classify)
             if hidden(classify_tags(raw, self.config.protected_tags), self.excluded_tags):
                 raise ValueError("NOT_FOUND")
@@ -144,7 +144,7 @@ class View:
         return not is_index_excluded(rel, self.config.excluded_dirs)
 
     def discovery_kinds(self):
-        from .permissions.policy import FILE_FEATURES, FILE_SUFFIXES
+        from ..permissions.policy import FILE_FEATURES, FILE_SUFFIXES
 
         if "list_files" not in self.names:
             return {}
@@ -181,7 +181,7 @@ class View:
 
     def resolve(self, path, *, fallback=True):
         if self.unfiltered_local and fallback:
-            from .core.note_source import resolve_read_path
+            from ..core.note_source import resolve_read_path
             return resolve_read_path(self.root, path)
         candidate = ensure_md_extension(logical_path(path, local=self.unfiltered_local))
         if self.visible(candidate):
@@ -208,7 +208,7 @@ class View:
         return candidate
 
     def snapshot(self, rel):
-        from .core.note_source import read_snapshot
+        from ..core.note_source import read_snapshot
         self.require(rel, "read")
         checked_path(self.config, rel, managed=True, read_alias=True)
         try:
@@ -234,5 +234,5 @@ class View:
     def check_change(self, rel, before, after):
         self.ensure_available()
         if self.config.protected_tags and rel.lower().endswith(".md"):
-            from .core.privacy import require_unchanged
+            from ..core.privacy import require_unchanged
             require_unchanged(before, after, self.config.protected_tags)

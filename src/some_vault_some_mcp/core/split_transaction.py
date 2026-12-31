@@ -267,7 +267,7 @@ class Transaction:
         for path in plan.children:
             if self.s.stat(path):
                 raise EditError("STALE_PLAN", "Destination already exists.")
-        lock = getattr(self.config, "root_lock", None)
+        lock = self.config.active.lock
         folder = self.folder
         if owner is not None:
             self.folder = f"{ROOT}/.initial-{self.id}"
@@ -525,7 +525,7 @@ def _finish(store, config, marker, split_id):
             store.sync(parent)
     with store.directory(ROOT) as parent:
         store.sync(parent)
-    lock = getattr(config, "root_lock", None)
+    lock = config.active.lock
     if lock is not None:
         lock.finish(split_id)
     if store.stat(folder):
@@ -618,7 +618,7 @@ def recover_note_splits(config, vault=None):
                     _recover(store, config, split_id)
 
     with suppress(*_FAILURES):
-        with Storage(config.vault_path, config.root_identity) as store:
+        with Storage(config.vault_path, config.active.identity) as store:
             if not _entries(store):
                 return
         confined(config, recover)
@@ -628,7 +628,7 @@ def inspect_journals(config, *, owners=None, visible=None):
     result = {}
     warning = False
     try:
-        with Storage(config.vault_path, config.root_identity) as store:
+        with Storage(config.vault_path, config.active.identity) as store:
             names = set(_entries(store))
             ids = set()
             for name in names - {".move", ".done-move"}:
