@@ -110,3 +110,34 @@ async def test_stdio_plain_and_escaped_preview_beyond_http_limit(tmp_path):
             result = await client.call_tool("edit_note", dict(path="a", old_string="a", new_string=text, dry_run=True))
             assert json.loads(result.content[0].text)["kind"] == "preview"
             assert not result.structured_content and path.read_bytes() == b"a"
+
+
+async def test_native_image_envelope_boundary(tmp_path):
+    from tests.integration.test_image_tools import png_with_size
+
+    limit = 1024**2
+    # Leave 1 KiB after base64 encoding for the wrapper and variable request ID.
+    (tmp_path / "native.png").write_bytes(png_with_size((limit - 1024) // 4 * 3))
+    server = build_server(VaultMcpConfig(vault_path=str(tmp_path), enable_images=True), None)
+    app = server.http_app(stateless_http=True, json_response=True)
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    async with app.router.lifespan_context(app), httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1", headers=headers
+    ) as client:
+        async def view(request_id):
+            params = {"name": "view_image", "arguments": {"path": "native.png"}}
+            response = await client.post("/mcp", content=message(request_id, "tools/call", params))
+            assert response.status_code == 200, response.text[:300]
+            envelope = response.json()
+            assert envelope["id"] == request_id and len(response.content) <= limit
+            metadata, image = envelope["result"]["content"]
+            assert image["type"] == "image" and image["data"]
+            return len(response.content), json.loads(metadata["text"])["preview"]
+
+        size, preview = await view("x")
+        assert not preview and limit - size > 100
+        for delta in (-1, 0, 1):
+            length, preview = await view("x" * (1 + limit - size + delta))
+            assert preview == (delta > 0)
+            if not preview:
+                assert length == limit + delta

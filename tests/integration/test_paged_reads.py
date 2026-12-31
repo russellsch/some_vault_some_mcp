@@ -19,9 +19,13 @@ def server(path, **opts):
     return build_server(VaultMcpConfig(vault_path=str(path), **opts), None)
 
 
-def check_size(result, budget):
+def result_size(result):
     # SDK 2 fills in defaults such as resultType when parsing a legacy reply.
-    assert len(result.model_dump_json(by_alias=True, exclude_none=True, exclude_unset=True).encode()) <= budget
+    return len(result.model_dump_json(by_alias=True, exclude_none=True, exclude_unset=True).encode())
+
+
+def check_size(result, budget):
+    assert result_size(result) <= budget
 
 
 async def call(client, name, budget=12288, *, error=None, **kwargs):

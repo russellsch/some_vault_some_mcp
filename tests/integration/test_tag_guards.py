@@ -177,14 +177,14 @@ async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch, final_r
     def retag(view, *args, **kwargs):
         for rel in paths(view, *args, **kwargs):
             if rel == changed.name:
-                changed.write_text("#private")
+                changed.write_text("#private [[End]]")
             yield rel
 
     read = View.read
 
     def retag_before_read(view, rel):
         if rel == changed.name:
-            changed.write_text("#private")
+            changed.write_text("#private [[End]]")
         return read(view, rel)
 
     if final_read:
@@ -202,6 +202,10 @@ async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch, final_r
         assert graph["broken"][0]["target"] == "Changed"
         changed.write_text("public")
         assert "NOT_FOUND" in await refuse(client, "get_outlinks", path="Changed")
+        (root / "End.md").write_text("public")
+        changed.write_text("[[End]]")
+        traversal = await call(client, "get_graph_neighbors", path="Open", depth=2)
+        assert traversal["results"] == []
 
 
 @pytest.mark.asyncio

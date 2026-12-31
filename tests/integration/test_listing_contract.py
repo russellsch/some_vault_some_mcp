@@ -38,3 +38,32 @@ async def test_listing_without_configured_index(tmp_path):
         for args in ({"tags": ["x"]}, {"projects": ["x"]}, {"status": "x"}, {"area": "x"}):
             result = await client.call_tool("list_files", args, raise_on_error=False)
             assert result.is_error and "configured index path" in result.content[0].text
+
+
+async def test_listing_read_failure_respects_privacy(tmp_path, monkeypatch):
+    from some_vault_some_mcp import shared_view
+    from tests.integration.test_file_discovery import listing
+
+    root = tmp_path / "notes"
+    root.mkdir()
+    for name in ("a.md", "b.md"):
+        (root / name).write_text("body")
+    read = shared_view.read_bytes
+
+    def unreadable(config, path):
+        if path == "a.md":
+            raise OSError("unreadable")
+        return read(config, path)
+
+    monkeypatch.setattr(shared_view, "read_bytes", unreadable)
+    for exclusions in (frozenset(), frozenset({"private"})):
+        config = VaultMcpConfig(vault_path=str(root), db_path=str(tmp_path / "db"), excluded_tags=exclusions)
+        async with Client(build_server(config, None)) as client:
+            result = await listing(client)
+            assert result["next_cursor"] is None
+            rows = result["files"]
+            assert rows[-1]["path"] == "b.md"
+            if exclusions:
+                assert len(rows) == 1 and "a.md" not in str(result)
+            else:
+                assert result["partial"] and rows[:-1] == [{"path": "a.md", "type": "markdown"}]
