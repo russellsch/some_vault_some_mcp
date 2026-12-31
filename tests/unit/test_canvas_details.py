@@ -1,7 +1,7 @@
 import json
 
 from some_vault_some_mcp.config import VaultMcpConfig
-from some_vault_some_mcp.core.note_source import wire_size
+from some_vault_some_mcp.mcp.responses import wire_size
 from some_vault_some_mcp.server import build_server
 
 

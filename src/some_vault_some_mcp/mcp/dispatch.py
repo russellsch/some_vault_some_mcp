@@ -6,30 +6,33 @@ from pathlib import Path
 
 from anyio import to_thread
 
-from .core.atomic_write import write_guard, write_root
-from .core.canvas import find_edge, find_node, parse_canvas
-from .core.frontmatter import parse_frontmatter
-from .core.note_navigation import find_in_note
-from .core.note_pages import page, parse_cursor
-from .core.note_source import EditError, json_text, revision, verify_revision, wire_size
-from .core.paths import check_blocked_suffixes, ensure_canvas_extension, ensure_md_extension
-from .core.text_pages import text_page
-from .core.storage_identity import cursor_root
-from .discovery.files import list_files
-from .discovery.graph import query_graph
-from .discovery.tags import get_tags
-from .tools import canvas, daily, edit, write
-from .shared_runtime import logical_path
-from .shared_view import can_edit_path
+from ..shared_images import create_image, view_image
+from ..shared_search import search
+from ..core.atomic_write import write_guard, write_root
+from ..core.canvas import find_edge, find_node, parse_canvas
+from ..core.frontmatter import parse_frontmatter
+from ..core.note_navigation import find_in_note
+from ..core.note_pages import page, parse_cursor
+from ..core.note_source import EditError, revision, verify_revision
+from .responses import json_text, wire_size
+from ..core.paths import check_blocked_suffixes, ensure_canvas_extension, ensure_md_extension
+from ..core.text_pages import text_page
+from ..core.storage_identity import cursor_root
+from ..discovery.files import list_files
+from ..discovery.graph import query_graph
+from ..discovery.tags import get_tags
+from ..tools import canvas, daily, edit, write
+from ..shared_runtime import logical_path
+from ..shared_view import can_edit_path
+from .rules import RULES
 
 READERS = {"get_note": "note", "get_note_outline": "outline", "get_note_section": "section",
            "get_daily_note": "daily", "find_in_note": "lookup"}
-GRAPH = {"get_outlinks", "get_backlinks", "get_graph_neighbors", "find_broken_links", "find_orphans"}
 SPLITS = {"plan_note_split", "apply_note_split", "get_note_split_status", "undo_note_split", "finalize_note_split"}
 
 
 def daily_target(ctx, date=None, clock=None):
-    from .shared_policy import path_parts
+    from ..shared_policy import path_parts
 
     captured = daily.datetime.strptime(clock, "%Y%m%d%H%M%S") if clock else (
         daily.parse_date_str(date) if date else daily.datetime.now())
@@ -83,27 +86,19 @@ def note_page(ctx, name, args, uri):
     return result
 
 
-def browse(ctx, name, args, uri):
-    if name == "get_tags":
-        return get_tags(ctx, args, uri)
-    if name == "list_files":
-        return list_files(ctx, args)
-    if name == "read_canvas":
-        rel = ensure_canvas_extension(logical_path(args["path"], local=ctx.unfiltered_local))
-        data = parse_canvas(ctx.read(rel).decode())
-        node, edge = args.get("node_id"), args.get("edge_id")
-        if node is not None and edge is not None:
-            raise ValueError("INVALID_ARGUMENT")
-        scope = [name, rel, node, edge]
-        item = find_node(data, node) if node is not None else find_edge(data, edge) if edge is not None else data
-        if item is None:
-            raise ValueError("NOT_FOUND")
-        key = "node" if node is not None else "edge" if edge is not None else "canvas"
-        report = json_text({key: item.model_dump(mode="json", by_alias=True, exclude_unset=True)})
-        return json.loads(text_page(report, args.get("cursor"), ctx.budget, scope))
-    if name in GRAPH:
-        return query_graph(ctx, name, args)
-    raise ValueError("NOT_FOUND")
+def read_canvas(ctx, name, args, uri):
+    rel = ensure_canvas_extension(logical_path(args["path"], local=ctx.unfiltered_local))
+    data = parse_canvas(ctx.read(rel).decode())
+    node, edge = args.get("node_id"), args.get("edge_id")
+    if node is not None and edge is not None:
+        raise ValueError("INVALID_ARGUMENT")
+    scope = [name, rel, node, edge]
+    item = find_node(data, node) if node is not None else find_edge(data, edge) if edge is not None else data
+    if item is None:
+        raise ValueError("NOT_FOUND")
+    key = "node" if node is not None else "edge" if edge is not None else "canvas"
+    report = json_text({key: item.model_dump(mode="json", by_alias=True, exclude_unset=True)})
+    return json.loads(text_page(report, args.get("cursor"), ctx.budget, scope))
 
 
 def _json(value, expected):
@@ -196,7 +191,7 @@ async def write_file(ctx, name, args, *, retry_from=None):
             return await getattr(edit, name)(ctx.root, **args, limits=ctx.limits,
                                              protected_tags=ctx.config.protected_tags)
         if deleting:
-            from .shared_mutations import delete_shared
+            from ..shared_mutations import delete_shared
             await delete_shared(ctx, rel, (original, before), permanent)
         elif is_canvas:
             for field in ("nodes", "edges", "node_ids", "edge_ids"):
@@ -242,9 +237,9 @@ async def write_file(ctx, name, args, *, retry_from=None):
 
 
 def _reindex_local(ctx, path):
-    from .core.indexer import has_compatible_index
-    from .core.paths import AmbiguousNoteError
-    from .tools.index import vault_reindex
+    from ..core.indexer import has_compatible_index
+    from ..core.paths import AmbiguousNoteError
+    from ..tools.index import vault_reindex
 
     runtime, cfg = ctx.runtime, ctx.config
     # Shutdown drains this lock even when the request has been cancelled.
@@ -289,82 +284,92 @@ async def index_tool(ctx, name, args):
     if ctx.excluded_tags:
         return {"search": "ready"}
     if ctx.unfiltered_local:
-        from .core.indexer import get_index_status, has_compatible_index
+        from ..core.indexer import get_index_status, has_compatible_index
         if (ctx.provider is None or not ctx.config.db_path
                 or not await to_thread.run_sync(has_compatible_index, ctx.config.db_path, ctx.provider)):
             return {"search": "unavailable"}
         status = await to_thread.run_sync(get_index_status, ctx.root, ctx.config.db_path, ctx.provider.dimensions)
         return {"search": "ready", "files": status["total_files"], "chunks": status["total_chunks"],
                 "pending": status["pending_reindex"], "degraded": status["serving_degraded"]}
-    from .core.indexer import get_shared_index_status
+    from ..core.indexer import get_shared_index_status
     return await to_thread.run_sync(get_shared_index_status, ctx.config, ctx.provider)
 
 
-async def execute(ctx, name, args, uri=None):
+async def transaction(ctx, name, args):
     runtime = ctx.runtime
-    # Keep reads and exact search available while the local index rebuilds.
-    if name == "vault_reindex" and ctx.unfiltered_local:
-        return await index_tool(ctx, name, args)
-    if name in READERS or name in GRAPH or name in {"get_tags", "list_files", "read_canvas", "view_image"}:
+    from ..shared_mutations import mutate, outstanding, needs_recovery
+    writes = not ctx.single_vault and RULES[name].execution.transaction
+    if writes:
+        try:
+            runtime.lock.mark(True)
+        except OSError:
+            runtime.offline = True
+            raise
+    try:
+        return await mutate(ctx, name, args)
+    except EditError as exc:
+        if exc.code == "MOVE_RECOVERY_REQUIRED":
+            runtime.offline = True
+        raise
+    finally:
+        if writes and not runtime.offline:
+            try:
+                if not ctx.available or needs_recovery(ctx.config, ctx.state_dir, ctx.vault):
+                    runtime.offline = True
+                elif not outstanding(ctx.config, ctx.state_dir):
+                    runtime.lock.mark(False)
+            except Exception:
+                runtime.offline = True
+                raise
+
+
+async def execute(ctx, name, args, handler, uri=None):
+    runtime = ctx.runtime
+    execution = RULES[name].execution
+    # Unfiltered local reindex owns a separate lock, keeping ordinary reads available.
+    if execution.worker == "index" and ctx.unfiltered_local:
+        return await handler(ctx, name, args)
+    if execution.worker == "read":
         def read():
             with ctx.guard():
                 ctx.ensure_available()
-                if name == "view_image":
-                    from .shared_images import view_image
-
-                    result = view_image(ctx, **args)
-                else:
-                    result = (note_page if name in READERS else browse)(ctx, name, args, uri)
+                result = handler(ctx, name, args, uri)
                 ctx.ensure_available()
                 return result
+
         token = cursor_root.set(ctx.binding if ctx.unfiltered_local else "")
         try:
             return await runtime.io(read)
         finally:
             cursor_root.reset(token)
-    # The existing write adapters also do synchronous I/O between awaits.
+
     def run():
         ctx.ensure_available()
-        write = name not in {"plan_note_split", "get_note_split_status", "vault_index_status", "vault_reindex"}
-        with ctx.guard(write=write, transaction=write and (name in SPLITS or name == "move_note")):
-            result = asyncio.run(_change(ctx, name, args))
-        if name in {"plan_note_split", "get_note_split_status", "vault_index_status"} or args.get("dry_run"):
+        with ctx.guard(write=execution.write_lock, transaction=execution.transaction):
+            result = asyncio.run(handler(ctx, name, args))
+        if not execution.check_activation or args.get("dry_run"):
             ctx.ensure_available()
         return result
+
     return await runtime.io(run)
 
 
-async def _change(ctx, name, args):
-    runtime = ctx.runtime
-    if name == "create_image":
-        from .shared_images import create_image
-
-        return await create_image(ctx, **args)
-    if name in {"vault_reindex", "vault_index_status"}:
-        return await index_tool(ctx, name, args)
-    if name in SPLITS or name == "move_note":
-        from .shared_mutations import mutate, outstanding, needs_recovery
-        writes = not ctx.single_vault and name not in {"plan_note_split", "get_note_split_status"}
-        if writes:
-            try:
-                runtime.lock.mark(True)
-            except OSError:
-                runtime.offline = True
-                raise
-        try:
-            return await mutate(ctx, name, args)
-        except EditError as exc:
-            if exc.code == "MOVE_RECOVERY_REQUIRED":
-                runtime.offline = True
-            raise
-        finally:
-            if writes and not runtime.offline:
-                try:
-                    if not ctx.available or needs_recovery(ctx.config, ctx.state_dir, ctx.vault):
-                        runtime.offline = True
-                    elif not outstanding(ctx.config, ctx.state_dir):
-                        runtime.lock.mark(False)
-                except Exception:
-                    runtime.offline = True
-                    raise
-    return await write_file(ctx, name, args)
+HANDLERS = {
+    "list_vaults": lambda gateway: gateway.inventory(),
+    "search": search,
+    "list_files": lambda ctx, name, args, uri: list_files(ctx, args),
+    "get_tags": lambda ctx, name, args, uri: get_tags(ctx, args, uri),
+    **dict.fromkeys(("get_outlinks", "get_backlinks", "get_graph_neighbors", "find_broken_links", "find_orphans"),
+                    lambda ctx, name, args, uri: query_graph(ctx, name, args)),
+    **dict.fromkeys(READERS, note_page),
+    "read_canvas": read_canvas,
+    "view_image": lambda ctx, name, args, uri: view_image(ctx, **args),
+    "create_image": lambda ctx, name, args: create_image(ctx, **args),
+    "vault_index_status": index_tool,
+    "vault_reindex": index_tool,
+    **dict.fromkeys(SPLITS | {"move_note"}, transaction),
+    **dict.fromkeys(("create_daily_note", "create_note", "append_to_note", "prepend_to_note", "edit_note",
+                     "patch_note", "update_frontmatter", "delete_note", "create_canvas", "add_canvas_node",
+                     "update_canvas_node", "remove_canvas_nodes", "add_canvas_edge", "update_canvas_edge",
+                     "remove_canvas_edges"), write_file),
+}

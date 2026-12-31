@@ -18,7 +18,7 @@ from some_vault_some_mcp.core.ownership import RootLock
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import Runtime, Service
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 
 
 ENABLE_ENV = "VAULT_GIT_AUTO_COMMIT"

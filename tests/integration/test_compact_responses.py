@@ -10,10 +10,11 @@ from some_vault_some_mcp.config import ToolOverride, VaultMcpConfig
 from some_vault_some_mcp.core import indexer
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.note_pages import page
-from some_vault_some_mcp.core.note_source import FORMAT, NoteLimits, fits, json_text, read_snapshot, wire_size
+from some_vault_some_mcp.core.note_source import NoteLimits, read_snapshot
+from some_vault_some_mcp.mcp.responses import FORMAT, fits, json_text, wire_size
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.shared_search import _bounded
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_shared_search import Provider
 from tests.integration.test_shared_server import call, setup
 

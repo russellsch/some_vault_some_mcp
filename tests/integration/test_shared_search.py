@@ -12,7 +12,7 @@ import pytest
 from some_vault_some_mcp import shared_runtime, shared_search
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import indexer, paths
-from some_vault_some_mcp.core.note_source import fits
+from some_vault_some_mcp.mcp.responses import fits
 
 
 class Provider:

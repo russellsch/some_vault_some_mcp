@@ -11,7 +11,7 @@ from fastmcp import Client
 from mcp.shared.exceptions import MCPError
 
 from some_vault_some_mcp.config import ToolOverride, VaultMcpConfig
-from some_vault_some_mcp.core.note_source import FORMAT
+from some_vault_some_mcp.mcp.responses import FORMAT
 from some_vault_some_mcp.server import build_server
 
 

@@ -105,7 +105,7 @@ def _serve_shared(args, config, policy):
     from .core.embeddings import get_provider
     from .shared_runtime import Service
     from .shared_policy import token_values
-    from .shared_server import build_shared_server
+    from .mcp.server import build_shared_server
 
     identity = os.environ.get("VAULT_IDENTITY")
     if config.transport == "stdio":
@@ -126,7 +126,7 @@ def _serve_shared(args, config, policy):
         if config.transport == "stdio":
             _run_transport(config, build_shared_server(service, identity))
         else:
-            from .shared_transport import serve_network
+            from .mcp.transport import serve_network
             serve_network(service, config.host, config.port)
 
 

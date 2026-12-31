@@ -8,8 +8,10 @@ import re
 from datetime import datetime
 
 from .note_navigation import _headings, _unsupported
-from .note_source import (MIN_RESPONSE, WIRE_REV_DIGEST_RE, EditError, Snapshot, body_offset,
-                          fits, json_text, verify_revision, wire_digest, wire_revision, wire_size)
+from .note_source import (
+    WIRE_REV_DIGEST_RE, EditError, Snapshot, body_offset, verify_revision, wire_digest, wire_revision,
+)
+from ..mcp.responses import MIN_RESPONSE, fits, json_text, wire_size
 
 
 def invalid_cursor():

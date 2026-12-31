@@ -17,6 +17,7 @@ from .config import ToolOverride, validate_auto_commit
 from .core.paths import EXCLUDED_DIRS, valid_component
 from .core.privacy import normalize_tag
 from .core.wikilinks import IMAGE_SUFFIXES
+from .mcp.rules import RULES
 
 ADMIN_ACTIONS = frozenset({"operator", "diagnostics", "reindex"})
 ACTIONS = ADMIN_ACTIONS | {
@@ -29,36 +30,7 @@ _ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\Z")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 
-# Names here are canonical, regardless of an operator's public aliases.
-_TOOL_GROUPS = (
-    ("", ".md", "read", "search get_note get_note_outline get_note_section find_in_note get_tags"),
-    ("", ".md", "create", "create_note"),
-    ("", ".md", "append", "append_to_note"),
-    ("", ".md", "read edit", "prepend_to_note update_frontmatter"),
-    ("", ".md", "read move", "move_note"),
-    ("", ".md", "read delete_soft", "delete_note"),
-    ("editing", ".md", "read edit", "edit_note patch_note"),
-    ("splitting", ".md", "read edit", "plan_note_split apply_note_split"),
-    ("", ".md", "read", "get_note_split_status"),
-    ("", ".md", "read edit", "undo_note_split finalize_note_split"),
-    ("daily_notes", ".md", "read", "get_daily_note"),
-    ("daily_notes", ".md", "create", "create_daily_note"),
-    ("graph", ".md", "read", "get_backlinks get_outlinks get_graph_neighbors find_orphans find_broken_links"),
-    ("images", FILE_SUFFIXES["image"], "read", "view_image"),
-    ("images", FILE_SUFFIXES["image"], "create", "create_image"),
-    ("canvas", ".canvas", "read", "read_canvas"),
-    ("canvas", ".canvas", "create", "create_canvas"),
-    ("canvas", ".canvas", "read edit",
-     "add_canvas_node update_canvas_node remove_canvas_nodes add_canvas_edge update_canvas_edge remove_canvas_edges"),
-    ("", "", "diagnostics", "vault_index_status"),
-    ("semantic_search", "", "reindex", "vault_reindex"),
-)
-_REQUIREMENTS = {
-    name: (feature, extension, frozenset(actions.split()))
-    for feature, extension, actions, tools in _TOOL_GROUPS
-    for name in tools.split()
-}
-TOOLS = frozenset(_REQUIREMENTS) | {"list_vaults", "list_files"}
+TOOLS = frozenset(RULES)
 
 
 @dataclass(frozen=True)
@@ -367,10 +339,10 @@ class Policy:
             return True
         if canonical_name == "list_files":
             return bool(self.discovery_kinds(identity_id, vault_id))
-        requirement = _REQUIREMENTS.get(canonical_name)
+        requirement = RULES.get(canonical_name)
         if not requirement or not self.accessible(identity_id, vault_id):
             return False
-        feature, extension, required = requirement
+        feature, extension, required = requirement.feature, requirement.extension, requirement.actions
         if canonical_name == "delete_note" and trash_disabled:
             required |= {"delete_hard"}
         if feature and not self.vaults[vault_id].features[feature]:
@@ -765,7 +737,7 @@ def token_values(policy: Policy) -> dict[str, str]:
 
 
 def load_shared(path: str, *, require_tokens: bool = False) -> Policy:
-    from .core.note_source import MAX_RESPONSE
+    from .mcp.responses import MAX_RESPONSE
 
     if not path:
         raise ValueError("Set VAULT_CONFIG to the shared policy file")

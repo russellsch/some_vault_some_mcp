@@ -1,7 +1,8 @@
 import pytest
 
 from some_vault_some_mcp.core.note_navigation import find_in_note, section_range
-from some_vault_some_mcp.core.note_source import EditError, fits, read_snapshot
+from some_vault_some_mcp.core.note_source import EditError, read_snapshot
+from some_vault_some_mcp.mcp.responses import fits
 
 
 def test_clipped_folded_matches_preserve_bytes(tmp_path):

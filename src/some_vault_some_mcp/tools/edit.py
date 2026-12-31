@@ -5,9 +5,10 @@ from pathlib import Path
 
 from ..core.atomic_write import atomic_replace_bytes, file_locks
 from ..core.note_source import (
-    MAX_ARGUMENT_BYTES, EditError, NoteLimits, Snapshot, body_offset, fits, read_snapshot,
-    resolve_note, verify_revision, wire_revision,
+    MAX_ARGUMENT_BYTES, EditError, NoteLimits, Snapshot, body_offset, read_snapshot, resolve_note,
+    verify_revision, wire_revision,
 )
+from ..mcp.responses import fits
 
 
 def _literal(text: str, newline: bytes) -> bytes:

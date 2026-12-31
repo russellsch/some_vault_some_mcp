@@ -127,7 +127,7 @@ async def test_shared_exact_image_grants_and_private_destinations(tmp_path, monk
 
     from some_vault_some_mcp.shared_policy import load_shared
     from some_vault_some_mcp.shared_runtime import Service
-    from some_vault_some_mcp.shared_server import build_shared_server
+    from some_vault_some_mcp.mcp.server import build_shared_server
 
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
     vault = tmp_path / "vault"
@@ -242,7 +242,8 @@ async def test_image_wire_budgets(tmp_path):
 
 
 def test_native_image_budget_counts_json_rpc_request_id(monkeypatch):
-    from some_vault_some_mcp.core.note_source import EditError, rpc_request_id
+    from some_vault_some_mcp.core.note_source import EditError
+    from some_vault_some_mcp.mcp.responses import rpc_request_id
 
     result = shared_images.ImageResult({}, "image/png", encoded(fixture_image()))
     monkeypatch.setattr(shared_images, "MAX_IMAGE_RESPONSE_BYTES", 512)

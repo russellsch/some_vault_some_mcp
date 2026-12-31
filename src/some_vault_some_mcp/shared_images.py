@@ -11,7 +11,8 @@ from fastmcp.tools import ToolResult
 from mcp.types import ImageContent, TextContent
 
 from .core.atomic_write import atomic_create_bytes, file_locks, write_guard, write_root
-from .core.note_source import EditError, json_text, rpc_request_id, wire_result
+from .core.note_source import EditError
+from .mcp.responses import json_text, rpc_request_id, wire_result
 from .core.paths import check_blocked_suffixes
 from .core.split_storage import Storage
 from .core.wikilinks import IMAGE_SUFFIXES

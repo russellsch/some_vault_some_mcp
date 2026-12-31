@@ -1,6 +1,6 @@
 """Prepare one authorized graph per request and fit the result."""
 
-from ..core.note_source import json_text, wire_size
+from ..mcp.responses import json_text, wire_size
 from . import links
 from .results import bounded
 

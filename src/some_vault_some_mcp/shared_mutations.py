@@ -13,7 +13,8 @@ from anyio import to_thread
 
 from .core.atomic_write import ensure_parents, write_root
 from .core.exclusive_move import _has_exact_leaf
-from .core.note_source import EditError, fits, json_text, revision, verify_revision
+from .core.note_source import EditError, revision, verify_revision
+from .mcp.responses import fits, json_text
 from .core.note_split import build_plan, check_split_path, plan_page
 from .core.paths import EXCLUDED_DIRS, check_blocked_suffixes, ensure_md_extension
 from .core.privacy import classify, hidden, require_unchanged

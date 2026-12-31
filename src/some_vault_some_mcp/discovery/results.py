@@ -1,6 +1,6 @@
 """Fit tag and graph lists into the response budget."""
 
-from ..core.note_source import json_text, wire_size
+from ..mcp.responses import json_text, wire_size
 
 
 def bounded(ctx, key, items, *, uri=None, partial=False):

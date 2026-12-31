@@ -5,7 +5,8 @@ import re
 from pathlib import Path
 
 from ..core.frontmatter import extract_all_tags, parse_frontmatter
-from ..core.note_source import EditError, json_text, wire_size
+from ..core.note_source import EditError
+from ..mcp.responses import json_text, wire_size
 from ..core.storage_identity import cursor_root
 from ..shared_runtime import logical_path
 

@@ -15,7 +15,7 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.routing import Router
 
-from .shared_policy import token_values
+from ..shared_policy import token_values
 
 log = logging.getLogger(__name__)
 
@@ -100,7 +100,7 @@ def _origin_matches(origin: str, expected: str) -> bool:
 
 
 def build_app(service, host: str, port: int):
-    from .shared_server import build_shared_server
+    from .server import build_shared_server
 
     host, port = _listener(host, port)
     hosts = _allowed_hosts(host, port)

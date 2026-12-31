@@ -11,7 +11,8 @@ from contextlib import suppress
 from copy import copy
 
 from . import note_split
-from .note_source import EditError, json_text, revision, verify_revision
+from .note_source import EditError, revision, verify_revision
+from ..mcp.responses import json_text
 from .privacy import normalize_tag
 from .split_storage import ROOT, Storage, confined, identity, require, unsupported
 from .storage_identity import root_witness

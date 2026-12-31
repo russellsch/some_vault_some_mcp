@@ -13,7 +13,7 @@ from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import RootLock, Service
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 
 
 @pytest.fixture
@@ -630,7 +630,7 @@ async def test_case_distinct_vault_mutations_use_separate_worker_locks(setup):
     ["mark-directory"] if os.name != "nt" else []
 )])
 async def test_failed_marker_sync_stops_writes_until_restart(setup, monkeypatch, failure):
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, data, start = setup
     data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
@@ -674,7 +674,7 @@ async def test_failed_marker_sync_stops_writes_until_restart(setup, monkeypatch,
 async def test_cancelled_discovery_keeps_lock_until_check_returns(setup, monkeypatch):
     import asyncio
     import threading
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, _, start = setup
     entered, release = threading.Event(), threading.Event()
@@ -709,7 +709,7 @@ async def test_cancelled_publication_holds_worker_and_root_until_done(setup, mon
     import asyncio
     import threading
     from some_vault_some_mcp.core.split_storage import Storage
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, _, start = setup
     entered, release = threading.Event(), threading.Event()
@@ -754,7 +754,7 @@ async def test_get_note_classifies_identical_bytes_once_per_request(setup, monke
     from unittest.mock import Mock
 
     from some_vault_some_mcp.core import note_source, privacy
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, data, start = setup
     data["vaults"]["work"]["privacy"] = {"excluded_tags": ["private"]}
@@ -785,7 +785,7 @@ async def test_get_note_classifies_identical_bytes_once_per_request(setup, monke
 @pytest.mark.parametrize("operation", ["read", "move"])
 async def test_substitution_mid_request_never_reads_or_mutates_replacement(setup, monkeypatch, operation):
     from some_vault_some_mcp.core import note_source, split_storage
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, data, start = setup
     data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
@@ -863,7 +863,7 @@ async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monke
 @pytest.mark.parametrize("replacement", [True, False])
 async def test_renamed_parent_cannot_redirect_staged_creation(setup, monkeypatch, replacement):
     from some_vault_some_mcp.core.split_storage import Storage
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, _, start = setup
     inbox = work / "Incoming"
@@ -915,7 +915,7 @@ from some_vault_some_mcp.core.split_storage import Storage
 from some_vault_some_mcp.server import build_server
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import Service
-from some_vault_some_mcp.shared_server import Gateway
+from some_vault_some_mcp.mcp.server import Gateway
 from some_vault_some_mcp.config import VaultMcpConfig
 
 move = Storage.move

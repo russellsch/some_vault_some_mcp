@@ -10,7 +10,7 @@ from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.indexer import full_index
 from some_vault_some_mcp.server import IndexGate, build_server
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_file_discovery import listing
 from tests.integration.test_shared_server import setup
 

@@ -8,7 +8,7 @@ from fastmcp import Client
 
 from some_vault_some_mcp.config import ToolOverride, VaultMcpConfig
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_shared_server import setup
 
 

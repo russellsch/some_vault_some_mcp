@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from some_vault_some_mcp.config import VaultMcpConfig
-from some_vault_some_mcp.core.note_source import EditError, fits
+from some_vault_some_mcp.core.note_source import EditError
+from some_vault_some_mcp.mcp.responses import fits
 from some_vault_some_mcp.core.ownership import RootLock
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
 from some_vault_some_mcp.shared_mutations import (

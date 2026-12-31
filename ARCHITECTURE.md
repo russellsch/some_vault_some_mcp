@@ -19,3 +19,9 @@ The CLI starts either one local vault or a shared service. FastMCP validates the
 ## Recovery and shutdown
 
 Acquire ownership and verify the physical root before recovery. Resolve pending journals before starting index or autosave work. Keep an unavailable vault offline when recovery cannot establish a safe state. Stop new work and drain active workers before releasing ownership. See the [operator recovery procedure](README.md#splitting-a-note) before changing versions.
+
+## Adding a tool
+
+For a read-only discovery tool such as `get_tags`, put its typed signature and description in [the catalog](src/some_vault_some_mcp/mcp/catalog.py). Set its feature, suffix and actions in [the static rules](src/some_vault_some_mcp/mcp/rules.py). Bind its handler in [dispatch](src/some_vault_some_mcp/mcp/dispatch.py). The read worker already checks availability, root ownership and cursor scope. Use the view to read files, and [response framing](src/some_vault_some_mcp/mcp/responses.py) to fit results. Add independent schema, permissions and size assertions to the discovery profiles and feature tests.
+
+The gateway checks activation using the execution rule. Client hints describe that behavior. Local reindex takes its own index lock. Moves and split mutations require exclusive transaction handling and preflight their receipts before publication.

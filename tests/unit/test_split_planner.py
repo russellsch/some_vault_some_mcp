@@ -7,7 +7,8 @@ import pytest
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import note_split
-from some_vault_some_mcp.core.note_source import EditError, fits
+from some_vault_some_mcp.core.note_source import EditError
+from some_vault_some_mcp.mcp.responses import fits
 from some_vault_some_mcp.core.note_split import build_plan, check_restore, plan_note_split
 
 
@@ -543,7 +544,7 @@ def test_split_checks_literal_backslash_alias(vault, tmp_path):
 
 
 def test_single_child_plan_fits_at_its_minimum_page_budget(vault):
-    from some_vault_some_mcp.core.note_source import json_text, wire_size
+    from some_vault_some_mcp.mcp.responses import json_text, wire_size
 
     page = plan_note_split(vault, "Long")
     page.pop("hub_preview", None)

@@ -17,7 +17,7 @@ import yaml
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.shared_policy import load_shared
 from some_vault_some_mcp.shared_runtime import Service
-from some_vault_some_mcp.shared_transport import build_app, serve_network
+from some_vault_some_mcp.mcp.transport import build_app, serve_network
 
 
 @pytest.fixture

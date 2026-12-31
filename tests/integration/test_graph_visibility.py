@@ -3,7 +3,7 @@
 import pytest
 from fastmcp import Client
 
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_shared_server import call, setup
 from tests.integration.test_tag_server import single_vault
 

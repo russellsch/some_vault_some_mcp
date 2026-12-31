@@ -3,7 +3,7 @@
 from collections import Counter
 
 from ..core.frontmatter import extract_all_tags
-from ..core.note_source import json_text
+from ..mcp.responses import json_text
 from .results import bounded
 
 

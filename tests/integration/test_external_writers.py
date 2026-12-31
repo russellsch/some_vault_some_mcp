@@ -9,7 +9,7 @@ from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.note_source import EditError, revision
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
 from some_vault_some_mcp.shared_mutations import delete_shared
-from some_vault_some_mcp.shared_server import Gateway
+from some_vault_some_mcp.mcp.server import Gateway
 from tests.integration.test_shared_server import setup
 from tests.unit.test_shared_mutations import _delete_snapshot, view
 from tests.unit.test_split_transaction import ORIGINAL, apply, vault

@@ -11,7 +11,8 @@ import pytest
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import split_storage as storage, split_transaction
-from some_vault_some_mcp.core.note_source import EditError, fits, read_snapshot
+from some_vault_some_mcp.core.note_source import EditError, read_snapshot
+from some_vault_some_mcp.mcp.responses import fits
 from some_vault_some_mcp.core.note_split import _build_plan, build_plan
 from some_vault_some_mcp.core.ownership import RootLock
 from some_vault_some_mcp.core.split_transaction import Transaction

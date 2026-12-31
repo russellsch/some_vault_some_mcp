@@ -6,7 +6,8 @@ import os
 import anyio
 
 from ..core.atomic_write import file_locks
-from ..core.note_source import EditError, verify_revision, fits
+from ..core.note_source import EditError, verify_revision
+from ..mcp.responses import fits
 from ..core.note_split import build_plan, plan_note_split, public_plan_id
 from ..core.split_storage import ROOT, confined
 from ..core.split_transaction import (

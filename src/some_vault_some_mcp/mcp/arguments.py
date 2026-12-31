@@ -9,9 +9,8 @@ from mcp.shared.exceptions import MCPError
 from pydantic import ConfigDict, StrictBool, StrictInt, ValidationError, create_model
 from pydantic.json_schema import SkipJsonSchema
 
-from .core.note_source import (
-    MAX_ARGUMENT_BYTES, MIN_RESPONSE, EditError, json_text, rpc_request_id, server_meta, wire_result, wire_size,
-)
+from ..core.note_source import MAX_ARGUMENT_BYTES, EditError
+from .responses import MIN_RESPONSE, json_text, rpc_request_id, server_meta, wire_result, wire_size
 
 # The server uses None internally for omitted arguments. Null is not a selector.
 _OptionalText = str | SkipJsonSchema[None]

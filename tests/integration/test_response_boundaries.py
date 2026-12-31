@@ -9,9 +9,9 @@ from fastmcp import Client
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.indexer import full_index
-from some_vault_some_mcp.core.note_source import FORMAT
+from some_vault_some_mcp.mcp.responses import FORMAT
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_image_tools import client as image_client, encoded, fixture_image
 from tests.integration.test_paged_reads import call, result_size, server
 from tests.integration.test_shared_server import setup
@@ -172,3 +172,34 @@ async def test_image_receipt_boundary(tmp_path):
                 assert not result.is_error and result.content == full.content
                 assert list(root.rglob("*.png")) == [root / args["path"]]
                 assert (root / args["path"]).read_bytes() == raw
+
+
+async def test_overhead_is_request_local_and_resets_on_failure(setup, monkeypatch):
+    import asyncio
+
+    from some_vault_some_mcp.mcp import server as gateway_module
+    from some_vault_some_mcp.mcp.responses import response_overhead
+
+    _, _, _, start = setup
+    barrier = asyncio.Barrier(2)
+    execute = gateway_module.execute
+
+    async def overlap(ctx, *args):
+        await asyncio.wait_for(barrier.wait(), timeout=5)
+        assert response_overhead.get() == ctx.overhead
+        if ctx.vault == "other":
+            raise ValueError("NOT_FOUND")
+        return await execute(ctx, *args)
+
+    monkeypatch.setattr(gateway_module, "execute", overlap)
+    with start(512) as service:
+        gateway = gateway_module.Gateway(service, "user", {"get_note": "get_note"})
+
+        async def request(vault):
+            result = await gateway.result("get_note", {"vault": vault, "path": "Inbox.md"})
+            assert response_overhead.get() == 0
+            return result
+
+        note, failure = await asyncio.gather(request("work"), request("other"))
+        assert note["content"] == "prior" and note["vault"] == "work"
+        assert failure["code"] == "NOT_FOUND"

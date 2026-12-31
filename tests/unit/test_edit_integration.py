@@ -7,7 +7,7 @@ import os
 import anyio
 import pytest
 
-from some_vault_some_mcp import editing_tools
+from some_vault_some_mcp.mcp import arguments as editing_tools
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import atomic_write as atomic, note_navigation as nav
 from some_vault_some_mcp.core.split_storage import Storage

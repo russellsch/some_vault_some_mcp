@@ -13,7 +13,7 @@ from some_vault_some_mcp import cli, server
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import embeddings, indexer, watcher
 from some_vault_some_mcp.core.note_source import wire_revision
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_shared_search import Provider
 from tests.integration.test_shared_server import call, setup
 from tests.integration.test_tag_server import PRIVATE, single_vault, refuse

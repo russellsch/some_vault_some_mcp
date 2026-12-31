@@ -18,7 +18,8 @@ from .core.filters import escape_string
 from .core.frontmatter import extract_all_tags
 from .core.indexer import _scan_vault_complete, scoring_vector, shared_generation_reader, under_uncertain
 from .core.note_pages import first_page_end, jump_for
-from .core.note_source import EditError, NoteLimits, Snapshot, body_offset, fits, json_text, response_overhead
+from .core.note_source import EditError, NoteLimits, Snapshot, body_offset
+from .mcp.responses import fits, json_text, response_overhead
 from .shared_view import can_edit_path
 from .tools.search import (_BOOST_FACTOR, _KW_WEIGHT, _SEMANTIC_WEIGHT, _distinct_title,
                            _original_span, _score_int)

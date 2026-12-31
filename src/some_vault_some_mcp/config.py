@@ -20,7 +20,8 @@ from pathlib import Path
 
 import yaml
 
-from .core.note_source import MAX_RESPONSE, MAX_SOURCE, NoteLimits
+from .core.note_source import MAX_SOURCE, NoteLimits
+from .mcp.responses import MAX_RESPONSE
 from .core.privacy import normalize_tag
 
 logger = logging.getLogger(__name__)

@@ -16,22 +16,22 @@ from fastmcp.server.middleware import Middleware
 from fastmcp.resources import ResourceContent, ResourceResult
 from fastmcp.tools import ToolResult
 
-from .config import apply_override
-from .core.note_source import FORMAT, EditError, json_text, response_overhead, wire_size
-from .editing_tools import NoteArguments, _bound_sdk, _OptionalText
-from .server import tool_catalog
-from .core.paths import AmbiguousNoteError
-from .shared_images import ImageResult
-from .shared_policy import _REQUIREMENTS
-from .shared_tools import SPLITS, execute
-from .shared_view import View
+from ..core.note_source import EditError
+from .responses import FORMAT, json_text, response_overhead, wire_size
+from .arguments import NoteArguments, _bound_sdk, _OptionalText
+from .catalog import tool_catalog
+from ..core.paths import AmbiguousNoteError
+from ..shared_images import ImageResult
+from .rules import RULES
+from .dispatch import HANDLERS, execute
+from ..shared_view import View
 
 log = logging.getLogger(__name__)
 _MIXED_READERS = {"get_note", "get_daily_note"}
 
 
 class Gateway:
-    def __init__(self, service, identity, names):
+    def __init__(self, service, identity, names, catalog=None):
         self.service, self.policy, self.identity = service, service.policy, identity
         self.single_vault = self.policy is None
         if not self.single_vault and identity not in self.policy.identities:
@@ -43,7 +43,7 @@ class Gateway:
         self._snapshot = None
         self._refresh_views()
         self.initial = {v: r.activation for v, r in service.runtimes.items()}
-        self.writes = set()
+        self.catalog = catalog or {}
         self.session_roots = ContextVar("session_roots", default=self.initial)
 
     def _refresh_views(self):
@@ -96,8 +96,7 @@ class Gateway:
         if default is None and (self.policy.identities[self.identity].default_vault or self.policy.default_vault):
             result["default_unavailable"] = True
         for v, view in sorted(self.views.items()):
-            enabled = {feature for key in view.names if key in _REQUIREMENTS
-                       if (feature := _REQUIREMENTS[key][0])}
+            enabled = {feature for key in view.names if (feature := RULES[key].feature)}
             kinds = await view.runtime.io(view.discovery_kinds)
             if "canvas" in kinds:
                 enabled.add("canvas")
@@ -125,58 +124,62 @@ class Gateway:
             return max(self.budget, limit or self.budget)
         return self.budget
 
-    async def run(self, name, params, uri=None):
-        if name == "list_vaults":
-            return await self.inventory()
+    async def run(self, name, params, uri=None, *, budget=None):
+        if name not in RULES:
+            raise ValueError("NOT_FOUND")
+        spec = self.catalog.get(name)
+        handler = spec.handler if spec else HANDLERS[name]
+        execution = RULES[name].execution
+        if execution.worker == "gateway":
+            return await handler(self)
         args = params.copy()
         vault = args.pop("vault", None)
         started = {v: r.activation for v, r in self.service.runtimes.items()}
         await self.refresh(vault=vault)
-        if not self.single_vault and vault == "*" and name == "search":
-            from .shared_search import search
+        if not self.single_vault and vault == "*" and execution.worker == "search":
             contexts = [v for v in self.views.values() if "search" in v.names]
             if not contexts:
                 raise ValueError("VAULT_NOT_AVAILABLE")
             folder = (args.get("folder") or "").strip("/")
             uncertain = any(self.policy.read_eligibility(self.identity, v, folder) is None
                             for v in self.policy.vaults)
-            return await search(contexts, args, wildcard=True, partial=uncertain)
+            return await handler(contexts, args, wildcard=True, partial=uncertain)
         resolved = "local" if self.single_vault else self.policy.resolve(self.identity, vault)
         ctx = self.views.get(resolved)
         if ctx is None:
             raise ValueError("NOT_FOUND")
-        if name in self.writes and not args.get("dry_run"):
+        if execution.check_activation and not args.get("dry_run"):
             bound = self.session_roots.get()
             if started[resolved] != ctx.activation or bound.get(resolved) != ctx.activation:
                 raise ValueError("VAULT_NOT_AVAILABLE")
         single_vault_resource = self.single_vault and uri and name in {"get_note", "get_daily_note", "get_tags"}
         if (name not in ctx.names and not single_vault_resource) or not await ctx.runtime.io(ctx.permits, name):
             raise ValueError("NOT_FOUND")
-        if name == "search":
-            from .shared_search import search
+        if execution.worker == "search":
             with ctx.guard():
-                return await search([ctx], args, wildcard=False)
+                return await handler([ctx], args, wildcard=False)
         fallback = single_vault_resource and name == "get_daily_note" and name not in ctx.names
         scope = ("get_note" if fallback else name, resolved, ctx.activation)
         # Plain single-vault cursors are stateless and survive restarts.
         opaque = not ctx.unfiltered_local
         if opaque and args.get("cursor") is not None:
             args["cursor"] = self.restore(scope, args["cursor"])
-        if name in SPLITS or name == "move_note":
+        if execution.preflight:
             # These tools preflight their own wire budgets, including recovery receipts.
             ctx = copy(ctx)
             ctx.budget -= ctx.overhead
             if ctx.budget < 128:
                 raise ValueError("LIMIT_EXCEEDED")
-            data = await execute(ctx, name, args, uri)
+            data = await execute(ctx, name, args, handler, uri)
         else:
-            budget = self.response_budget(name, args, uri)
+            if budget is None:
+                budget = self.response_budget(name, args, uri)
             if budget > ctx.budget:
                 ctx = copy(ctx)
                 ctx.limits = replace(ctx.limits, response=budget)
             token = response_overhead.set(ctx.overhead)
             try:
-                data = await execute(ctx, name, args, uri)
+                data = await execute(ctx, name, args, handler, uri)
             finally:
                 response_overhead.reset(token)
         await ctx.runtime.io(ctx.ensure_available)
@@ -188,13 +191,13 @@ class Gateway:
 
     async def result(self, name, args, uri=None):
         try:
-            data = await self.run(name, args, uri)
+            budget = self.response_budget(name, args, uri)
+            data = await self.run(name, args, uri, budget=budget)
             if isinstance(data, ImageResult):
                 return data
             marker = data["kind"] if uri and self.single_vault and name in _MIXED_READERS and isinstance(data, dict) else None
             if isinstance(data, dict) and data.get("kind") == "error":
                 return self.error(data, marker, uri)
-            budget = self.response_budget(name, args, uri)
             if wire_size(data if isinstance(data, str) else json_text(data), marker, uri) > budget:
                 raise ValueError("LIMIT_EXCEEDED")
             return data
@@ -247,9 +250,9 @@ def build_single_server(config, provider, gate, navigation_only):
     """Bind the single-vault tool catalog to one local runtime."""
     from pathlib import Path
     from types import SimpleNamespace
-    from .server import IndexGate
-    from .shared_runtime import Runtime
-    from .tools.split import recover_note_splits
+    from ..server import IndexGate
+    from ..shared_runtime import Runtime
+    from ..tools.split import recover_note_splits
 
     config = replace(config, vault_path=str(Path(config.vault_path).resolve()),
                      protected_tags=config.excluded_tags)
@@ -274,17 +277,8 @@ def build_shared_server(service, identity):
     config = service.config if single_vault else replace(service.config, tool_overrides=service.policy.tool_overrides,
                      disabled_tools=service.policy.disabled_tools, enable_note_editing=True, enable_images=True,
                      enable_note_split_apply=True, note_split_grammar="basic-v1")
-    catalog = tool_catalog(config, service.navigation_only)
-
-    def list_vaults():
-        pass
-
-    if not single_vault and "list_vaults" not in config.disabled_tools:
-        alias, desc = apply_override("list_vaults", "List accessible vaults, availability and defaults.",
-                                     config.tool_overrides)
-        catalog["list_vaults"] = (alias, desc, {"readOnlyHint": True}, list_vaults)
-    gateway = Gateway(service, identity, {k: row[0] for k, row in catalog.items()})
-    gateway.writes = {name for name, row in catalog.items() if not row[2]["readOnlyHint"]}
+    catalog = tool_catalog(config, service.navigation_only, shared=not single_vault)
+    gateway = Gateway(service, identity, {k: spec.alias for k, spec in catalog.items()}, catalog)
     server = FastMCP("some-vault-some-mcp")
     if config.enable_note_editing and not service.navigation_only and server.strict_input_validation:
         raise ValueError("VAULT_ENABLE_NOTE_EDITING requires FASTMCP_STRICT_INPUT_VALIDATION=false")
@@ -293,7 +287,12 @@ def build_shared_server(service, identity):
     current_uri = ContextVar("shared_resource", default=None)
     _bound_sdk(server, middleware, current_uri, shared=not single_vault)
 
-    def register(key, alias, description, annotations, original):
+    def register(key, spec):
+        alias, description, original = spec.alias, spec.description, spec.signature
+        annotations = {"readOnlyHint": not spec.rule.execution.check_activation}
+        if key != "list_vaults":
+            annotations.update(destructiveHint=spec.destructive, idempotentHint=spec.idempotent)
+
         async def call(**params):
             data = await gateway.result(key, params)
             if isinstance(data, ImageResult):
@@ -370,13 +369,13 @@ def build_shared_server(service, identity):
     def publish():
         visible = {"list_vaults"}.union(*(view.names for view in gateway.views.values()))
         for key in installed - visible:
-            server.local_provider.remove_tool(catalog[key][0])
+            server.local_provider.remove_tool(catalog[key].alias)
             installed.remove(key)
         for key, row in catalog.items():
             if key in installed:
                 continue
             if key in visible:
-                register(key, *row)
+                register(key, row)
                 installed.add(key)
         if single_vault:
             resource("note", "get_note", False)

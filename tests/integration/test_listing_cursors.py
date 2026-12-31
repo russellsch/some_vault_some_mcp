@@ -9,7 +9,7 @@ from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_server import Gateway, build_shared_server
+from some_vault_some_mcp.mcp.server import Gateway, build_shared_server
 from tests.integration.test_shared_server import call, setup
 from tests.integration.test_tag_server import refuse, single_vault
 

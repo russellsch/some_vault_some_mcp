@@ -5,7 +5,8 @@ import hashlib
 from .storage_identity import cursor_root
 import re
 
-from .note_source import EditError, fits, json_text, wire_size
+from .note_source import EditError
+from ..mcp.responses import fits, json_text, wire_size
 
 
 def text_page(text, cursor, budget, scope):
