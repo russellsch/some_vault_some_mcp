@@ -16,7 +16,7 @@ async def test_lost_split_reply(setup):
     identities = data["identities"]
     identities["bot"]["access"] = deepcopy(identities["user"]["access"])
     source = work / "Project.md"
-    source.write_text("# Heading\n\nBody.\n\n# Section\n\nNext.\n")
+    source.write_bytes(b"# Heading\n\nBody.\n\n# Section\n\nNext.\n")
     args = dict(path=source.name, max_bytes=19)
     with start() as service:
         async with Client(build_shared_server(service, "user")) as client:
