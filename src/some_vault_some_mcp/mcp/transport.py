@@ -15,7 +15,7 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.routing import Router
 
-from ..shared_policy import token_values
+from ..permissions.config import token_values
 
 log = logging.getLogger(__name__)
 

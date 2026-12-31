@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from .core.paths import EXCLUDED_DIRS, local_entry, valid_component
 
 if TYPE_CHECKING:
-    from .shared_policy import Policy
+    from .permissions.policy import Policy
 
 _MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
 _LOCAL_LINUX = {"ext4", "overlay", "btrfs", "xfs", "tmpfs"}

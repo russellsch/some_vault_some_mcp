@@ -2,10 +2,12 @@
 
 import json
 
-from . import shared_policy, shared_storage
+from .. import shared_storage
+from .inspection import render_rule, rule_report
+from .policy import Policy, resolve_default
 
 
-def print_overview(policy: shared_policy.Policy, human: bool) -> None:
+def print_overview(policy: Policy, human: bool) -> None:
     storage = {
         key: "available" if shared_storage.verify_root(policy, key) else "unavailable"
         for key in sorted(policy.vaults)
@@ -17,12 +19,12 @@ def print_overview(policy: shared_policy.Policy, human: bool) -> None:
         vaults = [
             {"vault": key, "accessible": eligible[key], "storage": status,
              "excluded_tags": sorted(policy.exclusions(name, key)),
-             "rules": [rule.report() for rule in identity.rules[key]]}
+             "rules": [rule_report(rule) for rule in identity.rules[key]]}
             for key, status in storage.items()
         ]
         report = {"identity": name, "configured_default": default, "vaults": vaults}
         try:
-            report["resolved_default"] = shared_policy.resolve_default(default, eligible)
+            report["resolved_default"] = resolve_default(default, eligible)
         except ValueError as exc:
             report["default_error"] = str(exc)
         reports.append(report)
@@ -45,4 +47,4 @@ def print_overview(policy: shared_policy.Policy, human: bool) -> None:
             if vault["excluded_tags"]:
                 print(f"  {vault['vault']} excluded tags: {json.dumps(vault['excluded_tags'])}")
             for rule in vault["rules"]:
-                print(f"  {vault['vault']} {shared_policy.render_rule(rule)}")
+                print(f"  {vault['vault']} {render_rule(rule)}")

@@ -72,7 +72,7 @@ class View:
         return checked_path(self.config, rel, prospective=prospective, managed=managed)
 
     def actions(self, rel, *, strict_read=False):
-        from .shared_policy import ACTIONS
+        from .permissions.policy import ACTIONS
         if rel != "/":
             logical_path(rel, local=self.unfiltered_local)
         grants = ACTIONS if self.single_vault else self.policy.actions(self.identity, self.vault, rel)
@@ -144,7 +144,7 @@ class View:
         return not is_index_excluded(rel, self.config.excluded_dirs)
 
     def discovery_kinds(self):
-        from .shared_policy import FILE_FEATURES, FILE_SUFFIXES
+        from .permissions.policy import FILE_FEATURES, FILE_SUFFIXES
 
         if "list_files" not in self.names:
             return {}

@@ -18,7 +18,7 @@ from tests.integration.test_tag_server import refuse
 def check_access(tmp_path, monkeypatch, capsys, operator_env):
     monkeypatch.setenv("VAULT_CONFIG", str(tmp_path / "config.yml"))
 
-    def check(identity, vault, path, *actions, privacy=None):
+    def check(identity, vault, path, *actions, privacy=None, missing=False):
         expect = {"actions": sorted(actions)}
         if privacy:
             expect["privacy"] = privacy
@@ -35,7 +35,8 @@ def check_access(tmp_path, monkeypatch, capsys, operator_env):
         with pytest.raises(SystemExit) as status:
             cli.main()
         result = capsys.readouterr()
-        assert status.value.code == 0 and result.out.split()[:2] == ["PASS", "path"], result
+        code, verdict = (2, "INCONCLUSIVE") if missing else (0, "PASS")
+        assert status.value.code == code and result.out.split()[:2] == [verdict, "path"], result
 
     return check
 
@@ -156,3 +157,55 @@ async def test_no_safe_default(setup, check_access, code):
             assert (await call(client, "get_note", path="A.md", vault="other"))["content"] == "hello other"
             error = await refuse(client, "get_note", path="A.md")
             assert json.loads(error)["code"] == code and "hello" not in error
+
+
+async def test_denied_subtree(setup, check_access):
+    _, _, data, start = setup
+    data["identities"]["user"]["access"]["work"] = [
+        {"folder": "/", "allow": ["read"]}, {"folder": "Folder/", "deny": ["*"]}]
+    data["identities"]["bot"]["access"]["work"] = [{"folder": "/", "allow": ["read"]}]
+    path = "Folder/A.md"
+    with start() as service:
+        check_access("user", "work", path)
+        check_access("user", "work", "Folder/Missing.md", missing=True)
+        check_access("user", "work", "Future.md", "discover", "read", missing=True)
+        check_access("user", "work", "Inbox.md", "discover", "read")
+        async with (Client(build_shared_server(service, "user")) as user,
+                    Client(build_shared_server(service, "bot")) as bot):
+            assert (await call(bot, "get_note", path=path))["content"].startswith("hello work")
+            assert (await call(user, "get_note", path="Inbox.md"))["content"] == "prior"
+            assert json.loads(await refuse(user, "get_note", path=path))["code"] == "NOT_FOUND"
+            assert json.loads(await refuse(user, "get_note", path="Future.md"))["code"] == "NOT_FOUND"
+
+
+async def test_permanent_delete(setup, check_access):
+    work, _, data, start = setup
+    grants = ["read", "delete_soft", "delete_hard"]
+    data["identities"]["user"]["access"]["work"] = [{"note": "Inbox.md", "allow": grants}]
+    with start() as service:
+        check_access("user", "work", "Inbox.md", "discover", *grants)
+        async with Client(build_shared_server(service, "user")) as client:
+            await call(client, "delete_note", path="Inbox.md", permanent=True)
+            assert not (work / "Inbox.md").exists() and not (work / ".trash").exists()
+
+
+async def test_disconnected_vault_leaves_default_uncertain(setup, check_access, monkeypatch, capsys):
+    work, _, data, start = setup
+    del data["default_vault"]
+    data["identities"]["user"]["access"]["work"] = [
+        {"note": "A.md", "allow": ["read"]}, {"note": "a.md", "deny": ["discover"]}]
+    (work / "A.md").write_text("hello work")
+    work.rename(work.parent / "offline")
+    with start() as service:
+        monkeypatch.setattr(sys, "argv", ["mcp", "access", "list", "--all"])
+        cli.main()
+        report = next(row for row in json.loads(capsys.readouterr().out) if row["identity"] == "user")
+        assert report["default_error"] == "UNCERTAIN"
+        offline = next(row for row in report["vaults"] if row["vault"] == "work")
+        assert offline["accessible"] is None and offline["storage"] == "unavailable"
+        check_access("user", "other", "A.md", "discover", "read")
+        async with Client(build_shared_server(service, "user")) as client:
+            assert (await call(client, "get_note", path="A.md", vault="other"))["content"] == "hello other"
+            assert json.loads(await refuse(client, "get_note", path="A.md"))["code"] == "VAULT_REQUIRED"
+            error = await refuse(client, "get_note", path="A.md", vault="work")
+            assert json.loads(error)["code"] == "VAULT_NOT_AVAILABLE"

@@ -9,7 +9,7 @@ from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core.note_source import EditError
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
 from some_vault_some_mcp.shared_mutations import _move, needs_recovery, recover_shared
-from some_vault_some_mcp.shared_policy import ACTIONS
+from some_vault_some_mcp.permissions.policy import ACTIONS
 from some_vault_some_mcp.shared_view import View
 from some_vault_some_mcp.tools import write
 

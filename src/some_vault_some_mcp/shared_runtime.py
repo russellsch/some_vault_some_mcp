@@ -20,7 +20,7 @@ log = logging.getLogger(__name__)
 
 
 def logical_path(rel, *, local=False):
-    from .shared_policy import path_parts
+    from .permissions.policy import path_parts
     try:
         if local:
             from .core.paths import valid_component
@@ -88,7 +88,7 @@ class Runtime:
         self.reservations = {}
         self.activation = None
         if policy is None:
-            from .shared_policy import FEATURES
+            from .permissions.policy import FEATURES
             self.features = dict.fromkeys(FEATURES, True) | {"images": base.enable_images}
             import secrets
             self.activation = base.root_lock.activation if base.root_lock else secrets.token_hex(16)

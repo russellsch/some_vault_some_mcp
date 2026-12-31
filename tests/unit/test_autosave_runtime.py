@@ -16,7 +16,7 @@ from some_vault_some_mcp import cli, shared_mutations
 from some_vault_some_mcp.config import VaultMcpConfig, load_config
 from some_vault_some_mcp.core.ownership import RootLock
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_policy import load_shared
+from some_vault_some_mcp.permissions.config import load_shared
 from some_vault_some_mcp.shared_runtime import Runtime, Service
 from some_vault_some_mcp.mcp.server import build_shared_server
 

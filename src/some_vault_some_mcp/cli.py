@@ -44,7 +44,7 @@ def _wait_for_ollama(url: str, timeout: int = 60) -> bool:
 def serve(args) -> None:
     from .config import load_config
     from .shared_runtime import RootLock
-    from .shared_policy import load_shared
+    from .permissions.config import load_shared
 
     shared = "VAULT_CONFIG" in os.environ
     if not shared and os.getenv("VAULT_CONTAINER_DEFAULTS") == "1":
@@ -104,7 +104,7 @@ def serve(args) -> None:
 def _serve_shared(args, config, policy):
     from .core.embeddings import get_provider
     from .shared_runtime import Service
-    from .shared_policy import token_values
+    from .permissions.config import token_values
     from .mcp.server import build_shared_server
 
     identity = os.environ.get("VAULT_IDENTITY")
@@ -380,7 +380,7 @@ def main():
     serve_p.add_argument("--reindex-force", action="store_true",
                          help="Drop the existing index and rebuild it from scratch")
 
-    from .shared_policy import configure_operator_commands
+    from .permissions.commands import configure_operator_commands
     configure_operator_commands(sub)
     from .image_upload import configure_upload
     configure_upload(sub)

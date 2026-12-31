@@ -258,7 +258,8 @@ async def test_filtered_delete_retains_a_newly_private_revision(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_access_explain_reads_authorized_managed_split_outputs(setup):
-    from some_vault_some_mcp.access_check import _decision
+    from some_vault_some_mcp.permissions.checks import _decision
+    from some_vault_some_mcp.permissions.inspection import explain
 
     root, _, data, start = setup
     data["privacy"] = {"excluded_tags": ["private"]}
@@ -274,7 +275,7 @@ async def test_access_explain_reads_authorized_managed_split_outputs(setup):
             paths = [status["source_path"], *(item["filename"] for item in plan["children"])]
             assert len(paths) == status["child_count"] + 1
             for path in paths:
-                report = service.policy.explain("user", "work", path)
+                report = explain(service.policy, "user", "work", path)
                 assert report["privacy"] == "visible" and "read" in report["actions"]
                 checked, reason = _decision(service.policy, "user", "work", path, 4096)
                 assert reason is None and checked["actions"] == report["actions"]

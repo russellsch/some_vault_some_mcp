@@ -21,7 +21,7 @@ from some_vault_some_mcp.core import note_source
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.indexer import full_index
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_policy import load_shared
+from some_vault_some_mcp.permissions.config import load_shared
 from some_vault_some_mcp.shared_runtime import Service
 from some_vault_some_mcp.mcp.server import build_shared_server
 from some_vault_some_mcp.tools import search

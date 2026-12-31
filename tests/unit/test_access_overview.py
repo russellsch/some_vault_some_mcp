@@ -4,7 +4,7 @@ import json
 import pytest
 
 from some_vault_some_mcp import shared_storage
-from some_vault_some_mcp.shared_policy import configure_operator_commands
+from some_vault_some_mcp.permissions.commands import configure_operator_commands
 
 
 @pytest.fixture
@@ -73,6 +73,14 @@ identities:
     assert other["vault"] == "other" and other["accessible"] is None and other["storage"] == "available"
     assert work["vault"] == "work" and work["accessible"] is True and work["excluded_tags"] == ["private"]
     assert [rule["allow"] for rule in work["rules"]] == [["read"], ["edit"], []]
+
+    args = parser.parse_args(["access", "list", "--identity", "explicit"])
+    args.func(args)
+    single = json.loads(capsys.readouterr().out)
+    assert single["identity"] == "explicit"
+    assert single["configured_default"] == single["resolved_default"] == "work"
+    assert single["default_accessible"] is True
+    assert single["vaults"][1]["rules"] == work["rules"]
 
     human = run("--human")
     assert human.count("resolved default: UNCERTAIN") == 2

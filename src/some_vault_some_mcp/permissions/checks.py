@@ -4,11 +4,13 @@ import json
 import os
 import sys
 
-from . import shared_storage
-from .config import VaultMcpConfig, note_limits
-from .core.note_source import EditError
-from .shared_policy import ACTIONS, OverrideError, _mapping, _read_yaml, _strings, load_shared, path_parts, render_rule
-from .shared_runtime import checked_path, logical_path
+from .. import shared_storage
+from ..config import VaultMcpConfig, note_limits
+from ..core.note_source import EditError
+from . import inspection
+from .config import OverrideError, _mapping, _read_yaml, _strings, load_shared
+from .policy import ACTIONS, path_parts
+from ..shared_runtime import checked_path, logical_path
 
 
 def _suite(filename, policy):
@@ -78,7 +80,7 @@ def _decision(policy, identity, vault, path, limit, *, explain=False):
                 if not explain:
                     raise
                 prospective = True
-        report = policy.explain(identity, vault, canonical, checked_config=config, prospective=prospective)
+        report = inspection.explain(policy, identity, vault, canonical, checked_config=config, prospective=prospective)
         if not eligible and report["actions"]:
             return {}, "Vault and path decisions disagree"
         if prospective:
@@ -99,7 +101,7 @@ def _decision(policy, identity, vault, path, limit, *, explain=False):
 def _trace(report):
     trace = report["trace"][0]
     for rule in trace["matching"]:
-        print("    Source   ", render_rule(rule))
+        print("    Source   ", inspection.render_rule(rule))
     for reason in trace["implications"]:
         print("    Reason   ", reason)
     if not trace["actions"]:

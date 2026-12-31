@@ -32,7 +32,7 @@ SPLITS = {"plan_note_split", "apply_note_split", "get_note_split_status", "undo_
 
 
 def daily_target(ctx, date=None, clock=None):
-    from ..shared_policy import path_parts
+    from ..permissions.policy import path_parts
 
     captured = daily.datetime.strptime(clock, "%Y%m%d%H%M%S") if clock else (
         daily.parse_date_str(date) if date else daily.datetime.now())

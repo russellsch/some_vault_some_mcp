@@ -25,3 +25,9 @@ Acquire ownership and verify the physical root before recovery. Resolve pending 
 For a read-only discovery tool such as `get_tags`, put its typed signature and description in [the catalog](src/some_vault_some_mcp/mcp/catalog.py). Set its feature, suffix and actions in [the static rules](src/some_vault_some_mcp/mcp/rules.py). Bind its handler in [dispatch](src/some_vault_some_mcp/mcp/dispatch.py). The read worker already checks availability, root ownership and cursor scope. Use the view to read files, and [response framing](src/some_vault_some_mcp/mcp/responses.py) to fit results. Add independent schema, permissions and size assertions to the discovery profiles and feature tests.
 
 The gateway checks activation using the execution rule. Client hints describe that behavior. Local reindex takes its own index lock. Moves and split mutations require exclusive transaction handling and preflight their receipts before publication.
+
+## Permissions
+
+[Configuration](src/some_vault_some_mcp/permissions/config.py) parses shared YAML, overrides and token references. The [policy evaluator](src/some_vault_some_mcp/permissions/policy.py) matches rules and resolves defaults, including uncertain comparisons. A tool being visible for one vault never grants access in another.
+
+The CLI uses the same path decisions as MCP. [Inspection](src/some_vault_some_mcp/permissions/inspection.py) reports the rule trace and verifies privacy separately. A missing prospective path can be inspected before creation. Unavailable storage and inconclusive lookups cannot prove denial. Live handlers recheck permissions and protected tags at publication.

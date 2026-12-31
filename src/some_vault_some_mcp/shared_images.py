@@ -16,7 +16,7 @@ from .mcp.responses import json_text, rpc_request_id, wire_result
 from .core.paths import check_blocked_suffixes
 from .core.split_storage import Storage
 from .core.wikilinks import IMAGE_SUFFIXES
-from .shared_policy import path_parts
+from .permissions.policy import path_parts
 from .shared_runtime import logical_path
 
 MAX_UPLOAD_BYTES = 2 * 1024**2

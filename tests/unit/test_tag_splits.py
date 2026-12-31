@@ -12,7 +12,7 @@ from some_vault_some_mcp.core.split_references import metadata
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
 from some_vault_some_mcp.core.split_transaction import Transaction, recover_note_splits
 from some_vault_some_mcp.shared_mutations import mutate
-from some_vault_some_mcp.shared_policy import ACTIONS
+from some_vault_some_mcp.permissions.policy import ACTIONS
 from some_vault_some_mcp.shared_view import View
 
 NAMES = {key: key for key in (
