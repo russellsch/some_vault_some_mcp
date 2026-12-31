@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from some_vault_some_mcp.core.paths import (
+from some_vault_some_mcp.vault.paths import (
     VaultPathError,
     check_blocked_suffixes,
     configure_excluded_dirs,
@@ -219,7 +219,7 @@ def test_error_message_no_absolute_path_leak():
 def test_walk_vault_excludes_symlink_escaping_vault(tmp_path):
     """A symlinked .md whose target is outside the vault must not be walked
     (O8(b) — the discovery path enforces the same boundary as resolve_vault_path)."""
-    from some_vault_some_mcp.core.paths import walk_vault
+    from some_vault_some_mcp.vault.paths import walk_vault
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.md").write_text("SECRET", encoding="utf-8")

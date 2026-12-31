@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from some_vault_some_mcp import cli, shared_storage
+from some_vault_some_mcp import cli
+from some_vault_some_mcp.vault import storage as shared_storage
 
 README = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
 
@@ -382,7 +383,7 @@ def test_failed_lookup_cannot_override_blanket_denial(walkthrough, run):
 
 @pytest.mark.parametrize("change", ["root", "remove", "replace"])
 def test_storage_change_during_check(walkthrough, run, monkeypatch, change):
-    from some_vault_some_mcp.shared_policy import Policy
+    from some_vault_some_mcp.permissions import inspection
 
     policy, cases = walkthrough
     case = cases[2]  # A path denial needs no privacy read to detect replacement.
@@ -399,7 +400,7 @@ def test_storage_change_during_check(walkthrough, run, monkeypatch, change):
 
         monkeypatch.setattr(shared_storage, "verify_root", swap)
     else:
-        explain = Policy.explain
+        explain = inspection.explain
 
         def change_file(*args, **kwargs):
             path = Path("work/Private/Plan.md")
@@ -408,5 +409,5 @@ def test_storage_change_during_check(walkthrough, run, monkeypatch, change):
                 path.touch()
             return explain(*args, **kwargs)
 
-        monkeypatch.setattr(Policy, "explain", change_file)
+        monkeypatch.setattr(inspection, "explain", change_file)
     run(2, [case], uncertain=(1,))

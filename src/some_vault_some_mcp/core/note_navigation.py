@@ -12,9 +12,11 @@ from typing import NamedTuple
 
 from markdown_it.rules_block.html_block import HTML_SEQUENCES
 
-from .note_source import (MAX_ARGUMENT_BYTES, MIN_RESPONSE, WIRE_REV_DIGEST_RE, EditError,
-                          NoteLimits, Snapshot, fits, json_text, read_snapshot, resolve_read_path,
-                          verify_revision, wire_digest, wire_revision, wire_size)
+from .note_source import (
+    MAX_ARGUMENT_BYTES, WIRE_REV_DIGEST_RE, EditError, NoteLimits, Snapshot, read_snapshot, resolve_read_path,
+    verify_revision, wire_digest, wire_revision,
+)
+from ..mcp.responses import MIN_RESPONSE, fits, json_text, wire_size
 
 
 class _Heading(NamedTuple):

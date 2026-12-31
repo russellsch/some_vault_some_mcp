@@ -1,0 +1,258 @@
+"""Vault ownership and lifecycle. All identities share a runtime, never a client view."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import threading
+from itertools import chain
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from contextvars import copy_context
+from dataclasses import replace
+from pathlib import Path
+
+from ..config import ActiveVault
+from .ownership import RootLock
+from ..search.lifecycle import IndexLifecycle
+
+log = logging.getLogger(__name__)
+
+
+class Runtime:
+    def __init__(self, policy, vault, base, provider, navigation_only, gate=None):
+        self.policy, self.vault = policy, vault
+        self.reservations = {}
+        if policy is None:
+            from ..permissions.policy import FEATURES
+            self.features = dict.fromkeys(FEATURES, True) | {"images": base.enable_images}
+            import secrets
+            self.config = replace(base)
+            self.config.active = ActiveVault(
+                lock=base.active.lock,
+                identity=base.active.identity or os.stat(base.vault_path),
+                token=base.active.lock.activation if base.active.lock else secrets.token_hex(16),
+            )
+            self.state_dir = None
+        else:
+            spec = policy.vaults[vault]
+            self.features = spec.features
+            self.configured = spec.path
+            folder = Path(policy.index_root) / vault
+            self.state_dir = folder / "state"
+            self.config = replace(base, vault_path=str(spec.path), db_path=str(folder / "index.lance"),
+                                  shared_vault=vault, protected_tags=policy.protected(vault),
+                                  git_auto_commit_enabled=spec.git_auto_commit_enabled,
+                                  git_auto_commit_interval_seconds=spec.git_auto_commit_interval_seconds,
+                                  enable_note_editing=self.features["editing"],
+                                  enable_note_split_apply=self.features["splitting"], note_split_grammar="basic-v1")
+        self.provider = provider
+        self.navigation_only = navigation_only
+        self.lock = None
+        self.index = IndexLifecycle(self, gate)
+        # A cancelled request cannot release the mutation gate while its write is running.
+        self.operations = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault-io")
+        self.closed = False
+        self.discovery_lock = threading.Lock()
+        self.autosave = None
+        self.ready = False
+        self.offline = False
+
+    @property
+    def activation(self):
+        return self.config.active.token or None
+
+    def _verified(self):
+        from .storage import verify_root
+        peers = [item for (other, _), item in self.reservations.copy().items() if other != self.vault]
+        if not verify_root(self.policy, self.vault, reservations=[p for p, _ in peers]):
+            return False
+        # A detached peer can be renamed under this root without changing its inode.
+        # Only walk directory identities when a previously verified peer disappears.
+        try:
+            root = Path(self.configured).resolve(strict=True)
+            missing = set()
+            for path, previous in peers:
+                try:
+                    if os.path.samestat(path.stat(), previous):
+                        continue
+                except FileNotFoundError:
+                    pass
+                if previous.st_dev == root.stat().st_dev:
+                    missing.add((previous.st_dev, previous.st_ino))
+            if missing:
+                def fail(error):
+                    raise error
+
+                for folder in chain(root.parents, (Path(f) for f, _, _ in os.walk(root, onerror=fail))):
+                    info = folder.stat()
+                    if (info.st_dev, info.st_ino) in missing:
+                        return False
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _check(self):
+        from .storage import physical_root
+        if self.policy is None:
+            if (not os.path.samestat(self.config.active.identity, os.stat(self.config.vault_path))
+                    or self.config.active.lock and not self.config.active.lock.verify()):
+                raise ValueError("VAULT_NOT_AVAILABLE")
+            return
+        if not self._verified() or physical_root(self.configured) != self.lock.root or not self.lock.verify():
+            raise ValueError("VAULT_NOT_AVAILABLE")
+
+    def valid(self):
+        if not self.ready or self.offline:
+            return False
+        try:
+            self._check()
+        except (OSError, ValueError):
+            self.ready = False
+            self.index.gate.set_failed("Storage disconnected")
+            if not self.closed:
+                self.operations.submit(self._stop_disconnected)
+            return False
+        return self.ready
+
+    def _stop_disconnected(self):
+        if not self.ready:
+            self._release()
+
+    async def io(self, function, *args):
+        if self.closed:
+            raise ValueError("VAULT_NOT_AVAILABLE")
+        return await asyncio.get_running_loop().run_in_executor(self.operations, copy_context().run, function, *args)
+
+    def activate(self, *, force=False):
+        from .storage import physical_root
+        from ..transactions.recovery import needs_recovery, recover_shared, outstanding
+        if not self._verified():
+            return
+        root = physical_root(self.configured)
+        self.lock = RootLock(root, shared=True, state_dir=self.state_dir, configured=self.configured)
+        self._check()
+        namespace = self.lock.witness or self.lock.activation
+        self.reservations[self.vault, namespace] = (root, self.lock.claim)
+        database = self.state_dir.parent / ("index-" + namespace + ".lance")
+        if database.is_symlink() or database.resolve() != database:
+            raise ValueError("Invalid index location")
+        config = replace(self.config, vault_path=str(root), db_path=str(database))
+        config.active = ActiveVault(lock=self.lock, identity=self.lock.claim, token=self.lock.activation)
+        self.config = config
+        self.lock.reconcile()
+        if self.navigation_only:
+            if needs_recovery(self.config, self.state_dir, self.vault):
+                raise ValueError("Recovery requires writable startup")
+        else:
+            Path(self.policy.index_root).mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            recover_shared(self.config, self.state_dir, self.vault)
+            self._check()
+            self.lock.reconcile()
+            self.lock.mark(outstanding(self.config, self.state_dir))
+        self.ready = True
+        self.start_autosave()
+        self.index.start(force)
+
+    def start_autosave(self):
+        if self.navigation_only or not self.config.git_auto_commit_enabled:
+            log.info("Git autosave vault=%s state=disabled reason=%s", self.vault,
+                     "navigation-only" if self.navigation_only else "not-enabled")
+            return
+        if self.autosave is not None:
+            return
+
+        private_paths = [self.config.db_path]
+        if self.policy is not None:
+            private_paths.extend((self.policy.index_root, *self.policy.private_files))
+        else:
+            private_paths.extend(value for name in ("VAULT_MCP_OVERRIDES", "some_vault_some_mcp_OVERRIDES")
+                                 if (value := os.getenv(name)))
+        worker = None
+        try:
+            from .autosave import AutosaveWorker
+
+            worker = AutosaveWorker(self.config, state_dir=self.state_dir, verify_root=self._check,
+                                    private_paths=private_paths)
+            worker.start()
+        except Exception:
+            log.error("Git autosave vault=%s state=paused/error reason=start-failed", self.vault)
+            if worker is not None:
+                worker.stop()
+            return
+        self.autosave = worker
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.operations.shutdown(wait=True, cancel_futures=True)
+        self._release()
+
+    def check_discovery(self):
+        # Cancelling asyncio.to_thread leaves the filesystem check running.
+        with self.discovery_lock:
+            if self.lock:
+                self.lock.check()
+
+    def _release(self):
+        self.ready = False
+        if self.autosave is not None:
+            self.autosave.stop()
+            self.autosave = None
+        self.index.close()
+        with self.discovery_lock:
+            if self.lock:
+                self.lock.close()
+                self.lock = None
+
+    def connect(self, force=False):
+        """Retry a disconnected vault. Failed recovery requires operator attention."""
+        if self.closed or self.ready or self.offline:
+            return
+        try:
+            if self.lock:
+                self._release()
+            if self.index.closed:
+                self.index = IndexLifecycle(self)
+            self.activate(force=force)
+        except BlockingIOError:
+            self._release()
+        except Exception:
+            log.exception("Vault unavailable: %s", self.vault)
+            self.offline = True
+            self._release()
+
+    async def reconnect(self):
+        if not self.ready and not self.offline:
+            await self.io(self.connect)
+
+
+class Service:
+    def __init__(self, policy, base, provider=None, *, navigation_only=False, force=False):
+        base = replace(base, excluded_dirs=policy.discovery_exclusions,
+                       blocked_path_suffixes=policy.blocked_suffixes)
+        self.policy, self.config = policy, base
+        self._closed = False
+        self.navigation_only = navigation_only
+        self.runtimes = {v: Runtime(policy, v, base, provider, navigation_only) for v in policy.vaults}
+        reservations = {}
+        for runtime in self.runtimes.values():
+            runtime.reservations = reservations
+            runtime.connect(force)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        # A failed close must not prevent other vaults from draining.
+        with ExitStack() as stack:
+            for runtime in reversed(self.runtimes.values()):
+                stack.callback(runtime.close)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

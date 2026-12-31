@@ -15,7 +15,7 @@ from some_vault_some_mcp import cli
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core.note_source import revision
 from some_vault_some_mcp.core.note_split import build_plan
-from some_vault_some_mcp.core.ownership import RootLock
+from some_vault_some_mcp.vault.ownership import RootLock
 from some_vault_some_mcp.core.split_storage import ROOT, Storage, identity
 from some_vault_some_mcp.core.split_transaction import _encode, recover_note_splits
 from some_vault_some_mcp.server import build_server

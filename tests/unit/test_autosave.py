@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from some_vault_some_mcp.config import VaultMcpConfig
-from some_vault_some_mcp.core import autosave
-from some_vault_some_mcp.core.autosave import AutosaveWorker, REF, _Capture
-from some_vault_some_mcp.core.ownership import RootLock
+from some_vault_some_mcp.vault import autosave
+from some_vault_some_mcp.vault.autosave import AutosaveWorker, REF, _Capture
+from some_vault_some_mcp.vault.ownership import RootLock
 
 pytestmark = pytest.mark.skipif(not shutil.which("git"), reason="requires Git")
 
@@ -37,8 +37,10 @@ def repo(tmp_path, monkeypatch):
 
 
 def worker_for(lock, **kwargs):
-    config = VaultMcpConfig(vault_path=str(lock.root), root_lock=lock, root_identity=lock.claim,
+    config = VaultMcpConfig(vault_path=str(lock.root),
                             git_auto_commit_enabled=True, shared_vault="work" if lock.shared else None)
+    config.active.lock = lock
+    config.active.identity = lock.claim
     return AutosaveWorker(config, **kwargs)
 
 
@@ -377,7 +379,7 @@ def test_unsafe_links_and_aliases(worker, repo):
 
 async def test_stable_split_binds_open_descriptor(worker, repo):
     from some_vault_some_mcp.core.note_split import build_plan
-    from some_vault_some_mcp.shared_mutations import managed_link
+    from some_vault_some_mcp.core.split_transaction import managed_link
     from some_vault_some_mcp.tools.split import apply_note_split
 
     config = worker.config
@@ -404,12 +406,14 @@ def test_parent_death_and_restart(repo, phase):
     (repo / "note").write_text("complete")
     code = r"""
 import os, sys
-from some_vault_some_mcp.core.autosave import AutosaveWorker, _Capture
+from some_vault_some_mcp.vault.autosave import AutosaveWorker, _Capture
 from some_vault_some_mcp.config import VaultMcpConfig
-from some_vault_some_mcp.core.ownership import RootLock
+from some_vault_some_mcp.vault.ownership import RootLock
 root, phase = sys.argv[1:]
 lock = RootLock(root, shared=False)
-cfg = VaultMcpConfig(vault_path=root, root_lock=lock, root_identity=lock.claim, git_auto_commit_enabled=True)
+cfg = VaultMcpConfig(vault_path=root, git_auto_commit_enabled=True)
+cfg.active.lock = lock
+cfg.active.identity = lock.claim
 def die(self, proc):
     if phase != "prepare":
         proc.stdin.write(b"commit\n")
@@ -444,7 +448,7 @@ def test_other_process_holds_gate(repo):
     import sys
     code = """
 import sys
-from some_vault_some_mcp.core.ownership import _acquire
+from some_vault_some_mcp.vault.ownership import _acquire
 with _acquire(sys.argv[1], True):
     print("locked", flush=True)
     sys.stdin.readline()

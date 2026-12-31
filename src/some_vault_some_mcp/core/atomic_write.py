@@ -98,7 +98,7 @@ def _publish(full_path, raw, *, create=False, verify=None):
 
     target = Path(os.path.abspath(full_path))
     config = write_root.get()
-    root, expected = (config.vault_path, config.root_identity) if config else (target.parent, None)
+    root, expected = (config.vault_path, config.active.identity) if config else (target.parent, None)
     rel = target.relative_to(root).as_posix()
     if config is None and create and not target.parent.exists():
         # Direct library callers have no vault configuration. Open an existing
@@ -116,7 +116,7 @@ def _publish(full_path, raw, *, create=False, verify=None):
                 if not stat.S_ISREG(before.st_mode):
                     raise ValueError("Only regular files can be edited.")
                 if before.st_nlink != 1 and config is not None:
-                    from ..shared_mutations import managed_link
+                    from .split_transaction import managed_link
                     if not managed_link(config, rel):
                         raise ValueError("Only verified files can be edited.")
                 metadata = store.metadata_at(dst, leaf)

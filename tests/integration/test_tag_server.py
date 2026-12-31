@@ -7,9 +7,9 @@ import pytest
 from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
-from some_vault_some_mcp.core.note_source import FORMAT
+from some_vault_some_mcp.mcp.responses import FORMAT
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_search_navigation import _locators, _open, _search
 from tests.integration.test_shared_server import call, setup
 from tests.integration.test_shared_search import Provider
@@ -179,8 +179,8 @@ async def test_shared_index_and_diagnostics_follow_live_classifications(setup):
     (work / "Broken.md").write_bytes(b"hello\xff")
     with start(provider=Provider()) as service:
         for runtime in service.runtimes.values():
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready
         async with (Client(build_shared_server(service, "user")) as user,
                     Client(build_shared_server(service, "local")) as trusted):
             assert await call(user, "vault_index_status") == {"search": "ready", "vault": "work"}
@@ -258,7 +258,8 @@ async def test_filtered_delete_retains_a_newly_private_revision(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_access_explain_reads_authorized_managed_split_outputs(setup):
-    from some_vault_some_mcp.access_check import _decision
+    from some_vault_some_mcp.permissions.checks import _decision
+    from some_vault_some_mcp.permissions.inspection import explain
 
     root, _, data, start = setup
     data["privacy"] = {"excluded_tags": ["private"]}
@@ -274,7 +275,7 @@ async def test_access_explain_reads_authorized_managed_split_outputs(setup):
             paths = [status["source_path"], *(item["filename"] for item in plan["children"])]
             assert len(paths) == status["child_count"] + 1
             for path in paths:
-                report = service.policy.explain("user", "work", path)
+                report = explain(service.policy, "user", "work", path)
                 assert report["privacy"] == "visible" and "read" in report["actions"]
                 checked, reason = _decision(service.policy, "user", "work", path, 4096)
                 assert reason is None and checked["actions"] == report["actions"]

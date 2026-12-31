@@ -10,10 +10,11 @@ import pytest
 from fastmcp import Client
 
 from some_vault_some_mcp import cli
+from some_vault_some_mcp.search import generations
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import embeddings, indexer, watcher
 from some_vault_some_mcp.core.embeddings import MockProvider
-from some_vault_some_mcp.core.paths import configure_excluded_dirs
+from some_vault_some_mcp.vault.paths import configure_excluded_dirs
 from some_vault_some_mcp.server import IndexGate, build_server
 
 
@@ -56,6 +57,16 @@ async def _open(client, loc):
     assert page["revision"] == loc["revision"]
     assert page["range"]["start_byte"] == start
     return page["content"].encode()
+
+
+async def test_exact_search_folder_no_prefix_collision(settings):
+    vault, config = settings
+    for folder in ("notes", "notes-archive"):
+        (vault / folder).mkdir()
+        (vault / folder / "a.md").write_text("hello world", encoding="utf-8")
+    async with Client(build_server(config, None)) as client:
+        data = await _search(client, "exact", "hello", folder="notes")
+        assert [hit["path"] for hit in data["hits"]] == ["notes/a.md"]
 
 
 async def test_exact_unicode_caps_and_long_line(settings):
@@ -132,11 +143,11 @@ async def test_legacy_active_during_failed_migration_and_previous_fallback(setti
     note.write_bytes(b"needle in old schema")
     db = config.db_path
     indexer.full_index(str(vault), db, provider)
-    connection, active, name, _ = indexer.resolve_active_table(db)
+    connection, active, name, _ = generations.resolve_active_table(db)
     old = active.to_arrow().drop(["source_start_byte", "source_end_byte", "section_id"])
     connection.create_table(name, data=old, mode="overwrite")
-    assert indexer.check_and_maybe_migrate(connection, db)
-    assert indexer._read_manifest(db)["previous"] is None
+    assert generations.check_and_maybe_migrate(connection, db)
+    assert generations._read_manifest(db)["previous"] is None
     gate = IndexGate()
     entered, resume = threading.Event(), threading.Event()
 
@@ -166,7 +177,7 @@ async def test_legacy_active_during_failed_migration_and_previous_fallback(setti
         gate.set_failed("migration failed")
         await check(client)
         indexer.full_index(str(vault), db, provider)
-        connection.drop_table(indexer._read_manifest(db)["active"])
+        connection.drop_table(generations._read_manifest(db)["active"])
         await check(client)
         note.write_bytes(b"changed")
         for mode in ("semantic", "hybrid"):
@@ -181,9 +192,9 @@ async def test_missing_or_changed_identity_requires_fresh_vectors(settings, monk
     indexer.full_index(str(vault), db, provider)
     for changed in ("missing", "other-model"):
         if changed == "missing":
-            manifest = indexer._read_manifest(db)
+            manifest = generations._read_manifest(db)
             del manifest["embeddings"]
-            indexer._publish_manifest(db, manifest)
+            generations._publish_manifest(db, manifest)
         else:
             provider.model = changed
         with monkeypatch.context() as patch:
@@ -194,9 +205,9 @@ async def test_missing_or_changed_identity_requires_fresh_vectors(settings, monk
                 assert (await _search(client, "exact"))["hits"][0]["path"] == "live.md"
         result = indexer.incremental_index(str(vault), db, provider, single_file="unrelated.md")
         assert result["files_indexed"] == 1
-        assert indexer.has_compatible_index(db, provider)
-    indexer._get_db(db).drop_table(indexer._read_manifest(db)["active"])
-    assert not indexer.has_compatible_index(db, provider)
+        assert generations.has_compatible_index(db, provider)
+    generations._get_db(db).drop_table(generations._read_manifest(db)["active"])
+    assert not generations.has_compatible_index(db, provider)
 
 
 async def test_cli_navigation_only_skips_setup_and_exposes_only_readers(settings, monkeypatch):
@@ -211,8 +222,8 @@ async def test_cli_navigation_only_skips_setup_and_exposes_only_readers(settings
     def forbidden(*args, **kwargs):
         pytest.fail("navigation-only startup touched index, recovery or provider")
 
-    for module, name in ((embeddings, "get_provider"), (indexer, "_get_db"),
-                         (indexer, "cleanup_inactive_generations"), (watcher, "start_watcher"),
+    for module, name in ((embeddings, "get_provider"), (generations, "_get_db"),
+                         (generations, "cleanup_inactive_generations"), (watcher, "start_watcher"),
                          (cli, "_wait_for_ollama")):
         monkeypatch.setattr(module, name, forbidden)
     monkeypatch.setattr("some_vault_some_mcp.tools.split.recover_note_splits", forbidden)
@@ -302,7 +313,7 @@ def test_startup_locks_watcher_only_after_selecting_index_mode(settings, monkeyp
     indexer.incremental_index(str(vault), config.db_path, provider, startup=True)
     assert not handler._lock.locked()
     assert not handler.is_buffering and handler.journal_size == 0
-    assert indexer.has_compatible_index(config.db_path, provider)
+    assert generations.has_compatible_index(config.db_path, provider)
 
 
 async def test_partial_exact_search_warns_without_disclosing_rejected_paths(settings):
@@ -338,24 +349,25 @@ async def test_small_budget_prioritizes_hit_and_omits_unusable_line_locator(sett
 
 
 async def test_ranked_search_warns_when_stale_candidates_hide_live_results(settings):
-    from some_vault_some_mcp.tools.search import semantic_search
-
     vault, config = settings
-    config.max_read_response_bytes = 512
     provider = MockProvider()
     for i in range(5):
         (vault / f"note{i}.md").write_text("needle")
     indexer.full_index(str(vault), config.db_path, provider)
-    ranked = semantic_search("needle", config.db_path, provider, 5, vault_path=str(vault))
-    for row in ranked[:4]:
-        (vault / row.file_path).unlink()
+    async with Client(build_server(config, provider)) as client:
+        initial = await _search(client, "semantic", top_k=5)
+        ranked = [hit["path"] for hit in initial["hits"]]
+        assert ranked == [f"note{i}.md" for i in range(5)]
+    for path in ranked[:4]:
+        (vault / path).unlink()
+    config.max_read_response_bytes = 512
     async with Client(build_server(config, provider)) as client:
         for mode in ("semantic", "hybrid"):
             data = await _search(client, mode, top_k=1, budget=512)
             assert data["partial"]
-            assert all(row.file_path not in str(data) for row in ranked[:4])
+            assert all(path not in str(data) for path in ranked[:4])
             data = await _search(client, mode, top_k=2, budget=512)
-            assert data["hits"][0]["path"] == ranked[-1].file_path
+            assert data["hits"][0]["path"] == ranked[-1]
 
 
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])

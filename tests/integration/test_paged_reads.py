@@ -11,7 +11,7 @@ from fastmcp import Client
 from mcp.shared.exceptions import MCPError
 
 from some_vault_some_mcp.config import ToolOverride, VaultMcpConfig
-from some_vault_some_mcp.core.note_source import FORMAT
+from some_vault_some_mcp.mcp.responses import FORMAT
 from some_vault_some_mcp.server import build_server
 
 
@@ -19,9 +19,13 @@ def server(path, **opts):
     return build_server(VaultMcpConfig(vault_path=str(path), **opts), None)
 
 
-def check_size(result, budget):
+def result_size(result):
     # SDK 2 fills in defaults such as resultType when parsing a legacy reply.
-    assert len(result.model_dump_json(by_alias=True, exclude_none=True, exclude_unset=True).encode()) <= budget
+    return len(result.model_dump_json(by_alias=True, exclude_none=True, exclude_unset=True).encode())
+
+
+def check_size(result, budget):
+    assert result_size(result) <= budget
 
 
 async def call(client, name, budget=12288, *, error=None, **kwargs):
@@ -33,6 +37,22 @@ async def call(client, name, budget=12288, *, error=None, **kwargs):
     if error:
         assert data["code"] == error, data
     return data
+
+
+async def test_created_note_lookup_and_resource(tmp_path):
+    async with Client(server(tmp_path)) as client:
+        for path, body, refs in (
+            ("todo.md", "Things.", ("todo.md", "todo")),
+            ("projects/alpha/deep-note.md", "Nested.", ("projects/alpha/deep-note", "deep-note")),
+        ):
+            await client.call_tool("create_note", {"path": path, "content": body})
+            for ref in refs:
+                note = await call(client, "get_note", path=ref)
+                assert note["resolved_path"] == path and note["content"] == body
+            resource, = await client.read_resource("obsidian://note/" + quote(path, safe=""))
+            assert resource.text == body
+        await call(client, "get_note", path="phantom", error="NOT_FOUND")
+        await call(client, "get_note", path="../secret", error="INVALID_PATH")
 
 
 @pytest.mark.parametrize("strict", [True, False])
@@ -147,7 +167,7 @@ async def test_lookup_seek_outline_edit(tmp_path):
 
 
 async def test_daily_continuation_uses_original_clock_and_checks_remap(tmp_path, monkeypatch):
-    from some_vault_some_mcp.tools import daily
+    from some_vault_some_mcp.notes import daily
 
     class Clock(datetime):
         now_value = datetime(2026, 1, 1, 23, 59, 59)
@@ -249,9 +269,13 @@ async def test_nullable_inputs_and_single_vault_tags_resource(tmp_path):
         notes = await call(client, "list_files", status=None)
         assert notes["files"][0]["path"] == "a.md"
         await call(client, "get_note", path="a", cursor=None, error="INVALID_ARGUMENT")
+        await call(client, "create_note", path="b", content="#example #Example #alpha",
+                   frontmatter='{"tags":["Example"]}')
         tags = await call(client, "get_tags")
         resource, = await client.read_resource("obsidian://tags")
-        assert json.loads(resource.text) == tags["tags"] == [{"tag": "example", "count": 1}]
+        assert json.loads(resource.text) == tags["tags"] == [
+            {"tag": "example", "count": 2}, {"tag": "alpha", "count": 1}]
+        assert (await call(client, "get_tags", sort_by="name"))["tags"] == tags["tags"][::-1]
 
 
 async def test_single_vault_file_alias_read_only(tmp_path):

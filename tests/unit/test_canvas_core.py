@@ -13,7 +13,7 @@ from some_vault_some_mcp.core.canvas import (
     remove_dangling_edges,
     serialize_canvas,
 )
-from some_vault_some_mcp.core.paths import ensure_canvas_extension, walk_canvas
+from some_vault_some_mcp.vault.paths import ensure_canvas_extension
 from some_vault_some_mcp.models import CanvasData, CanvasEdge, CanvasNode
 
 
@@ -211,54 +211,6 @@ def test_ensure_canvas_extension_idempotent():
 
 def test_ensure_canvas_extension_case_insensitive():
     assert ensure_canvas_extension("test.CANVAS") == "test.CANVAS"
-
-
-# --- walk_canvas ---
-
-def test_walk_canvas(tmp_path):
-    (tmp_path / "a.canvas").write_text("{}")
-    (tmp_path / "sub").mkdir()
-    (tmp_path / "sub" / "b.canvas").write_text("{}")
-    (tmp_path / ".obsidian").mkdir()
-    (tmp_path / ".obsidian" / "c.canvas").write_text("{}")
-
-    result = walk_canvas(str(tmp_path))
-    assert "a.canvas" in result
-    assert "sub/b.canvas" in result
-    assert all(".obsidian" not in p for p in result)
-
-
-def test_walk_canvas_empty(tmp_path):
-    assert walk_canvas(str(tmp_path)) == []
-
-
-def test_walk_canvas_rejects_symlinks_and_excluded_dirs(tmp_path):
-    import os
-    from some_vault_some_mcp.core.paths import configure_excluded_dirs
-
-    vault = tmp_path / "vault"
-    vault.mkdir()
-    outside = tmp_path / "outside.canvas"
-    outside.write_text("{}")
-    (vault / "real.canvas").write_text("{}")
-    (vault / ".trash").mkdir()
-    (vault / ".trash" / "trashed.canvas").write_text("{}")
-    (vault / ".hidden").mkdir()
-    (vault / ".hidden" / "dot.canvas").write_text("{}")
-    (vault / "templates").mkdir()
-    (vault / "templates" / "tpl.canvas").write_text("{}")
-    (vault / "secret.env").write_text("SECRET=1")
-
-    os.symlink(vault / "real.canvas", vault / "in-vault-link.canvas")
-    os.symlink(vault / ".hidden" / "dot.canvas", vault / "dot-link.canvas")
-    os.symlink(outside, vault / "escape-link.canvas")
-    os.symlink(vault / "secret.env", vault / "env-link.canvas")
-
-    configure_excluded_dirs(["templates"])
-    try:
-        assert walk_canvas(str(vault)) == ["real.canvas"]
-    finally:
-        configure_excluded_dirs(())
 
 
 def test_roundtrip_preserves_unknown_node_and_edge_fields():

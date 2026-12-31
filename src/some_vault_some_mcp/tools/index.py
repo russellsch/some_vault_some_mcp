@@ -3,7 +3,7 @@
 import logging
 
 from some_vault_some_mcp.core.indexer import full_index, get_index_status, incremental_index, scan_vault
-from some_vault_some_mcp.core.paths import ensure_md_extension, resolve_note_path
+from some_vault_some_mcp.vault.paths import ensure_md_extension, resolve_note_path
 from some_vault_some_mcp.models import IndexStatus, ReindexResult
 
 logger = logging.getLogger(__name__)

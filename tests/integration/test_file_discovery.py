@@ -54,9 +54,9 @@ def test_retired_override_requires_explicit_migration():
 async def test_shared_discover_only_kinds_reported_per_vault(tmp_path, monkeypatch):
     import yaml
 
-    from some_vault_some_mcp.shared_policy import load_shared
-    from some_vault_some_mcp.shared_runtime import Service
-    from some_vault_some_mcp.shared_server import build_shared_server
+    from some_vault_some_mcp.permissions.config import load_shared
+    from some_vault_some_mcp.vault.runtime import Service
+    from some_vault_some_mcp.mcp.server import build_shared_server
 
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
     docs = tmp_path / "docs"
@@ -99,8 +99,8 @@ async def test_shared_discover_only_kinds_reported_per_vault(tmp_path, monkeypat
 
 def test_clean_final_listing_fits_minimum_wire_budget_exactly():
     from types import SimpleNamespace
-    from some_vault_some_mcp.core.note_source import json_text, wire_size
-    from some_vault_some_mcp.shared_tools import list_files
+    from some_vault_some_mcp.mcp.responses import json_text, wire_size
+    from some_vault_some_mcp.discovery.files import list_files
 
     path = "folder/image.png"
     expected = {"files": [{"path": path, "type": "image"}], "next_cursor": None}

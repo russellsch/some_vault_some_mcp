@@ -1,32 +1,35 @@
 import json
+import os
 
 from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.tools.links import find_broken_links, get_backlinks
+from some_vault_some_mcp.discovery.links import GraphSnapshot, get_backlinks, iter_broken_links
 
 
-def test_matching_source_lines(tmp_path):
-    (tmp_path / "A.md").touch()
-    (tmp_path / "source.md").write_text(
-        "[[AB]]\n`[[A]]`\n中 ![[ A#h|x ]] [[A]]\n[[A]]\n[[AB]] [[AB]]"
-    )
-    assert get_backlinks(str(tmp_path), "A") == [
+def test_matching_source_lines():
+    graph = GraphSnapshot(["A.md", "source.md"], {
+        "A.md": "",
+        "source.md": "[[AB]]\n`[[A]]`\n中 ![[ A#h|x ]] [[A]]\n[[A]]\n[[AB]] [[AB]]",
+    })
+    assert get_backlinks(graph, "A") == [
         {"source": "source.md", "line": 3, "context": "中 ![[ A#h|x ]] [[A]]"},
         {"source": "source.md", "line": 4, "context": "[[A]]"},
     ]
-    assert [r["line"] for r in find_broken_links(str(tmp_path))] == [1, 5, 5]
+    assert [r["line"] for r in iter_broken_links(graph)] == [1, 5, 5]
 
 
 async def test_one_file_cap_and_exact_total(tmp_path):
     (tmp_path / "source.md").write_text("[[AB]]\n`[[A]]`\n[[A]] [[C]]")
-    hits = find_broken_links(str(tmp_path), max_results=2)
-    assert [r["line"] for r in hits] == [1, 3]
     server = build_server(VaultMcpConfig(vault_path=str(tmp_path)), None)
     limited = await server.call_tool("find_broken_links", {"max_results": 2})
     data = json.loads(limited.content[0].text)
-    assert data["truncated"] and "total" not in data and data["results"] == hits
+    assert data["truncated"] and "total" not in data
+    assert data["results"] == [
+        {"source_path": "source.md", "target_link": "AB", "line": 1},
+        {"source_path": "source.md", "target_link": "A", "line": 3},
+    ]
     complete = await server.call_tool("find_broken_links", {"max_results": 3})
     data = json.loads(complete.content[0].text)
     assert data["total"] == 3 and not data["truncated"]
@@ -36,7 +39,6 @@ async def test_one_file_cap_and_exact_total(tmp_path):
 
 
 async def test_single_vault_mcp_canvas_links_exclusions_symlinks_and_tool_gating(tmp_path):
-    import os
     from some_vault_some_mcp.config import ToolOverride
 
     (tmp_path / "Board.CANVAS").write_text('{"nodes":[{"id":"1","type":"text","text":"[[not-a-note]]"}]}')
@@ -74,3 +76,24 @@ async def test_single_vault_mcp_canvas_links_exclusions_symlinks_and_tool_gating
     )
     out_ren = json.loads((await renamed.call_tool("get_outlinks", {"path": "Note"})).content[0].text)
     assert [e["resolved_path"] for e in out_ren["valid"]] == ["Board.CANVAS"]
+
+
+async def test_graph_reflects_external_edits_and_deletions(tmp_path):
+    source = tmp_path / "source.md"
+    source.write_bytes(b"[[A]]")
+    before = source.stat()
+    (tmp_path / "A.md").touch()
+    (tmp_path / "B.md").touch()
+    server = build_server(VaultMcpConfig(vault_path=str(tmp_path)), None)
+
+    async def backlinks(path):
+        result = await server.call_tool("get_backlinks", {"path": path})
+        return [item["source"] for item in json.loads(result.content[0].text)["results"]]
+
+    assert await backlinks("A") == ["source.md"]
+    source.write_bytes(b"[[B]]")
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert await backlinks("A") == []
+    assert await backlinks("B") == ["source.md"]
+    source.unlink()
+    assert await backlinks("B") == []

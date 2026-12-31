@@ -1,16 +1,16 @@
 """Unit tests for link/graph tools: backlinks, outlinks, orphans, broken, neighbors."""
 
-import shutil
 from pathlib import Path
 
 import pytest
 
-from some_vault_some_mcp.tools.links import (
-    find_broken_links,
+from some_vault_some_mcp.discovery.links import (
+    GraphSnapshot,
     find_orphans,
     get_backlinks,
     get_graph_neighbors,
     get_outlinks,
+    iter_broken_links,
 )
 
 
@@ -18,42 +18,20 @@ FIXTURES = Path(__file__).parent.parent / "fixtures" / "vault"
 
 
 @pytest.fixture()
-def vault(tmp_path):
-    """Temporary vault copy for link tests."""
-    vault_dir = tmp_path / "vault"
-    shutil.copytree(
-        str(FIXTURES),
-        str(vault_dir),
-        ignore=shutil.ignore_patterns(".git", ".trash", ".obsidian"),
-    )
-    (vault_dir / ".trash").mkdir(exist_ok=True)
-    return str(vault_dir)
+def vault():
+    contents = {name: (FIXTURES / name).read_text(encoding="utf-8") for name in ("simple.md", "linked-note.md")}
+    return GraphSnapshot(list(contents), contents)
 
 
 @pytest.fixture()
-def linked_vault(tmp_path):
-    """Custom vault with a controlled, known link graph for precise assertions."""
-    vault_dir = tmp_path / "linked"
-    vault_dir.mkdir()
-
-    # a.md links to b.md and c.md
-    (vault_dir / "a.md").write_text(
-        "---\ntitle: A\n---\n\nLinks to [[b]] and [[c]].", encoding="utf-8"
-    )
-    # b.md links back to a.md
-    (vault_dir / "b.md").write_text(
-        "---\ntitle: B\n---\n\nLinks back to [[a]].", encoding="utf-8"
-    )
-    # c.md links to a broken target
-    (vault_dir / "c.md").write_text(
-        "---\ntitle: C\n---\n\nBroken link to [[phantom]].", encoding="utf-8"
-    )
-    # d.md is completely isolated (no in or outlinks)
-    (vault_dir / "d.md").write_text(
-        "---\ntitle: D\n---\n\nNo links at all.", encoding="utf-8"
-    )
-
-    return str(vault_dir)
+def linked_vault():
+    contents = {
+        "a.md": "Links to [[b]] and [[c]].",
+        "b.md": "Links back to [[a]].",
+        "c.md": "Broken link to [[phantom]].",
+        "d.md": "No links at all.",
+    }
+    return GraphSnapshot(list(contents), contents)
 
 
 # --- get_backlinks ---
@@ -164,20 +142,20 @@ def test_find_orphans_total_count(linked_vault):
 
 def test_find_broken_links_finds_phantom(linked_vault):
     """c.md has a broken link [[phantom]]."""
-    broken = find_broken_links(linked_vault)
+    broken = list(iter_broken_links(linked_vault))
     target_links = [e["target_link"] for e in broken]
     assert "phantom" in target_links
 
 
 def test_find_broken_links_no_broken_for_a(linked_vault):
     """a.md's links to b.md and c.md are valid — no broken links from a.md."""
-    broken = find_broken_links(linked_vault)
+    broken = list(iter_broken_links(linked_vault))
     a_broken = [e for e in broken if e["source_path"] == "a.md"]
     assert a_broken == []
 
 
 def test_find_broken_links_has_source_and_line(linked_vault):
-    broken = find_broken_links(linked_vault)
+    broken = list(iter_broken_links(linked_vault))
     assert len(broken) > 0
     entry = broken[0]
     assert "source_path" in entry
@@ -187,7 +165,7 @@ def test_find_broken_links_has_source_and_line(linked_vault):
 
 def test_find_broken_links_fixture_vault(vault):
     """linked-note.md → [[does-not-exist]] is a broken link in fixture vault."""
-    broken = find_broken_links(vault)
+    broken = iter_broken_links(vault)
     targets = [e["target_link"] for e in broken]
     assert "does-not-exist" in targets
 
@@ -246,16 +224,12 @@ def test_get_graph_neighbors_entries_have_depth_and_direction(linked_vault):
         assert n["depth"] == 1
 
 
-def test_canvas_links_outlinks_broken_folder_path_and_orphans(tmp_path):
-    (tmp_path / "notes").mkdir()
-    (tmp_path / "diagrams").mkdir()
-    (tmp_path / "diagrams" / "Board.canvas").write_text("{}", encoding="utf-8")
-    (tmp_path / "notes" / "Index.md").write_text(
-        "Link [[Board.canvas]], embed ![[diagrams/Board.canvas|Arch]], missing [[Missing.canvas]].\n",
-        encoding="utf-8",
-    )
-
-    out = get_outlinks(tmp_path, "notes/Index")
+def test_canvas_links_outlinks_broken_folder_path_and_orphans():
+    graph = GraphSnapshot(["notes/Index.md", "elsewhere.md"], {
+        "notes/Index.md": "Link [[Board.canvas]], embed ![[diagrams/Board.canvas|Arch]], missing [[Missing.canvas]].",
+        "elsewhere.md": "[[Unrelated.canvas]]",
+    }, canvases=["diagrams/Board.canvas"])
+    out = get_outlinks(graph, "notes/Index")
     assert out["valid"] == [{
         "target": "Board.canvas",
         "resolved_path": "diagrams/Board.canvas",
@@ -270,48 +244,58 @@ def test_canvas_links_outlinks_broken_folder_path_and_orphans(tmp_path):
     }]
     assert [b["target"] for b in out["broken"]] == ["Missing.canvas"]
 
-    # pathlib.Path and folder-scoped scan both keep canvas targets vault-wide
-    broken = find_broken_links(tmp_path, folder="notes")
+    # A folder-scoped scan keeps canvas targets vault-wide.
+    broken = iter_broken_links(graph, folder="notes")
     assert [b["target_link"] for b in broken] == ["Missing.canvas"]
 
     # find_orphans stays strictly Markdown-only
-    orphans = find_orphans(str(tmp_path))
-    assert orphans["total_notes"] == 1
+    orphans = find_orphans(graph)
+    assert orphans["total_notes"] == 2
     assert all(not p.endswith(".canvas") for key in ("fully_isolated", "no_backlinks", "no_outlinks") for p in orphans[key])
 
 
-def test_canvas_lazy_loader_behavior(tmp_path, monkeypatch):
-    from some_vault_some_mcp.tools import links as links_mod
+def test_canvas_lazy_loader_behavior(monkeypatch):
+    from some_vault_some_mcp.discovery import links as links_mod
 
-    calls = 0
-    real_walk = links_mod.walk_canvas
+    calls = []
+    build = links_mod.build_canvas_index
 
-    def spy(vault_path):
-        nonlocal calls
-        calls += 1
-        return real_walk(vault_path)
+    def spy(paths, notes):
+        calls.append(paths)
+        return build(paths, notes)
 
-    monkeypatch.setattr(links_mod, "walk_canvas", spy)
+    monkeypatch.setattr(links_mod, "build_canvas_index", spy)
+    contents = {"Board.canvas.md": "note", "a.md": "See [[Board.canvas.md]] and [[^ref.canvas]]."}
+    assert list(iter_broken_links(GraphSnapshot(list(contents), contents))) == [
+        {"source_path": "a.md", "target_link": "^ref.canvas", "line": 1}
+    ]
+    assert not calls
 
-    # 1) No .canvas links (including .canvas.md): never calls walk_canvas
-    (tmp_path / "Board.canvas.md").write_text("note", encoding="utf-8")
-    (tmp_path / "a.md").write_text("See [[Board.canvas.md]] and [[^ref.canvas]].\n", encoding="utf-8")
-    assert find_broken_links(str(tmp_path)) == [{"source_path": "a.md", "target_link": "^ref.canvas", "line": 1}]
-    assert calls == 0
+    contents["b.md"] = "[[One.canvas]] [[Two.canvas]] [[Three.canvas]]"
+    assert len(list(iter_broken_links(GraphSnapshot(list(contents), contents)))) == 4
+    assert calls == [[]]
 
-    # 2) Zero-canvas vault with multiple broken .canvas links: calls walk_canvas once
-    (tmp_path / "b.md").write_text("[[One.canvas]] [[Two.canvas]] [[Three.canvas]]\n", encoding="utf-8")
-    assert len(find_broken_links(str(tmp_path), folder=None)) == 4
-    assert calls == 1
+    graph = GraphSnapshot(["c.md"], {"c.md": "[[Board.canvas^blk]]"}, canvases=["Board.canvas"])
+    out = get_outlinks(graph, "c")
+    assert out["valid"][0]["resolved_path"] == "Board.canvas"
+    assert calls == [[], ["Board.canvas"]]
 
-    # 3) [[Board.canvas^block]] as sole canvas link triggers walk_canvas
-    calls = 0
-    (tmp_path / "Board.canvas").write_text("{}", encoding="utf-8")
-    (tmp_path / "c.md").write_text("[[Board.canvas^blk]]\n", encoding="utf-8")
-    out = get_outlinks(str(tmp_path), "c")
-    assert calls == 1 and out["valid"][0]["resolved_path"] == "Board.canvas"
+    without_canvas = GraphSnapshot(graph.paths, graph.contents)
+    assert len(list(iter_broken_links(without_canvas))) == 1
+    assert calls == [[], ["Board.canvas"], []]
 
-    # 4) Tuple caller with canvases=None never walks disk
-    calls = 0
-    broken = find_broken_links((["c.md"], {"c.md": "[[Board.canvas]]\n"}))
-    assert calls == 0 and len(broken) == 1
+
+def test_algorithms_use_only_the_snapshot(monkeypatch):
+    def unexpected_walk(*args, **kwargs):
+        pytest.fail("Graph queries must use the supplied inventory")
+
+    monkeypatch.setattr("os.scandir", unexpected_walk)
+    monkeypatch.setattr("os.walk", unexpected_walk)
+    graph = GraphSnapshot(["A.md", "B.md", "C.md"], {"A.md": "[[B]]", "C.md": "[[B]]"})
+    assert get_outlinks(graph, "A")["valid"][0]["resolved_path"] == "B.md"
+    assert [row["source"] for row in get_backlinks(graph, "B")] == ["A.md", "C.md"]
+    assert list(iter_broken_links(graph)) == []
+    assert find_orphans(graph)["no_backlinks"] == ["A.md", "C.md"]
+    assert get_graph_neighbors(graph, "A", depth=2) == [
+        {"path": "B.md", "depth": 1, "direction": "outbound"}
+    ]

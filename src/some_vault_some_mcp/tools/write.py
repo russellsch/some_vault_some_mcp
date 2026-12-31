@@ -5,15 +5,10 @@ import os
 import re
 import secrets
 import stat
-from collections import Counter
 from contextlib import nullcontext
-from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
 from some_vault_some_mcp.core.atomic_write import (
-    _key as _lock_key,
     atomic_create,
     atomic_replace_bytes,
     ensure_parents,
@@ -26,14 +21,12 @@ from some_vault_some_mcp.core.atomic_write import (
 )
 from some_vault_some_mcp.core.exclusive_move import _has_exact_leaf, exclusive_move
 from some_vault_some_mcp.core.frontmatter import (
-    extract_aliases,
     serialize_frontmatter,
     update_frontmatter,
 )
 from some_vault_some_mcp.core.note_source import EditError, body_offset
 from some_vault_some_mcp.core.privacy import require_unchanged
-from some_vault_some_mcp.core.split_references import _Candidates, _PARSER, hub_target
-from some_vault_some_mcp.core.paths import (
+from some_vault_some_mcp.vault.paths import (
     check_blocked_suffixes,
     redirected,
     discoverable_note_path,
@@ -41,7 +34,7 @@ from some_vault_some_mcp.core.paths import (
     resolve_vault_path,
     VaultPathError,
 )
-from some_vault_some_mcp.core.wikilinks import iter_wikilinks, resolve_wikilink, build_alias_map
+from some_vault_some_mcp.transactions.rewrites import ScannedNote, note_identity, plan_links
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +172,7 @@ async def delete_note(vault_path: str, path: str, permanent: bool = False) -> No
         root = Path(vault_path).resolve()
         rel = Path(full_path).relative_to(root).as_posix()
         config = write_root.get()
-        with Storage(root, config.root_identity if config else None) as store:
+        with Storage(root, config.active.identity if config else None) as store:
             before = store.stat(rel)
             if before is None:
                 raise FileNotFoundError(f"Note not found: {resolved_path}")
@@ -195,16 +188,16 @@ def _delete_entry(store, rel, original, raw, permanent):
             raise FileNotFoundError("The note was deleted.")
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
             raise ValueError("Only a regular note file can be deleted.")
-        if _identity(info, 0) != _identity(original, 0):
+        if note_identity(info, 0) != note_identity(original, 0):
             raise ValueError("STALE_REVISION")
         if raw is not None:
             current, data = store.read_at(parent, leaf, info.st_size, sync=not permanent)
-            if _identity(current, 0) != _identity(original, 0) or raw is not None and data != raw:
+            if note_identity(current, 0) != note_identity(original, 0) or raw is not None and data != raw:
                 raise ValueError("STALE_REVISION")
 
     def uncertain(error):
         remaining = store.stat(rel)
-        if remaining is None or _identity(remaining, 0) != _identity(original, 0):
+        if remaining is None or note_identity(remaining, 0) != note_identity(original, 0):
             raise EditError("DELETE_OUTCOME_UNCERTAIN", "Check the note and trash before retrying.") from error
 
     with store.parent(rel) as (parent, leaf):
@@ -240,31 +233,12 @@ def _delete_entry(store, rel, original, raw, permanent):
         raise
 
 
-@dataclass(frozen=True)
-class _ScannedNote:
-    path: str
-    raw: bytes
-    identity: tuple[int, ...]
-
-    @property
-    def file_key(self):
-        return self.identity[:2] if self.identity[1] else _lock_key(self.path)
-
-
-def _identity(info: os.stat_result, generation: int) -> tuple[int, ...]:
-    # On Windows stat can report creation time and fstat change time as ctime.
-    stamp = info.st_ctime_ns
-    if os.name == "nt":
-        stamp = getattr(info, "st_birthtime_ns", stamp)
-    return info.st_dev, info.st_ino, stamp, info.st_mtime_ns, info.st_size, generation
-
-
-def _scan_note(vault_path: str, rel: str) -> _ScannedNote:
+def _scan_note(vault_path: str, rel: str) -> ScannedNote:
     path = resolve_vault_path(vault_path, rel, allow_file_symlink=False)
     generation = file_generation(path)
     with open(path, "rb") as stream:
-        identity = _identity(os.fstat(stream.fileno()), generation)
-        return _ScannedNote(path, stream.read(), identity)
+        identity = note_identity(os.fstat(stream.fileno()), generation)
+        return ScannedNote(path, stream.read(), identity)
 
 
 async def move_note(
@@ -343,157 +317,6 @@ def _move_paths(vault_path):
     return sorted(scan.files)
 
 
-def _check_yaml_links(view, rewritten, changes, target_name):
-    raw = view.encode()
-    boundary = body_offset(raw)
-    if len(view[:changes[0][0]].encode()) >= boundary:
-        return
-    from some_vault_some_mcp.core.split_references import metadata
-
-    # An unquoted [[a, b]] can be a nested YAML list, not a string link.
-    metadata(raw)
-    metadata(rewritten.encode())
-    header = raw[:boundary].decode()
-    spans = [(token.start_mark.index, token.end_mark.index) for token in yaml.scan(header)
-             if isinstance(token, yaml.tokens.ScalarToken) and "[[" in token.value and "]]" in token.value]
-    if (not re.fullmatch(r"[\w ./-]+", target_name)
-            or any(not any(lo <= start and stop <= hi for lo, hi in spans)
-                   for start, stop in changes if start < len(header))
-            or extract_aliases(view.replace("\r\n", "\n")) != extract_aliases(rewritten.replace("\r\n", "\n"))):
-        raise ValueError("Cannot safely rewrite a frontmatter link. Update this referrer manually.")
-
-
-_HUB_LINK = re.compile(r"(?m)^(?:\A\ufeff)?(?P<bullet>- )\[Part [1-9][0-9]*\]\((?P<target>[^\s()]+)\)\r?$")
-
-
-def _hub_links(text):
-    matches = list(_HUB_LINK.finditer(text))
-    if not matches:
-        return
-    raw = text.encode()
-    start = len(raw[:body_offset(raw)].decode())
-    body = text[start:]
-    lines = [0, *(item.end() for item in re.finditer(r"\r\n?|\n", body))]
-    live = {start + lines[token.map[0]] for token in _PARSER.parse(body)
-            if token.type == "inline" and any(item.type == "link_open" for item in token.children or ())}
-    for match in matches:
-        if match.start("bullet") in live:
-            yield match
-
-
-def _plan_links(vault_path, scanned, old, new, failed, skipped):
-    """Check the projected graph before committing any rename or link changes."""
-    paths = sorted(scanned)
-    if new != old and new in scanned:
-        raise FileExistsError(f"Destination already exists: {new}")
-
-    # Match the graph reader even when a note's body cannot safely be rewritten.
-    contents = {rel: note.raw.decode(errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-                for rel, note in scanned.items()}
-    aliases = build_alias_map(paths, contents)
-    contents[new] = contents.pop(old)
-    projected = sorted(contents)
-    after_aliases = build_alias_map(projected, contents)
-    markdown_before, markdown_after = _Candidates(), _Candidates()
-    for rel in paths:
-        markdown_before.add(rel)
-    for rel in projected:
-        markdown_after.add(rel)
-    # Like the resolver, strip .md before lowercasing (Greek final sigma).
-    target_name = new[:-3]
-    if any(rel != old and rel[:-3] == old[:-3] for rel in paths):
-        raise ValueError("Ambiguous move source. Disable link updates or resolve the filename collision.")
-    if (any(rel != old and rel[:-3].lower() == target_name.lower() for rel in paths)
-            or resolve_wikilink(target_name, new, projected, after_aliases) != new):
-        raise ValueError("Destination would make wikilinks ambiguous. Choose another name or disable link updates.")
-    counts = Counter(note.file_key for note in scanned.values())
-    if counts[scanned[old].file_key] > 1:
-        raise ValueError("Another note path points to the move source. Disable link updates.")
-    rewrites = {}
-    # The destination must retain its post-rename identity until all other writes finish.
-    for rel in sorted(paths, key=lambda path: path == old):
-        note = scanned[rel]
-        dest = new if rel == old else rel
-        try:
-            text = note.raw.decode()
-        except UnicodeDecodeError:
-            failed.append({"path": dest, "error": "Invalid UTF-8"})
-            text = None
-        # Bare CR is a line break, but character offsets must still match the original.
-        view = re.sub(r"\r(?!\n)", "\n", text) if text is not None else contents[dest]
-        wiki_changes = []
-        alias_only = False
-        expected_links = []
-        for start, link in iter_wikilinks(view):
-            expected_links.append(link)
-            base = re.split(r"[#^]", link["target"], maxsplit=1)[0].rstrip()
-            target = resolve_wikilink(base, rel, paths, aliases)
-            if target is None:
-                continue
-            if target == old and resolve_wikilink(base, rel, paths) == old:
-                if base != target_name:
-                    wiki_changes.append((start, start + len(base)))
-                    link["target"] = target_name + link["target"][len(base):]
-                continue
-            expected = new if target == old else target
-            if resolve_wikilink(base, dest, projected, after_aliases) != expected:
-                raise ValueError(f"Move would redirect a wikilink in '{rel}'. Choose another destination.")
-            alias_only |= target == old
-
-        if text is None:
-            continue
-        changes = [(start, stop, target_name) for start, stop in wiki_changes]
-        try:
-            for match in _hub_links(view):
-                target = match["target"]
-                base = re.split(r"[?#]", target, maxsplit=1)[0]
-                if not base or re.match(r"^(?:[\w+.-]+:|/)", base):
-                    continue
-                before, _ = markdown_before.resolve(rel, "link", target)
-                if not before:
-                    continue
-                expected = {new if path == old else path for path in before}
-                projected_target = markdown_after.resolve(dest, "link", target)[0]
-                if expected == projected_target and old not in before:
-                    continue
-                if len(expected) != 1 or len(before) != 1:
-                    raise ValueError(f"Move would redirect a split hub link in '{rel}'.")
-                target_path, = expected
-                replacement = hub_target(dest, target_path)
-                if markdown_after.resolve(dest, "link", replacement + target[len(base):])[0] != expected:
-                    raise ValueError(f"Cannot safely rewrite the split hub link in '{rel}'.")
-                if replacement != base:
-                    start = match.start("target")
-                    changes.append((start, start + len(base), replacement))
-        except EditError as exc:
-            failed.append({"path": dest, "error": str(exc)})
-            continue
-        if not changes:
-            if alias_only:
-                skipped.append(dest)
-            continue
-        if counts[note.file_key] > 1 or (Path(vault_path) / rel).is_symlink():
-            raise ValueError(f"Cannot safely rewrite a shared note path: {rel}")
-        pieces = []
-        cursor = 0
-        for start, stop, replacement in sorted(changes):
-            pieces.extend((text[cursor:start], replacement))
-            cursor = stop
-        pieces.append(text[cursor:])
-        rewritten = "".join(pieces)
-        after = re.sub(r"\r(?!\n)", "\n", rewritten)
-        if [link for _, link in iter_wikilinks(after)] != expected_links:
-            raise ValueError(f"Move would change wikilink syntax in '{rel}'. Choose another destination.")
-        try:
-            if wiki_changes:
-                _check_yaml_links(view, after, wiki_changes, target_name)
-        except (ValueError, EditError, yaml.YAMLError) as exc:
-            failed.append({"path": dest, "error": str(exc)})
-            continue
-        rewrites[rel] = rewritten.encode()
-    return rewrites
-
-
 async def _move_guarded(config, source, destination, before, reviewed=None):
     from some_vault_some_mcp.core.split_storage import Storage
 
@@ -504,24 +327,24 @@ async def _move_guarded(config, source, destination, before, reviewed=None):
     if (os.path.lexists(destination) and not _has_exact_leaf(Path(destination))
             and os.path.samefile(source, destination)
             and Path(source).parent == Path(destination).parent):
-        from some_vault_some_mcp.shared_mutations import _start_move
+        from some_vault_some_mcp.transactions.move import start_move
         from some_vault_some_mcp.tools.split import durable_call
 
         def verify_case_source(raw):
-            if (_identity(os.lstat(source), 0) != _identity(before, 0)
+            if (note_identity(os.lstat(source), 0) != note_identity(before, 0)
                     or reviewed is not None and raw != reviewed):
                 raise ValueError("The move source changed.")
 
-        await durable_call(config, _start_move, old, new, False, True, None, verify_case_source)
+        await durable_call(config, start_move, old, new, False, True, None, verify_case_source)
         return
 
-    with Storage(root, config.root_identity) as store:
+    with Storage(root, config.active.identity) as store:
         ensure_parents(store, new)
 
         def verify(parent, leaf):
             found = store.stat_at(parent, leaf)
             if (found is None or not stat.S_ISREG(found.st_mode) or found.st_nlink != 1
-                    or not found.st_ino or _identity(found, 0) != _identity(before, 0)):
+                    or not found.st_ino or note_identity(found, 0) != note_identity(before, 0)):
                 raise ValueError("The move source changed.")
             if reviewed is not None:
                 info, raw = store.read_at(parent, leaf, len(reviewed), allow_resize=True)
@@ -578,7 +401,7 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
                         scanned[rel] = _scan_note(vault_path, rel)
                 except VaultPathError as error:
                     raise ValueError("Cannot scan an unsafe or shared note path.") from error
-                rewrites.update(_plan_links(vault_path, scanned, resolved_old, resolved_new,
+                rewrites.update(plan_links(vault_path, scanned, resolved_old, resolved_new,
                                             failed_referrers, skipped_alias_referrers))
 
             await anyio.to_thread.run_sync(plan)
@@ -598,7 +421,7 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
                 raise ValueError(stale)
             for rel, note in scanned.items():
                 path = resolve_vault_path(vault_path, rel, allow_file_symlink=False)
-                if path != note.path or _identity(os.stat(path), file_generation(path)) != note.identity:
+                if path != note.path or note_identity(os.stat(path), file_generation(path)) != note.identity:
                     raise ValueError(stale)
         config = write_root.get()
         if config is None:
@@ -615,7 +438,7 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
             try:
                 moved = os.lstat(full_new)
                 if (moved.st_ino or fallback is not None) and os.path.samestat(source, moved):
-                    destination = _identity(moved, file_generation(full_new))
+                    destination = note_identity(moved, file_generation(full_new))
             except OSError:
                 pass  # The move committed. Report uncertainty on each affected rewrite.
 
@@ -624,10 +447,10 @@ async def _move(vault_path, resolved_old, resolved_new, full_old, full_new, upda
         note = scanned[rel]
         if rel == resolved_old:
             rel = resolved_new
-            note = _ScannedNote(full_new, note.raw, destination)
+            note = ScannedNote(full_new, note.raw, destination)
 
         def verify():
-            current = _identity(os.lstat(full_new), file_generation(full_new))
+            current = note_identity(os.lstat(full_new), file_generation(full_new))
             if destination is None or current != destination:
                 raise ValueError("Move destination changed before link rewrite")
             if (not note.identity[1] and fallback is None) or _scan_note(vault_path, rel) != note:

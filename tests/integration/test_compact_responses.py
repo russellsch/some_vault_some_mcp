@@ -6,14 +6,16 @@ import json
 import pytest
 from fastmcp import Client
 
+from some_vault_some_mcp.search import generations
 from some_vault_some_mcp.config import ToolOverride, VaultMcpConfig
 from some_vault_some_mcp.core import indexer
 from some_vault_some_mcp.core.embeddings import MockProvider
-from some_vault_some_mcp.core.note_pages import page
-from some_vault_some_mcp.core.note_source import FORMAT, NoteLimits, fits, json_text, read_snapshot, wire_size
+from some_vault_some_mcp.notes.pages import page
+from some_vault_some_mcp.core.note_source import NoteLimits, read_snapshot
+from some_vault_some_mcp.mcp.responses import FORMAT, fits, json_text, wire_size
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_search import _bounded
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.search.results import _bounded
+from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_shared_search import Provider
 from tests.integration.test_shared_server import call, setup
 
@@ -39,8 +41,8 @@ async def test_cr01_cr02_compact_shapes_and_ordering(tmp_path, setup):
 
     with start(provider=Provider()) as service:
         for runtime in service.runtimes.values():
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready
         async with (
             Client(build_shared_server(service, "user")) as editor,
             Client(build_shared_server(service, "viewer")) as viewer,
@@ -180,7 +182,7 @@ def test_cr06_bounded_packing_truncation_reserve_and_preview_refit():
 
 
 def test_cr06_long_line_continuation_progress_and_section_worst(tmp_path):
-    from some_vault_some_mcp.core.note_pages import first_page_end, jump_for, parse_cursor
+    from some_vault_some_mcp.notes.pages import first_page_end, jump_for, parse_cursor
 
     vault = tmp_path / "v"
     vault.mkdir()
@@ -296,7 +298,7 @@ async def test_cr02_unfiltered_single_vault_pre_v4_and_deterministic_ties(tmp_pa
     db = str(tmp_path / "db")
     indexer.full_index(str(vault), db, provider)
     # Drop v4 locator columns to simulate pre-v4 single-vault table.
-    conn, active, name, _ = indexer.resolve_active_table(db)
+    conn, active, name, _ = generations.resolve_active_table(db)
     old = active.to_arrow().drop(["source_start_byte", "source_end_byte", "section_id"])
     conn.create_table(name, data=old, mode="overwrite")
     cfg = VaultMcpConfig(vault_path=str(vault), db_path=db)
@@ -313,11 +315,12 @@ async def test_cr05_r1_wire_revisions_validation_legacy_compat_and_journals(tmp_
     import re
     from some_vault_some_mcp.core import split_transaction
     from some_vault_some_mcp.core.note_navigation import find_in_note, section_range
-    from some_vault_some_mcp.core.note_pages import parse_cursor
+    from some_vault_some_mcp.notes.pages import parse_cursor
     from some_vault_some_mcp.core.note_source import (
         EditError, revision, verify_revision, wire_revision,
     )
-    from some_vault_some_mcp.tools import edit, split as split_tool
+    from some_vault_some_mcp.notes import edit
+    from some_vault_some_mcp.tools import split as split_tool
 
     raw = b"# Travel\nThe train leaves at noon.\n"
     full_rev = revision(raw)
@@ -420,7 +423,7 @@ async def test_cr05_r1_wire_revisions_validation_legacy_compat_and_journals(tmp_
         find_in_note(str(vault), "Doc.md", "pad", max_bytes=600, cursor=bad_v1)
     assert exc.value.code == "INVALID_CURSOR"
 
-    # Gate 5 & 6 (via MCP shared_mutations._split AND direct split_tool):
+    # Gate 5 & 6 (via MCP transactions.handlers._split AND direct split_tool):
     # plan_page emits r1. without mutating 256-bit manifest; MCP apply rejects bad_pad even with stale plan_id,
     # accepts legacy sha256:, preserves 256-bit child frontmatter source_revision and journal, and recovers cleanly.
     from some_vault_some_mcp.core import note_split
@@ -446,7 +449,7 @@ async def test_cr05_r1_wire_revisions_validation_legacy_compat_and_journals(tmp_
             path="Big.md", plan_id="stale-plan-id", expected_revision=bad_pad, max_bytes=20,
         ))
         assert bad_apply.is_error and json.loads(bad_apply.content[0].text)["code"] == "INVALID_ARGUMENT"
-        # Apply via MCP using legacy 256-bit sha256: succeeds through shared_mutations.py:145.
+        # Apply via MCP using legacy 256-bit sha256: succeeds through transactions.handlers.
         applied = await _call(client, "apply_note_split", path="Big.md",
                               plan_id=plan_mcp["plan_id"], expected_revision=revision(big_raw), max_bytes=20)
         assert applied["state"] == "HUB_COMMITTED"

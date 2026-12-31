@@ -4,8 +4,11 @@ import hashlib
 from contextlib import contextmanager
 
 import pandas as pd
+import pytest
 
-from some_vault_some_mcp.tools import read, search
+from some_vault_some_mcp.core.note_source import NoteLimits
+from some_vault_some_mcp.search import local
+from some_vault_some_mcp.tools import read
 
 
 class _Query:
@@ -56,41 +59,8 @@ def _reader_for(table, lease_state):
     return reader
 
 
-def test_semantic_search_materializes_under_generation_lease(monkeypatch, tmp_path):
-    state = {"held": False}
-    frame = pd.DataFrame(
-        [{
-            "title": "Note",
-            "file_path": "note.md",
-            "heading": "",
-            "content": "body",
-            "content_hash": hashlib.sha256(b"body").hexdigest(),
-            "_distance": 0.1,
-            "tags": "",
-            "projects": "",
-            "area": "",
-        }]
-    )
-    table = _Table(frame, state)
-    monkeypatch.setattr(
-        "some_vault_some_mcp.core.indexer.active_table_reader",
-        _reader_for(table, state),
-    )
-    def embed_query(_self, _query):
-        assert not state["held"]
-        return [0.0]
-
-    (tmp_path / "note.md").write_bytes(b"body")
-    monkeypatch.setattr("some_vault_some_mcp.core.indexer._compatible", lambda *args: True)
-    provider = type("Provider", (), {"embed_query": embed_query, "dimensions": 1})()
-
-    results = search.semantic_search("body", "db", provider, vault_path=str(tmp_path))
-
-    assert [result.file_path for result in results] == ["note.md"]
-    assert not state["held"]
-
-
-def test_hybrid_search_embeds_outside_and_materializes_under_lease(monkeypatch, tmp_path):
+@pytest.mark.parametrize("hybrid,score", [(False, 90), (True, 100)])
+def test_ranked_search_embeds_outside_and_materializes_under_lease(monkeypatch, tmp_path, hybrid, score):
     state = {"held": False}
     frame = pd.DataFrame(
         [{
@@ -109,7 +79,7 @@ def test_hybrid_search_embeds_outside_and_materializes_under_lease(monkeypatch, 
     )
     table = _Table(frame, state)
     monkeypatch.setattr(
-        "some_vault_some_mcp.core.indexer.active_table_reader",
+        "some_vault_some_mcp.search.generations.active_table_reader",
         _reader_for(table, state),
     )
 
@@ -118,12 +88,14 @@ def test_hybrid_search_embeds_outside_and_materializes_under_lease(monkeypatch, 
         return [0.0]
 
     (tmp_path / "note.md").write_bytes(b"body")
-    monkeypatch.setattr("some_vault_some_mcp.core.indexer._compatible", lambda *args: True)
+    monkeypatch.setattr("some_vault_some_mcp.search.generations._compatible", lambda *args: True)
     provider = type("Provider", (), {"embed_query": embed_query, "dimensions": 1})()
 
-    results = search.hybrid_search("body", "db", provider, vault_path=str(tmp_path))
-
-    assert [result.file_path for result in results] == ["note.md"]
+    results, skipped = local._ranked_compact(
+        "body", "db", provider, 10, None, None, str(tmp_path), NoteLimits(), True, hybrid, can_edit=False,
+    )
+    assert not skipped
+    assert results == [{"path": "note.md", "snippet": "body", "score": score}]
     assert not state["held"]
 
 
@@ -131,7 +103,7 @@ def test_index_filter_materializes_under_generation_lease(monkeypatch):
     state = {"held": False}
     table = _Table(pd.DataFrame([{"file_path": "note.md"}]), state)
     monkeypatch.setattr(
-        "some_vault_some_mcp.core.indexer.active_table_reader",
+        "some_vault_some_mcp.search.generations.active_table_reader",
         _reader_for(table, state),
     )
 

@@ -6,8 +6,9 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from some_vault_some_mcp import shared_storage
-from some_vault_some_mcp.shared_policy import configure_operator_commands, load_shared
+from some_vault_some_mcp.vault import storage as shared_storage
+from some_vault_some_mcp.permissions.commands import configure_operator_commands
+from some_vault_some_mcp.permissions.config import load_shared
 
 
 @pytest.fixture
@@ -56,7 +57,7 @@ def configured(settings):
 
 def test_systemd_example_permissions(settings):
     data, path = settings
-    example = Path(shared_storage.__file__).parent / "systemd" / "vaults.example.yaml"
+    example = Path(shared_storage.__file__).parents[1] / "systemd" / "vaults.example.yaml"
     policy_data = yaml.safe_load(example.read_text(encoding="utf-8"))
     policy_data["index_root"] = data["index_root"]
     for name, vault in policy_data["vaults"].items():
@@ -268,7 +269,7 @@ def test_daily_discovery_respects_configured_folder(settings):
     policy = configured(settings)
     assert policy.permits_tool("bot", "personal", "get_daily_note")
     assert policy.permits_tool("bot", "personal", "create_daily_note")
-    from some_vault_some_mcp.shared_tools import daily_target
+    from some_vault_some_mcp.notes.handlers import daily_target
 
     assert daily_target(SimpleNamespace(root=str(root)), "1984-02-29")[:2] == (
         "Daily/1984-02-29.md", "1984-02-29",
@@ -380,7 +381,7 @@ def test_strict_blocked_suffixes_take_precedence_and_env_is_loaded_once(settings
     ({"folder": "Daily/1984/02/"}, True),
 ])
 def test_daily_custom_historical_grants_match_reachable_dates(settings, selector, allowed):
-    from some_vault_some_mcp.shared_tools import daily_target
+    from some_vault_some_mcp.notes.handlers import daily_target
 
     data, _ = settings
     data["identities"]["bot"]["access"]["personal"] = [

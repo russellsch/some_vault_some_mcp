@@ -20,7 +20,8 @@ from pathlib import Path
 
 import yaml
 
-from .core.note_source import MAX_RESPONSE, MAX_SOURCE, NoteLimits
+from .core.note_source import MAX_SOURCE, NoteLimits
+from .mcp.responses import MAX_RESPONSE
 from .core.privacy import normalize_tag
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,13 @@ logger = logging.getLogger(__name__)
 class ToolOverride:
     name: str | None = None
     description: str | None = None
+
+
+@dataclass
+class ActiveVault:
+    lock: object | None = None
+    identity: os.stat_result | None = None
+    token: str = ""
 
 
 @dataclass
@@ -61,15 +69,13 @@ class VaultMcpConfig:
     split_scan_max_files: int = 50_000
     # Server-owned activation state, never supplied by a client.
     shared_vault: str | None = None
-    activation: str = field(default='', repr=False, compare=False)
-    root_lock: object | None = field(default=None, repr=False, compare=False)
-    root_identity: os.stat_result | None = field(default=None, repr=False, compare=False)
+    active: ActiveVault = field(default_factory=ActiveVault, init=False, repr=False, compare=False)
     excluded_tags: frozenset[str] = frozenset()
     protected_tags: frozenset[str] = frozenset()
 
     def private_index_path(self) -> str:
         from urllib.parse import urlsplit
-        from .shared_storage import validate_layout
+        from .vault.storage import validate_layout
 
         # LanceDB accepts URIs, but generation manifests use local filesystem paths.
         raw = Path(self.db_path)

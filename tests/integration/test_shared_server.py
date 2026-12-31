@@ -11,9 +11,10 @@ from fastmcp import Client
 
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_policy import load_shared
-from some_vault_some_mcp.shared_runtime import RootLock, Service
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.permissions.config import load_shared
+from some_vault_some_mcp.vault.ownership import RootLock
+from some_vault_some_mcp.vault.runtime import Service
+from some_vault_some_mcp.mcp.server import build_shared_server
 
 
 @pytest.fixture
@@ -379,8 +380,8 @@ async def test_ranked_runtime_and_distinct_admin_grants(setup):
     provider = Provider()
     with start(provider=provider) as service:
         for runtime in service.runtimes.values():
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready
         async with (Client(build_shared_server(service, "user")) as user,
                     Client(build_shared_server(service, "viewer")) as viewer):
             assert "vault_reindex" not in {t.name for t in await user.list_tools()}
@@ -394,8 +395,8 @@ async def test_ranked_runtime_and_distinct_admin_grants(setup):
             assert (await call(viewer, "vault_reindex", path="A")) == {"accepted": True, "vault": "other"}
     with start(provider=provider) as service:
         for runtime in service.runtimes.values():
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready and not runtime.watcher.is_buffering
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready and not runtime.index.watcher.is_buffering
 
 
 @pytest.mark.asyncio
@@ -423,21 +424,25 @@ async def test_daily_template_permissions_and_edits(setup, folder):
 
 
 @pytest.mark.asyncio
-async def test_restored_drive_restarts_watcher_and_reconciles(setup):
+async def test_restored_drive_restarts_watcher_and_reconciles(setup, monkeypatch):
+    from unittest.mock import Mock
     from tests.integration.test_shared_search import Provider
 
     work, _, data, start = setup
     data["vaults"]["work"]["features"] = {"semantic_search": True}
     with start(provider=Provider()) as service:
         runtime = service.runtimes["work"]
-        runtime.worker.join(30)
-        old = runtime.watcher
-        assert runtime.gate.is_ready
+        runtime.index.worker.join(30)
+        old_index = runtime.index
+        old = old_index.watcher
+        monkeypatch.setattr(old, "stop", Mock(wraps=old.stop))
+        assert old_index.gate.is_ready
+        assert service.runtimes["other"].index.worker is None
         async with Client(build_shared_server(service, "user")) as user:
             original = work.rename(work.parent / "detached")
             work.mkdir()
             assert (await user.call_tool_mcp("get_note", {"path": "Inbox"})).is_error
-            assert not runtime.ready and not runtime.gate.is_ready
+            assert not runtime.ready and not runtime.index.gate.is_ready
             await runtime.io(lambda: None)
             assert old._stopped and runtime.lock is None
             RootLock(original, shared=False).close()
@@ -445,16 +450,23 @@ async def test_restored_drive_restarts_watcher_and_reconciles(setup):
             work.rename(work.parent / "empty")
             original.rename(work)
             assert "restored" in (await call(user, "get_note", path="Inbox"))["content"]
-            runtime.worker.join(30)
-            assert runtime.gate.is_ready and runtime.watcher is not old and old._stopped
+            runtime.index.worker.join(30)
+            assert runtime.index.gate.is_ready and runtime.index.watcher is not old and old._stopped
             assert not (await call(user, "search", query="restored")).get("partial")
+            assert old_index.closed and runtime.index is not old_index
+            current = runtime.index.watcher
+            monkeypatch.setattr(current, "stop", Mock(wraps=current.stop))
+    runtime.close()
+    old.stop.assert_called_once_with()
+    current.stop.assert_called_once_with()
+    assert runtime.index.worker is runtime.index.watcher is None
 
 
 @pytest.mark.asyncio
 async def test_slow_root_verification_does_not_hold_mcp_event_loop(setup, monkeypatch):
     import asyncio
     import threading
-    from some_vault_some_mcp import shared_storage
+    from some_vault_some_mcp.vault import storage as shared_storage
 
     _, _, _, start = setup
     with start() as service:
@@ -500,7 +512,7 @@ async def test_read_error_during_exact_search_marks_coverage_partial(setup, monk
     work, _, _, start = setup
     with start() as service:
         async with Client(build_shared_server(service, "user")) as user:
-            from some_vault_some_mcp import shared_view
+            from some_vault_some_mcp.vault import view as shared_view
             original = shared_view.read_bytes
 
             def read(config, rel):
@@ -569,7 +581,7 @@ async def test_suffix_resolution_stays_stable_after_move(setup):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux bind mount table")
 def test_reconnected_bind_mount_overlap_is_rejected(setup, monkeypatch):
-    from some_vault_some_mcp import shared_storage
+    from some_vault_some_mcp.vault import storage as shared_storage
 
     work, other, _, start = setup
     with start() as service:
@@ -630,7 +642,7 @@ async def test_case_distinct_vault_mutations_use_separate_worker_locks(setup):
     ["mark-directory"] if os.name != "nt" else []
 )])
 async def test_failed_marker_sync_stops_writes_until_restart(setup, monkeypatch, failure):
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, data, start = setup
     data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
@@ -674,7 +686,7 @@ async def test_failed_marker_sync_stops_writes_until_restart(setup, monkeypatch,
 async def test_cancelled_discovery_keeps_lock_until_check_returns(setup, monkeypatch):
     import asyncio
     import threading
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, _, start = setup
     entered, release = threading.Event(), threading.Event()
@@ -709,7 +721,7 @@ async def test_cancelled_publication_holds_worker_and_root_until_done(setup, mon
     import asyncio
     import threading
     from some_vault_some_mcp.core.split_storage import Storage
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, _, start = setup
     entered, release = threading.Event(), threading.Event()
@@ -754,7 +766,7 @@ async def test_get_note_classifies_identical_bytes_once_per_request(setup, monke
     from unittest.mock import Mock
 
     from some_vault_some_mcp.core import note_source, privacy
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, data, start = setup
     data["vaults"]["work"]["privacy"] = {"excluded_tags": ["private"]}
@@ -785,7 +797,7 @@ async def test_get_note_classifies_identical_bytes_once_per_request(setup, monke
 @pytest.mark.parametrize("operation", ["read", "move"])
 async def test_substitution_mid_request_never_reads_or_mutates_replacement(setup, monkeypatch, operation):
     from some_vault_some_mcp.core import note_source, split_storage
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, data, start = setup
     data["identities"]["user"]["access"]["work"][0]["allow"].append("move")
@@ -833,13 +845,13 @@ async def test_daily_discovery_on_first_owned_activation(setup):
 
 @pytest.mark.asyncio
 async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monkeypatch):
-    from some_vault_some_mcp import shared_mutations
+    from some_vault_some_mcp.transactions import recovery
 
     work, _, _, start = setup
     (work / "Project.md").write_text("".join(f"# Part {i}\n\nBody.\n\n" for i in range(4)))
     params = dict(path="Project.md", max_bytes=14)
     detached = work.parent / "detached"
-    outstanding = shared_mutations.outstanding
+    outstanding = recovery.outstanding
 
     def disconnect(*args):
         work.rename(detached)
@@ -849,7 +861,7 @@ async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monke
     with start() as service:
         async with Client(build_shared_server(service, "user")) as user:
             plan = await call(user, "plan_note_split", **params)
-            monkeypatch.setattr(shared_mutations, "outstanding", disconnect)
+            monkeypatch.setattr(recovery, "outstanding", disconnect)
             result = await user.call_tool_mcp("apply_note_split", {
                 **params, "plan_id": plan["plan_id"], "expected_revision": plan["revision"]})
             assert result.is_error
@@ -863,7 +875,7 @@ async def test_lost_mount_during_journal_scan_keeps_handoff_blocked(setup, monke
 @pytest.mark.parametrize("replacement", [True, False])
 async def test_renamed_parent_cannot_redirect_staged_creation(setup, monkeypatch, replacement):
     from some_vault_some_mcp.core.split_storage import Storage
-    from some_vault_some_mcp.shared_server import Gateway
+    from some_vault_some_mcp.mcp.server import Gateway
 
     work, _, _, start = setup
     inbox = work / "Incoming"
@@ -913,9 +925,9 @@ async def test_native_crash_recovery(setup):
 import asyncio, os, sys
 from some_vault_some_mcp.core.split_storage import Storage
 from some_vault_some_mcp.server import build_server
-from some_vault_some_mcp.shared_policy import load_shared
-from some_vault_some_mcp.shared_runtime import Service
-from some_vault_some_mcp.shared_server import Gateway
+from some_vault_some_mcp.permissions.config import load_shared
+from some_vault_some_mcp.vault.runtime import Service
+from some_vault_some_mcp.mcp.server import Gateway
 from some_vault_some_mcp.config import VaultMcpConfig
 
 move = Storage.move
@@ -960,6 +972,8 @@ async def test_clean_replacement_requires_fresh_handles(setup):
     with start() as service:
         runtime = service.runtimes["work"]
         old_index = runtime.config.db_path
+        old_active = runtime.config.active
+        executor = runtime.operations
         async with Client(build_shared_server(service, "user"), mode="legacy") as user:
             page = await call(user, "get_note", path="Long.md")
             plan = await call(user, "plan_note_split", path="Project.md", max_bytes=19)
@@ -969,6 +983,10 @@ async def test_clean_replacement_requires_fresh_handles(setup):
             assert (await user.call_tool_mcp("get_note", {"path": "Inbox"})).is_error
             assert (await call(user, "get_note", path="Inbox"))["vault"] == "work"
             assert old_index != runtime.config.db_path
+            assert runtime.operations is executor
+            assert runtime.config.active is not old_active
+            assert runtime.config.active.token != old_active.token
+            assert old_active.lock.file.closed
             assert (await user.call_tool_mcp("get_note", {
                 "path": "Long.md", "cursor": page["next_cursor"]})).is_error
             assert (await user.call_tool_mcp("append_to_note", {"path": "Inbox", "content": "old"})).is_error
@@ -1004,7 +1022,7 @@ async def test_detached_peer_cannot_enter_another_vault(setup):
 
 async def test_unmanaged_links_are_excluded_from_single_vault_reads(setup):
     from some_vault_some_mcp.server import build_server
-    from some_vault_some_mcp.core.paths import walk_vault
+    from some_vault_some_mcp.vault.paths import walk_vault
     work, other, _, _ = setup
     (work / "Alias.md").hardlink_to(other / "A.md")
     assert "Alias.md" not in walk_vault(str(work))
@@ -1040,7 +1058,7 @@ async def test_discovery_rechecks_changed_roots(setup):
 
 
 def test_windows_local_entries_reject_offline_and_redirects():
-    from some_vault_some_mcp.core.paths import local_entry
+    from some_vault_some_mcp.vault.paths import local_entry
 
     assert local_entry(0x400, 0x9000301A)
     assert not local_entry(0x400, 0xA0000003)
@@ -1056,7 +1074,8 @@ async def test_single_vault_scan_allows_atomic_edits_and_retries_after_transacti
 
     root, *_ = setup
     with closing(RootLock(root, shared=False)) as lock, closing(RootLock(root, shared=False)) as peer:
-        config = VaultMcpConfig(vault_path=str(root), root_lock=lock)
+        config = VaultMcpConfig(vault_path=str(root))
+        config.active.lock = lock
         with peer.single_vault(config):
             async with Client(build_server(config, None)) as client:
                 await client.call_tool("append_to_note", {"path": "Inbox.md", "content": "captured"})
@@ -1157,3 +1176,77 @@ async def test_shared_canvas_links_policy_privacy_symlinks_and_features(setup, t
             assert "Board.canvas" in [r["target_link"] for r in broken["results"]]
             out = await call(user, "get_outlinks", vault="work", path="Private/PublicRef.md")
             assert out["valid"] == []
+
+
+def test_missing_reindex_path_does_not_block_startup(setup, monkeypatch):
+    import threading
+    from some_vault_some_mcp.search import generations
+    from some_vault_some_mcp.vault.view import VaultView
+    from tests.integration.test_shared_search import Provider
+
+    _, _, data, start = setup
+    data["vaults"]["work"]["features"] = {"semantic_search": True}
+    resolving = threading.Event()
+
+    def wait_for_request(*args, **kwargs):
+        assert resolving.wait(15)
+        return False
+
+    monkeypatch.setattr(generations, "has_compatible_index", wait_for_request)
+    with start(provider=Provider()) as service:
+        runtime = service.runtimes["work"]
+        view = VaultView(runtime, "user", {})
+        resolve = view.resolve
+
+        def resolve_during_startup(path):
+            resolving.set()
+            runtime.index.worker.join(15)
+            return resolve(path)
+
+        monkeypatch.setattr(view, "resolve", resolve_during_startup)
+        with pytest.raises(ValueError, match="NOT_FOUND"):
+            runtime.index.reindex(view, "Missing")
+        assert runtime.index.gate.is_ready and not runtime.index.watcher.is_buffering
+
+
+def test_startup_waits_for_manual_reindex_during_watcher_creation(setup, monkeypatch):
+    import threading
+    from unittest.mock import Mock
+    from some_vault_some_mcp.core import watcher
+    from some_vault_some_mcp.vault.view import VaultView
+    from tests.integration.test_shared_search import Provider
+
+    _, _, data, start = setup
+    data["vaults"]["work"]["features"] = {"semantic_search": True}
+    validating, contended = threading.Event(), threading.Event()
+    create = watcher.start_watcher
+
+    def delayed_watcher(*args, **kwargs):
+        assert validating.wait(15)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(watcher, "start_watcher", delayed_watcher)
+    with start(provider=Provider()) as service:
+        runtime = service.runtimes["work"]
+        view = VaultView(runtime, "user", {})
+        index = runtime.index
+        lock, valid = index._lock, runtime.valid
+
+        def acquire(*, blocking):
+            if lock.locked():
+                contended.set()
+            return lock.acquire(blocking=blocking)
+
+        def validate():
+            if threading.current_thread() is not index.worker:
+                validating.set()
+                assert contended.wait(15)
+            return valid()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(index, "_lock", Mock(wraps=lock, acquire=acquire))
+            patch.setattr(runtime, "valid", validate)
+            with pytest.raises(ValueError, match="INDEX_UNAVAILABLE"):
+                index.reindex(view, "Inbox")
+            index.worker.join(15)
+        assert index.gate.is_ready and not index.watcher.is_buffering

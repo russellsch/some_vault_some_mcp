@@ -6,6 +6,8 @@ Built on FastMCP + LanceDB. Embeds notes locally with fastembed (nomic-embed-tex
 
 Warning: This is a hot vibe coded mess, user beware
 
+[Architecture and request flow](ARCHITECTURE.md)
+
 ## What it does
 
 - Hybrid search - vector similarity (70%) + full-text keyword (30%), with overlap boost
@@ -579,6 +581,10 @@ some-vault-some-mcp upload-image chart.png --vault work --target-note Research/R
 ```
 
 **Major-version migration.** Replace MCP calls to `list_notes` and `list_canvases` with `list_files` and the desired `kinds`. Replace the `notes` and `canvases` result keys with `files`. Review aliases and disabled-tool settings for the retired names before starting the new server. Disabling the unified browser affects all file kinds. Reverting the server also requires restoring its prior configuration. Saved images and embeds are ordinary Obsidian files.
+
+**Python callers.** The supported client interfaces are the CLI and [MCP tools](#tools). The standalone note, listing, daily, tag, search and canvas read helpers, unused result models and the vault cache have been removed. Canvas and index models remain. Graph functions now accept prefiltered inputs internally. Scripts passing a vault path should use the [graph tools](#link-graph).
+
+Use [`list_files`](#list_files) for notes and canvases, [`get_note`](#get_note) for note content and [`search`](#search) with `mode` set to `exact`, `semantic` or `hybrid`. Follow continuation cursors where provided. This cleanup preserves MCP tool names and response formats.
 
 ### Literal lookup and targeted editing
 

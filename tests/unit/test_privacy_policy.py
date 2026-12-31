@@ -5,9 +5,10 @@ from pathlib import Path
 import pytest
 import yaml
 
-from some_vault_some_mcp import shared_storage
+from some_vault_some_mcp.vault import storage as shared_storage
 from some_vault_some_mcp.config import VaultMcpConfig, load_config
-from some_vault_some_mcp.shared_policy import configure_operator_commands, load_shared
+from some_vault_some_mcp.permissions.commands import configure_operator_commands
+from some_vault_some_mcp.permissions.config import load_shared
 
 
 @pytest.fixture

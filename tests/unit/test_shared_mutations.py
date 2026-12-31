@@ -8,14 +8,16 @@ from types import SimpleNamespace
 import pytest
 
 from some_vault_some_mcp.config import VaultMcpConfig
-from some_vault_some_mcp.core.note_source import EditError, fits
-from some_vault_some_mcp.core.ownership import RootLock
+from some_vault_some_mcp.core.note_source import EditError
+from some_vault_some_mcp.mcp.responses import fits
+from some_vault_some_mcp.vault.ownership import RootLock
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
-from some_vault_some_mcp.shared_mutations import (
-    _start_move, delete_shared, managed_link, mutate, needs_recovery, outstanding, recover_shared,
-)
+from some_vault_some_mcp.core.split_transaction import managed_link
+from some_vault_some_mcp.transactions.handlers import delete_shared, mutate
+from some_vault_some_mcp.transactions.move import start_move
+from some_vault_some_mcp.transactions.recovery import needs_recovery, outstanding, recover_shared
 from some_vault_some_mcp.tools.split import durable_call
-from some_vault_some_mcp.shared_runtime import checked_path, logical_path
+from some_vault_some_mcp.vault.storage import checked_path, logical_path
 from some_vault_some_mcp.tools.write import move_note
 
 
@@ -151,7 +153,7 @@ async def test_move_mkdir_failure_retires_only_proven_empty_intent(view, tmp_pat
     root = view.root
     (root / "A.md").write_bytes(b"source")
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
-    view.config.root_identity = root.stat()
+    view.config.active.identity = root.stat()
     mkdir = Storage.mkdir
 
     def fail(store, name):
@@ -166,7 +168,7 @@ async def test_move_mkdir_failure_retires_only_proven_empty_intent(view, tmp_pat
         mkdir(store, name)
 
     with closing(RootLock(root, shared=True, state_dir=view.state_dir)) as lock:
-        view.config.root_lock = lock
+        view.config.active.lock = lock
         with lock.operation(write=True), monkeypatch.context() as patch:
             patch.setattr(Storage, "mkdir", fail)
             with pytest.raises(Crash if failure == "crash" else EditError):
@@ -174,7 +176,7 @@ async def test_move_mkdir_failure_retires_only_proven_empty_intent(view, tmp_pat
     assert (root / "A.md").read_bytes() == b"source"
     assert not (root / "B.md").exists()
     with closing(RootLock(root, shared=True, state_dir=view.state_dir)) as lock:
-        view.config.root_lock = lock
+        view.config.active.lock = lock
         if failure == "crash":
             with pytest.raises(ValueError, match="ownership"):
                 with lock.operation(write=True):
@@ -289,7 +291,7 @@ async def test_move_preserves_case_temporary_when_referrer_diverged(view, monkey
 
     with monkeypatch.context() as patch, pytest.raises(Crash):
         patch.setattr(Storage, "move", crash_after_temporary)
-        await durable_call(view.config, _start_move, "A.md", "a.md", True, True, view.vault)
+        await durable_call(view.config, start_move, "A.md", "a.md", True, True, view.vault)
     ref.write_bytes(b"external change")
     with pytest.raises(EditError):
         recover_shared(view.config, view.state_dir)
@@ -309,7 +311,7 @@ async def test_move_recovers_terminal_only_after_crash(view, monkeypatch):
         assert synced == {ROOT, f"{ROOT}/.move"}
         pending.remove(identifier)
 
-    view.config.root_lock = SimpleNamespace(owner="work-state", begin=pending.add, finish=finish)
+    view.config.active.lock = SimpleNamespace(owner="work-state", begin=pending.add, finish=finish)
 
     def crash_after_marker(store, src, dst, **kwargs):
         move(store, src, dst, **kwargs)
@@ -575,7 +577,7 @@ async def test_split_plan_reports_undo_only_when_registered(view):
 
 
 def _delete_snapshot(view, path):
-    view.config.root_identity = view.root.stat()
+    view.config.active.identity = view.root.stat()
     target = view.root / path
     return target.stat(), target.read_bytes()
 

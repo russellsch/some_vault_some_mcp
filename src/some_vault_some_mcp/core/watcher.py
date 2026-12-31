@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from some_vault_some_mcp.core.indexer import incremental_index
-from some_vault_some_mcp.core.paths import is_index_excluded
+from some_vault_some_mcp.vault.paths import is_index_excluded
 
 logger = logging.getLogger(__name__)
 
@@ -165,7 +165,7 @@ class _VaultEventHandler:
             with ExitStack() as stack:
                 if config:
                     try:
-                        stack.enter_context(config.root_lock.single_vault(config))
+                        stack.enter_context(config.active.lock.single_vault(config))
                     except BlockingIOError:
                         self._queue(paths)
                         return
@@ -181,7 +181,7 @@ class _VaultEventHandler:
                 self._journal.update(paths)
                 self._mode = "buffering"
             try:
-                from some_vault_some_mcp.core.indexer import _update_runtime_state
+                from some_vault_some_mcp.search.generations import _update_runtime_state
                 _update_runtime_state(
                     self.db_path,
                     last_rebuild_error=str(e),

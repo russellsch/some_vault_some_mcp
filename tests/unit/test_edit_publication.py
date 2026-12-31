@@ -104,7 +104,8 @@ async def test_pinned_publication_does_not_touch_replacement_parent(tmp_path, mo
     parent.mkdir(parents=True)
     target = parent / "target.md"
     target.write_bytes(b"before")
-    config = VaultMcpConfig(vault_path=str(vault), root_identity=vault.stat())
+    config = VaultMcpConfig(vault_path=str(vault))
+    config.active.identity = vault.stat()
     original = Storage.move_at
     displaced = tmp_path / "displaced"
 

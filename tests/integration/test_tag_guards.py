@@ -4,7 +4,8 @@ import json
 from types import SimpleNamespace
 from contextlib import closing
 
-from some_vault_some_mcp.core.ownership import RootLock
+from some_vault_some_mcp.search import generations
+from some_vault_some_mcp.vault.ownership import RootLock
 
 import pytest
 from fastmcp import Client
@@ -13,7 +14,7 @@ from some_vault_some_mcp import cli, server
 from some_vault_some_mcp.config import VaultMcpConfig
 from some_vault_some_mcp.core import embeddings, indexer, watcher
 from some_vault_some_mcp.core.note_source import wire_revision
-from some_vault_some_mcp.shared_server import build_shared_server
+from some_vault_some_mcp.mcp.server import build_shared_server
 from tests.integration.test_shared_search import Provider
 from tests.integration.test_shared_server import call, setup
 from tests.integration.test_tag_server import PRIVATE, single_vault, refuse
@@ -79,16 +80,15 @@ def test_failed_upgrade_does_not_mark_old_index_ready(tmp_path, monkeypatch):
                             excluded_tags=PRIVATE, protected_tags=PRIVATE)
     provider = Provider()
     indexer.full_index(config.vault_path, config.db_path, provider)
-    assert indexer.has_compatible_index(config.db_path, provider)
-    assert not indexer.has_compatible_index(config.db_path, provider, shared=True)
+    assert generations.has_compatible_index(config.db_path, provider)
+    assert not generations.has_compatible_index(config.db_path, provider, shared=True)
     monkeypatch.setenv("EMBEDDING_PROVIDER", "fastembed")
     monkeypatch.setattr(embeddings, "get_provider", lambda: provider)
     monkeypatch.setattr(watcher, "start_watcher", lambda *a, **kw: None)
     gates = []
-    monkeypatch.setattr(server, "build_server", lambda cfg, provider, gate: gates.append(gate))
-    monkeypatch.setattr(cli, "_run_single_vault_transport", lambda *a: None)
+    monkeypatch.setattr(cli, "_run_transport", lambda cfg, mcp: gates.append(mcp._local_runtime.index.gate))
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
-    with closing(RootLock(root, shared=False)) as config.root_lock:
+    with closing(RootLock(root, shared=False)) as config.active.lock:
         cli._serve_single_vault(SimpleNamespace(), config)
     assert gates[0].error and not gates[0].is_ready
 
@@ -110,9 +110,9 @@ def test_filtered_index_uses_the_validated_location(tmp_path, monkeypatch):
         mcp._local_runtime.close()
     monkeypatch.setattr(embeddings, "get_provider", Provider)
     monkeypatch.setattr(watcher, "start_watcher", lambda *a, **kw: None)
-    monkeypatch.setattr(cli, "_run_single_vault_transport", lambda *a: None)
+    monkeypatch.setattr(cli, "_run_transport", lambda *a: None)
     monkeypatch.setenv("VAULT_LOCK_DIR", str(tmp_path / "locks"))
-    with closing(RootLock(root, shared=False)) as config.root_lock:
+    with closing(RootLock(root, shared=False)) as config.active.lock:
         cli._serve_single_vault(SimpleNamespace(), config)
     assert (home / "index").is_dir()
     assert not (root / "~").exists()
@@ -166,31 +166,31 @@ def test_index_refuses_another_spelling_of_same_vault(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("final_read", [False, True])
 async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch, final_read):
-    from some_vault_some_mcp.shared_view import View
+    from some_vault_some_mcp.vault.view import VaultView
 
     root = tmp_path / "vault"
     root.mkdir()
     (root / "Open.md").write_text("[[Changed]]")
     changed = root / "Changed.md"
-    paths = View.paths
+    paths = VaultView.paths
 
     def retag(view, *args, **kwargs):
         for rel in paths(view, *args, **kwargs):
             if rel == changed.name:
-                changed.write_text("#private")
+                changed.write_text("#private [[End]]")
             yield rel
 
-    read = View.read
+    read = VaultView.read
 
     def retag_before_read(view, rel):
         if rel == changed.name:
-            changed.write_text("#private")
+            changed.write_text("#private [[End]]")
         return read(view, rel)
 
     if final_read:
-        monkeypatch.setattr(View, "read", retag_before_read)
+        monkeypatch.setattr(VaultView, "read", retag_before_read)
     else:
-        monkeypatch.setattr(View, "paths", retag)
+        monkeypatch.setattr(VaultView, "paths", retag)
     async with single_vault(root) as client:
         changed.write_text("public")
         listing = await call(client, "list_files")
@@ -202,6 +202,10 @@ async def test_recheck_discovery_after_tag_change(tmp_path, monkeypatch, final_r
         assert graph["broken"][0]["target"] == "Changed"
         changed.write_text("public")
         assert "NOT_FOUND" in await refuse(client, "get_outlinks", path="Changed")
+        (root / "End.md").write_text("public")
+        changed.write_text("[[End]]")
+        traversal = await call(client, "get_graph_neighbors", path="Open", depth=2)
+        assert traversal["results"] == []
 
 
 @pytest.mark.asyncio
@@ -220,21 +224,21 @@ async def test_filtered_canvas_read_returns_full_canvas(tmp_path):
 
 def test_missing_scan_entries_do_not_change_filtered_search_coverage(setup, monkeypatch):
     import threading
-    from some_vault_some_mcp import shared_search
-    from some_vault_some_mcp.shared_runtime import Runtime
-    from some_vault_some_mcp.shared_view import View
+    from some_vault_some_mcp.search import live
+    from some_vault_some_mcp.vault.runtime import Runtime
+    from some_vault_some_mcp.vault.view import VaultView
 
     root, _, data, start = setup
     data["privacy"] = {"excluded_tags": ["private"]}
     scan = indexer.VaultScan(skipped={"Gone.md", "Inbox.md"}, uncertain_prefixes={"Folder"})
-    monkeypatch.setattr(shared_search, "_scan_vault_complete", lambda *a, **kw: scan)
-    filters = shared_search._Filters("", frozenset())
+    monkeypatch.setattr(live, "_scan_vault_complete", lambda *a, **kw: scan)
+    filters = live._Filters("", frozenset())
     config = VaultMcpConfig(vault_path=str(root), excluded_tags=PRIVATE, protected_tags=PRIVATE)
     local = Runtime(None, "local", config, None, True)
     try:
         with start() as service:
             for runtime in (local, service.runtimes["work"]):
-                view = View(runtime, "user", {})
+                view = VaultView(runtime, "user", {})
                 _, uncertain, skipped = filters.inventory(view, threading.Event())
                 assert skipped == {"Inbox.md"}
                 assert uncertain == {"Folder"}

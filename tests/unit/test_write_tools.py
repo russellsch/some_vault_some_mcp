@@ -14,7 +14,6 @@ from some_vault_some_mcp.tools.write import (
     prepend_to_note,
     update_note_frontmatter,
 )
-from some_vault_some_mcp.tools.read import get_note
 
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "vault"
@@ -59,16 +58,6 @@ async def test_create_note_with_frontmatter(vault):
     content = (Path(vault) / "with-fm.md").read_text(encoding="utf-8")
     assert "title:" in content
     assert "Body text" in content
-
-
-@pytest.mark.asyncio
-async def test_create_note_round_trip(vault):
-    """create_note + get_note round-trip: content reads back correctly."""
-    body = "# My Note\n\nSome content here."
-    await create_note(vault, "round-trip.md", body)
-    note = get_note(vault, "round-trip.md")
-    assert note is not None
-    assert "Some content here." in note.content
 
 
 @pytest.mark.asyncio

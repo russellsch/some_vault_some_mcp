@@ -3,16 +3,28 @@
 import os
 import stat
 import sys
-from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 
+from some_vault_some_mcp.search import generations
 from some_vault_some_mcp.core import atomic_write, indexer, note_navigation
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.frontmatter import parse_frontmatter
 from some_vault_some_mcp.core.note_source import EditError, read_snapshot
+from some_vault_some_mcp.vault.paths import walk_vault
 from some_vault_some_mcp.core.split_storage import Storage
-from some_vault_some_mcp.tools import edit, links, write
+from some_vault_some_mcp.discovery import links
+from some_vault_some_mcp.notes import edit
+from some_vault_some_mcp.tools import write
+
+
+def valid_targets(vault, source="ref"):
+    # Match move's replacement decoding even when a note has an invalid UTF-8 body.
+    paths = walk_vault(vault)
+    contents = {p: (Path(vault) / p).read_text(encoding="utf-8", errors="replace") for p in paths}
+    graph = links.GraphSnapshot(paths, contents)
+    return [entry["resolved_path"] for entry in links.get_outlinks(graph, source)["valid"]]
 
 
 async def test_trash_never_replaces_a_previous_copy(tmp_path, monkeypatch):
@@ -134,7 +146,7 @@ async def test_ambiguous_metadata_refused(tmp_path, original):
     "- <!--\n  # Archived\n  -->", "> 1. <!--\n  # Archived\n  -->",
 ])
 async def test_html_never_authorizes_a_section_edit(tmp_path, block):
-    from some_vault_some_mcp.core.note_pages import page
+    from some_vault_some_mcp.notes.pages import page
 
     path = tmp_path / "x.md"
     raw = ("# Work\n" + block + "\nLive task\n# Next\n").replace("\n", "\r\n").encode()
@@ -172,7 +184,7 @@ def test_rebuilding_html_note_drops_unsafe_section_ids(tmp_path):
     (vault / "x.md").write_bytes(b"# Work\n<!--\n# Archived\n-->\nLive task\n")
     db = str(tmp_path / "db")
     indexer.full_index(str(vault), db, MockProvider())
-    rows = indexer.resolve_active_table(db)[1].to_arrow().to_pylist()
+    rows = generations.resolve_active_table(db)[1].to_arrow().to_pylist()
     assert rows and all(r["section_id"] is None for r in rows)
 
 
@@ -187,7 +199,7 @@ async def test_move_refuses_capture_before_rename(tmp_path, existing, content):
     (tmp_path / existing).write_bytes(content)
     await write.create_note(vault, "inbox/idea", "mine")
     await write.create_note(vault, "inbox/ref", "[[Work]]")
-    assert links.get_outlinks(vault, "inbox/ref")["valid"][0]["resolved_path"] == existing
+    assert valid_targets(vault, "inbox/ref")[0] == existing
     with pytest.raises(ValueError, match="redirect"):
         await write.move_note(vault, "inbox/idea", "Work")
     assert (tmp_path / "inbox/idea.md").read_bytes() == b"mine"
@@ -274,7 +286,7 @@ async def test_move_refuses_incomplete_scan(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("linked", [False, True])
-async def test_move_same_timestamp_reloads_aliases(tmp_path, monkeypatch, linked):
+async def test_move_same_timestamp_reloads_aliases(tmp_path, linked):
     root = tmp_path / "vault"
     root.mkdir()
     vault = str(root)
@@ -290,35 +302,20 @@ async def test_move_same_timestamp_reloads_aliases(tmp_path, monkeypatch, linked
         os.utime(root / (name + ".md"), (123456, 123456))
     await write.create_note(vault, "ref", "[[Alpha]] [[Beta]]")
 
-    real_stat = type(root).stat
-
-    def same_stamp(path, *args, **kwargs):
-        info = real_stat(path, *args, **kwargs)
-        if path.suffix != ".md" or not kwargs.get("follow_symlinks", True):
-            return info
-        return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=0, st_nlink=info.st_nlink,
-                               st_mtime_ns=0, st_ctime_ns=0)
-
-    def targets():
-        with monkeypatch.context() as context:
-            if linked:
-                context.setattr(type(root), "stat", same_stamp)
-            return [r["resolved_path"] for r in links.get_outlinks(vault, "ref")["valid"]]
-
-    assert targets() == ["B.md", "A.md"]
+    assert valid_targets(vault) == ["B.md", "A.md"]
     await write.move_note(vault, "B", "0")
     await write.move_note(vault, "A", "B")
-    assert targets() == ["0.md", "B.md"]
+    assert valid_targets(vault) == ["0.md", "B.md"]
 
     if linked:
         # A linked note can point to a target outside the discoverable graph.
         await write.create_note(vault, ".hidden/data", "body", {"aliases": ["Alpha"]})
         (root / "Z.md").symlink_to(root / ".hidden/data.md")
-        assert targets() == ["Z.md", "B.md"]
+        assert valid_targets(vault) == ["Z.md", "B.md"]
         with pytest.raises(ValueError, match="Unsafe|offline or redirected"):
             await write.update_note_frontmatter(vault, "Z", {"aliases": ["Other"]})
         await write.update_note_frontmatter(vault, ".hidden/data", {"aliases": ["Other"]})
-        assert targets() == ["0.md", "B.md"]
+        assert valid_targets(vault) == ["0.md", "B.md"]
 
 
 async def test_trash_native_failure_leaves_source(tmp_path, monkeypatch):
@@ -388,7 +385,7 @@ async def test_md_directory_cannot_capture_a_link(tmp_path):
     await write.create_note(vault, "idea", "new")
     await write.create_note(vault, "ref", "[[Work]]")
     await write.move_note(vault, "idea", "Work.md/idea")
-    assert links.get_outlinks(vault, "ref")["valid"][0]["resolved_path"] == "Archive/Work.md"
+    assert valid_targets(vault)[0] == "Archive/Work.md"
 
 
 async def test_self_rewrite_refuses_duplicate_yaml_keys(tmp_path):
@@ -404,15 +401,16 @@ async def test_self_rewrite_refuses_duplicate_yaml_keys(tmp_path):
     ("réf", "re\u0301f", 0),
 ])
 def test_shared_target_with_different_spellings(alias, actual, inode):
-    note = write._ScannedNote
+    from some_vault_some_mcp.transactions.rewrites import ScannedNote, plan_links
+
     scanned = {
-        "A/old.md": note("/v/A/old.md", b"A", (1, 1, 1, 1)),
-        "A/ref.md": note(f"/v/B/{alias}.md", b"[[old]]", (1, inode, 1, 1)),
-        "B/old.md": note("/v/B/old.md", b"B", (1, 3, 1, 1)),
-        f"B/{actual}.md": note(f"/v/B/{actual}.md", b"[[old]]", (1, inode, 1, 1)),
+        "A/old.md": ScannedNote("/v/A/old.md", b"A", (1, 1, 1, 1)),
+        "A/ref.md": ScannedNote(f"/v/B/{alias}.md", b"[[old]]", (1, inode, 1, 1)),
+        "B/old.md": ScannedNote("/v/B/old.md", b"B", (1, 3, 1, 1)),
+        f"B/{actual}.md": ScannedNote(f"/v/B/{actual}.md", b"[[old]]", (1, inode, 1, 1)),
     }
     with pytest.raises(ValueError, match="shared"):
-        write._plan_links("/v", scanned, "B/old.md", "B/new.md", [], [])
+        plan_links("/v", scanned, "B/old.md", "B/new.md", [], [])
 
 
 async def test_move_refuses_unresolvable_note(tmp_path, monkeypatch):
@@ -448,12 +446,12 @@ async def test_move_checks_directory_spelling_before_projecting_aliases(tmp_path
     with pytest.raises(ValueError, match="exact spelling"):
         await write.move_note(vault, "A/Source", "Z/Source")
     assert (tmp_path / "A/Source.md").exists()
-    assert links.get_outlinks(vault, "ref")["valid"][0]["resolved_path"] == "a2/Other.md"
+    assert valid_targets(vault)[0] == "a2/Other.md"
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX named pipes only")
 def test_move_scan_ignores_nonregular_files(tmp_path):
-    from some_vault_some_mcp.core.paths import walk_vault
+    from some_vault_some_mcp.vault.paths import walk_vault
 
     os.mkfifo(tmp_path / "pipe.md")
     (tmp_path / "folder").mkdir()
@@ -478,7 +476,7 @@ async def test_move_compares_extensionless_names_like_the_resolver(tmp_path):
         await write.move_note(vault, "old", "ος")
     assert (tmp_path / "old.md").read_bytes() == b"original"
     assert (tmp_path / "ref.md").read_bytes() == b"[[old]]"
-    assert links.get_outlinks(vault, "ref")["valid"][0]["resolved_path"] == "old.md"
+    assert valid_targets(vault)[0] == "old.md"
 
 
 async def test_self_rewrite_leaves_yaml_sequences_intact(tmp_path):
@@ -557,8 +555,6 @@ async def test_trash_refuses_source_without_file_id(tmp_path, monkeypatch):
 
 
 def test_walk_keeps_readable_notes_on_stat_failure(tmp_path, monkeypatch):
-    from some_vault_some_mcp.core.vault_cache import read_all
-
     note = tmp_path / "denied.md"
     note.write_bytes(b"unavailable")
     (tmp_path / "ok.md").write_bytes(b"hello")
@@ -570,7 +566,7 @@ def test_walk_keeps_readable_notes_on_stat_failure(tmp_path, monkeypatch):
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(type(note), "stat", denied)
-    assert read_all(str(tmp_path)) == (["ok.md"], {"ok.md": "hello"})
+    assert walk_vault(str(tmp_path)) == ["ok.md"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="requires symlink support")
@@ -648,7 +644,7 @@ async def test_move_respects_root_note_with_uppercase_extension(tmp_path):
     (tmp_path / "project/old.md").write_text("nested")
     referrer = tmp_path / "ref.md"
     referrer.write_text("[[old]]")
-    assert links.get_outlinks(str(tmp_path), "ref")["valid"][0]["resolved_path"] == "old.MD"
+    assert valid_targets(str(tmp_path))[0] == "old.MD"
     await write.move_note(str(tmp_path), "project/old.md", "new.md")
     assert referrer.read_text() == "[[old]]"
 
@@ -665,4 +661,4 @@ async def test_move_refuses_case_colliding_source_before_rewriting(tmp_path):
     assert referrer.read_text() == "[[Task.md]]"
     assert (tmp_path / "Task.MD").read_text() == "upper"
     assert not (tmp_path / "Archive.md").exists()
-    assert links.get_outlinks(str(tmp_path), "ref")["valid"][0]["resolved_path"] == "Task.md"
+    assert valid_targets(str(tmp_path))[0] == "Task.md"

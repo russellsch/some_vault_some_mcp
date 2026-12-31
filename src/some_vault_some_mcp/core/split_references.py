@@ -19,8 +19,9 @@ from markdown_it.rules_inline import backtick, image, link
 
 from ..models import CanvasData
 from .frontmatter import YAML_PARSE_ERRORS, _normalize_frontmatter, frontmatter_boundary
-from .note_source import EditError, body_offset, json_text, revision
-from .paths import redirected, EXCLUDED_DIRS, discoverable_note_path, strip_md_suffix
+from .note_source import EditError, body_offset, revision
+from ..mcp.responses import json_text
+from ..vault.paths import redirected, EXCLUDED_DIRS, discoverable_note_path, strip_md_suffix
 
 
 TRANSACTIONS = ".vault-mcp-transactions"

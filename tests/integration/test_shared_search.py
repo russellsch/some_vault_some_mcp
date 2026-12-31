@@ -9,10 +9,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from some_vault_some_mcp import shared_runtime, shared_search
+from some_vault_some_mcp.search import generations, pooled, query as search_query
+from some_vault_some_mcp.vault import storage as shared_runtime
 from some_vault_some_mcp.config import VaultMcpConfig
-from some_vault_some_mcp.core import indexer, paths
-from some_vault_some_mcp.core.note_source import fits
+from some_vault_some_mcp.core import indexer
+from some_vault_some_mcp.vault import paths
+from some_vault_some_mcp.mcp.responses import fits
 
 
 class Provider:
@@ -80,7 +82,7 @@ class View:
 
 
 async def find(views, mode="hybrid", query="apple", **kwargs):
-    return await shared_search.search(views, {"mode": mode, "query": query, **kwargs}, wildcard=len(views) > 1)
+    return await search_query.search(views, {"mode": mode, "query": query, **kwargs}, wildcard=len(views) > 1)
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -97,6 +99,7 @@ def test_shared_read_distinguishes_windows_timestamps_from_live_changes(tmp_path
         # Windows path stat can report creation time where fstat reports change time.
         return SimpleNamespace(
             st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
+            st_mode=info.st_mode, st_nlink=info.st_nlink,
             st_mtime_ns=info.st_mtime_ns,
             st_ctime_ns=before.st_ctime_ns + 100 * (calls if changed else 1),
         )
@@ -165,7 +168,7 @@ async def test_current_coverage_is_reader_scoped_and_records_empty_files(tmp_pat
     assert (await find([a]))["partial"]
     a.write("private/unindexed.md", "apple underflows")
     a.index(incremental=True)
-    with indexer.shared_generation_reader(a.config.db_path, provider) as (table, _, coverage):
+    with generations.shared_generation_reader(a.config.db_path, provider) as (table, _, coverage):
         assert table.count_rows() == 1
         assert coverage["files"]["empty.md"][1] == 0
         assert coverage["pending"] == ["private/unindexed.md"]
@@ -230,7 +233,7 @@ async def test_failed_subtree_retains_rows_and_marks_only_eligible_readers(tmp_p
     locked = True
     a.write("public.md", "apple current")
     a.index(incremental=True)
-    with indexer.shared_generation_reader(a.config.db_path, provider) as (table, _, coverage):
+    with generations.shared_generation_reader(a.config.db_path, provider) as (table, _, coverage):
         assert table.count_rows() == 2
         assert coverage["uncertain_prefixes"] == ["private"]
     assert indexer.get_shared_index_status(a.config, provider)["pending"] == 1
@@ -292,7 +295,7 @@ async def test_hybrid_verifies_visible_inputs_across_publication(tmp_path, monke
     a.write("private/hidden.md", "different private")
     a.index()
     before = await find([a])
-    original = shared_search._rank_vault
+    original = search_query._rank_vault
     published = False
 
     def publish(ctx, *args, **kwargs):
@@ -305,7 +308,7 @@ async def test_hybrid_verifies_visible_inputs_across_publication(tmp_path, monke
             a.index(incremental=True)
         return result
 
-    monkeypatch.setattr(shared_search, "_rank_vault", publish)
+    monkeypatch.setattr(search_query, "_rank_vault", publish)
     result = await find([a])
     if denied:
         assert result == before
@@ -321,16 +324,16 @@ async def test_stalled_vault_leaves_healthy_vault_and_publication_available(tmp_
         view.write("note.md", "apple old")
         view.index()
     started, release = threading.Event(), threading.Event()
-    original = shared_search._rank_vault
+    original = search_query._rank_vault
 
     def hold(ctx, cancelled, *args, **kwargs):
         if ctx.vault == "b" and not release.is_set():
-            with indexer.shared_generation_reader(ctx.config.db_path, ctx.provider):
+            with generations.shared_generation_reader(ctx.config.db_path, ctx.provider):
                 started.set()
                 assert release.wait(10)
         return original(ctx, cancelled, *args, **kwargs)
 
-    monkeypatch.setattr(shared_search, "_rank_vault", hold)
+    monkeypatch.setattr(search_query, "_rank_vault", hold)
     task = asyncio.create_task(find([a, b]))
     try:
         assert await asyncio.to_thread(started.wait, 8)
@@ -357,7 +360,7 @@ async def test_close_drains_cancelled_search_and_prevents_lease_reopening(tmp_pa
     view.index()
     root = view.config.vault_path
     entered, release, exited = threading.Event(), threading.Event(), threading.Event()
-    reader = shared_search.shared_generation_reader
+    reader = pooled.shared_generation_reader
 
     @contextmanager
     def hold(*args):
@@ -369,7 +372,7 @@ async def test_close_drains_cancelled_search_and_prevents_lease_reopening(tmp_pa
         finally:
             exited.set()
 
-    monkeypatch.setattr(shared_search, "shared_generation_reader", hold)
+    monkeypatch.setattr(pooled, "shared_generation_reader", hold)
     search_task = asyncio.create_task(find([view]))
     closing = None
     try:
@@ -379,7 +382,7 @@ async def test_close_drains_cancelled_search_and_prevents_lease_reopening(tmp_pa
             await search_task
 
         shutting_down = threading.Event()
-        executor = shared_search._workers[root]
+        executor = search_query._workers[root]
         shutdown = executor.shutdown
 
         def observed_shutdown(*args, **kwargs):
@@ -388,7 +391,7 @@ async def test_close_drains_cancelled_search_and_prevents_lease_reopening(tmp_pa
 
         monkeypatch.setattr(executor, "shutdown", observed_shutdown)
         view.runtime.ready = False
-        closing = asyncio.create_task(asyncio.to_thread(shared_search.drain_search, root))
+        closing = asyncio.create_task(asyncio.to_thread(search_query.drain_search, root))
         assert await asyncio.to_thread(shutting_down.wait, 8)
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(closing), 0.05)
@@ -405,9 +408,9 @@ async def test_close_drains_cancelled_search_and_prevents_lease_reopening(tmp_pa
 
     assert exited.is_set()
     assert (await asyncio.wait_for(find([view]), 8))["code"] == "SEARCH_UNAVAILABLE"
-    assert root not in shared_search._workers
+    assert root not in search_query._workers
 
     reopened = View(tmp_path, "drain", provider)
     assert (await asyncio.wait_for(find([reopened]), 8))["hits"][0]["snippet"] == "apple"
     reopened.runtime.ready = False
-    await asyncio.to_thread(shared_search.drain_search, root)
+    await asyncio.to_thread(search_query.drain_search, root)

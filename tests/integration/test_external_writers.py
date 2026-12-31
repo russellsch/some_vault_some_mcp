@@ -4,12 +4,13 @@ import os
 
 import pytest
 
+from some_vault_some_mcp.search import generations
 from some_vault_some_mcp.core import indexer, watcher
 from some_vault_some_mcp.core.embeddings import MockProvider
 from some_vault_some_mcp.core.note_source import EditError, revision
 from some_vault_some_mcp.core.split_storage import ROOT, Storage
-from some_vault_some_mcp.shared_mutations import delete_shared
-from some_vault_some_mcp.shared_server import Gateway
+from some_vault_some_mcp.transactions.handlers import delete_shared
+from some_vault_some_mcp.mcp.server import Gateway
 from tests.integration.test_shared_server import setup
 from tests.unit.test_shared_mutations import _delete_snapshot, view
 from tests.unit.test_split_transaction import ORIGINAL, apply, vault
@@ -217,7 +218,7 @@ def test_index_converges_after_burst_of_external_saves(tmp_path):
         handler._on_event(str(obsolete))
         handler._flush()
         assert not handler.is_buffering
-        rows = indexer._get_table(indexer._get_db(db)).to_arrow().to_pylist()
+        rows = generations._get_table(generations._get_db(db)).to_arrow().to_pylist()
         assert [(r["file_path"], r["content"]) for r in rows] == [(note.name, "final")]
     finally:
         handler.stop()

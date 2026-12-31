@@ -4,7 +4,6 @@ from some_vault_some_mcp.core.filters import (
     escape_like,
     escape_string,
     like_token,
-    split_tokens,
     store_tokens,
 )
 
@@ -33,12 +32,6 @@ def test_store_tokens_lowercases_wraps_sentinels():
     assert store_tokens("single") == ",single,"
 
 
-def test_split_tokens_roundtrips_store():
-    assert split_tokens(store_tokens(["a", "b"])) == ["a", "b"]
-    assert split_tokens("") == []
-    assert split_tokens(",art,") == ["art"]
-
-
 def test_like_token_matches_whole_token_only():
     # ",art," can never appear inside ",smart," or ",cart," — that's the point.
     cond = like_token("tags", "Art")
@@ -58,7 +51,7 @@ def test_no_double_quoted_sql_literals_in_source():
         src / "core" / "filters.py",
         src / "core" / "indexer.py",
         src / "tools" / "read.py",
-        src / "tools" / "search.py",
+        *sorted((src / "search").glob("*.py")),
     ]
     pattern = re.compile(r'\b(file_path|status|area|tags|projects)\s*=\s*"|LIKE\s*"')
     fstring = re.compile(r"""\bf["']""")
