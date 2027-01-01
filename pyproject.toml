@@ -1,6 +1,6 @@
 [project]
 name = "some-vault-some-mcp"
-version = "3.1.0"
+version = "3.2.0"
 description = "MCP server for Obsidian vaults with vector search"
 license = "MIT"
 readme = "README.md"
